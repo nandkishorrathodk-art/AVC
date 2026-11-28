@@ -772,6 +772,33 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 setattr(lora_block, "_lora_ckpt_wrapped", True)
         return wrapped
 
+    def merge_lora_weights(self) -> int:
+        """Folds all LoRALinear adapters directly into frozen base Linear weights for zero inference overhead."""
+        if self.dry_run or self.backbone is None:
+            return 0
+        layers = _resolve_decoder_layers(self.backbone)
+        if not layers:
+            return 0
+        merged = 0
+        target_names = ("q_proj", "k_proj", "v_proj", "o_proj")
+        with torch.no_grad():
+            for blk in layers:
+                attn = getattr(blk, "self_attn", getattr(blk, "attn", None))
+                if attn is None:
+                    continue
+                for proj_name in target_names:
+                    proj = getattr(attn, proj_name, None)
+                    if isinstance(proj, LoRALinear):
+                        base = proj.base_layer
+                        delta = torch.matmul(proj.lora_B.weight, proj.lora_A.weight) * float(proj.scaling)
+                        base.weight.data.add_(delta.to(device=base.weight.device, dtype=base.weight.dtype))
+                        base.requires_grad_(False)
+                        setattr(attn, proj_name, base)
+                        merged += 1
+        if merged > 0:
+            self.lora_config = None
+        return merged
+
     def train(self, mode: bool = True) -> "MSGUIActorSinglePassVLA":
         super().train(mode)
         if not self.dry_run and self.backbone is not None:

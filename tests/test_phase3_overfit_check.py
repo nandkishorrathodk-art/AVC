@@ -78,3 +78,47 @@ def test_phase3_overfit_check_converges_on_lerobot_v3_mp4_episode(tmp_path):
     assert max(saved["sharp_bbox_acc_pct"], saved["subpixel_bbox_acc_pct"]) >= 98.0
     assert saved["final_loss"] < saved["initial_loss"]
 
+
+def test_overfit_check_separates_spatial_and_non_spatial_bbox_denominators(tmp_path):
+    """Non-spatial primitives (scroll/hotkey/type_text/wait/stop) must not dilute bbox accuracy."""
+    t0 = 200_000_000
+    specs = [
+        (0, (0.25, 0.30), (220, 70, 70), "Click File menu"),
+        (6, (0.00, 0.00), (70, 200, 90), "Press Ctrl+S hotkey"),
+        (7, (0.00, 0.00), (70, 110, 220), "Type hello world"),
+        (8, (0.00, 0.00), (210, 190, 60), "Wait for save dialog"),
+    ]
+    steps = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_spatial_split",
+            step_index=idx,
+            video_frame_index=idx,
+            frame_present_ns=t0 + idx * 50_000_000,
+            action_event_ns=t0 + idx * 50_000_000 + 4_000_000,
+            screen_width=640,
+            screen_height=400,
+            dpi_scale=1.0,
+            task_instruction=instr,
+            action_kind=act,
+            target_xy=xy,
+            pixel_diff_ratio=0.05,
+            image_bytes=_make_distinct_ui_jpeg(640, 400, 0.5, 0.5, color),
+        )
+        for idx, (act, xy, color, instr) in enumerate(specs)
+    ]
+    rec_dir = tmp_path / "split_ep"
+    save_lerobot_v3_shards([steps], rec_dir)
+
+    report = run_phase3_overfit_check(
+        [rec_dir],
+        dry_run=True,
+        steps=0,
+        max_samples=8,
+        canvas_hw=(400, 640),
+    )
+    assert report["overfit_samples"] == 4
+    assert report["spatial_bbox_samples"] == 1
+    assert report["overall_sharp_bbox_acc_pct"] <= 25.0
+    assert report["overall_subpixel_bbox_acc_pct"] <= 25.0
+
+

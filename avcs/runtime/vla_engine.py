@@ -261,6 +261,10 @@ class FastVLAInferenceEngine:
                             lora_dropout=float(ckpt_lora.get("lora_dropout", 0.05)),
                         )
                 model.load_state_dict(cleaned_state, strict=False)
+                if not dry_run and hasattr(model, "merge_lora_weights"):
+                    merged_cnt = model.merge_lora_weights()
+                    if merged_cnt > 0:
+                        logger.info(f"Merged {merged_cnt} LoRA projections into frozen backbone for zero-overhead single-pass inference.")
                 if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
                     model.backbone.multi_patch_pointer_head.float()
                 self.checkpoint_loaded = True

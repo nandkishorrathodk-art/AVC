@@ -267,3 +267,69 @@ def test_step3_mixed_dry_run_differential_lr_and_masks(tmp_path: Path):
     )
     assert (save_dir / "gui_actor_step6_2_epoch_1.pt").is_file()
     assert (save_dir / "gui_actor_step6_2_best.pt").is_file()
+
+
+def test_merge_lora_weights_folds_adapters_with_exact_parity():
+    """merge_lora_weights() folds LoRALinear outputs into base nn.Linear with zero output drift."""
+    import torch
+    import torch.nn as nn
+    from avcs.models.gui_actor_singlepass import LoRALinear, MSGUIActorSinglePassVLA
+
+    torch.manual_seed(7)
+
+    class _ToyAttn(nn.Module):
+        def __init__(self, hidden: int = 16) -> None:
+            super().__init__()
+            self.q_proj = nn.Linear(hidden, hidden)
+            self.k_proj = nn.Linear(hidden, hidden)
+            self.v_proj = nn.Linear(hidden, hidden)
+            self.o_proj = nn.Linear(hidden, hidden)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.o_proj(self.q_proj(x) + self.k_proj(x) + self.v_proj(x))
+
+    class _ToyBlock(nn.Module):
+        def __init__(self, hidden: int = 16) -> None:
+            super().__init__()
+            self.self_attn = _ToyAttn(hidden)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.self_attn(x)
+
+    class _ToyBackbone(nn.Module):
+        def __init__(self, hidden: int = 16) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.language_model = nn.Module()
+            self.model.language_model.layers = nn.ModuleList([_ToyBlock(hidden), _ToyBlock(hidden)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for blk in self.model.language_model.layers:
+                x = blk(x)
+            return x
+
+    backbone = _ToyBackbone(16)
+    vla = MSGUIActorSinglePassVLA(backbone_hidden_dim=16, query_dim=16, dry_run=True)
+    vla.dry_run = False
+    vla.backbone = backbone
+    wrapped = vla.enable_lora(lora_layers=1, r=4, lora_alpha=8.0, lora_dropout=0.0)
+    assert wrapped == 4
+    # Give lora_B non-zero weights (LoRALinear initializes B=0) so delta is non-trivial.
+    for mod in vla.backbone.modules():
+        if isinstance(mod, LoRALinear):
+            nn.init.normal_(mod.lora_B.weight, std=0.25)
+
+    vla.eval()
+    probe = torch.randn(2, 5, 16)
+    with torch.no_grad():
+        before = vla.backbone(probe)
+
+    merged_count = vla.merge_lora_weights()
+    assert merged_count == 4
+    assert vla.lora_config is None
+    assert not any(isinstance(m, LoRALinear) for m in vla.backbone.modules())
+
+    with torch.no_grad():
+        after = vla.backbone(probe)
+    assert torch.allclose(before, after, atol=1e-6, rtol=1e-5)
+

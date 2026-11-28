@@ -395,8 +395,12 @@ def run_phase3_overfit_check(
         sub_xy = torch.cat(all_sub_xy, dim=0)
         action_acc = float((action_preds == target_actions).float().mean().item()) * 100.0
 
+        SPATIAL_ACTION_IDS = frozenset({0, 1, 2, 3, 4})
         sharp_hits = 0
         sub_hits = 0
+        spatial_samples = 0
+        spatial_sharp_hits = 0
+        spatial_sub_hits = 0
         per_prim_total: Counter[int] = Counter()
         per_prim_ok: Counter[int] = Counter()
         for i in range(n_samples):
@@ -408,11 +412,19 @@ def run_phase3_overfit_check(
 
             bx1, by1, bx2, by2 = target_bboxes[i].tolist()
             sx, sy = sharp_xy[i, 0].item(), sharp_xy[i, 1].item()
-            if bx1 <= sx <= bx2 and by1 <= sy <= by2:
-                sharp_hits += 1
+            in_sharp = bool(bx1 <= sx <= bx2 and by1 <= sy <= by2)
             px, py = sub_xy[i, 0].item(), sub_xy[i, 1].item()
-            if bx1 <= px <= bx2 and by1 <= py <= by2:
+            in_sub = bool(bx1 <= px <= bx2 and by1 <= py <= by2)
+            if in_sharp:
+                sharp_hits += 1
+            if in_sub:
                 sub_hits += 1
+            if tgt_cls in SPATIAL_ACTION_IDS:
+                spatial_samples += 1
+                if in_sharp:
+                    spatial_sharp_hits += 1
+                if in_sub:
+                    spatial_sub_hits += 1
 
     per_primitive_recall: Dict[str, Dict[str, Any]] = {}
     for cls_idx in sorted(per_prim_total):
@@ -429,8 +441,14 @@ def run_phase3_overfit_check(
     )
 
     elapsed_s = time.perf_counter() - t0
-    sharp_acc = (sharp_hits / n_samples) * 100.0
-    sub_acc = (sub_hits / n_samples) * 100.0
+    overall_sharp_acc = (sharp_hits / n_samples) * 100.0
+    overall_sub_acc = (sub_hits / n_samples) * 100.0
+    if spatial_samples > 0:
+        sharp_acc = (spatial_sharp_hits / spatial_samples) * 100.0
+        sub_acc = (spatial_sub_hits / spatial_samples) * 100.0
+    else:
+        sharp_acc = overall_sharp_acc
+        sub_acc = overall_sub_acc
     best_bbox_acc = max(sharp_acc, sub_acc)
     gate3_passed = bool(best_bbox_acc >= 98.0 and action_acc >= 99.0)
 
@@ -451,6 +469,7 @@ def run_phase3_overfit_check(
         "sampled_action_counts": sampled_action_counts,
         "missing_primitives": coverage["missing_primitives"],
         "overfit_samples": n_samples,
+        "spatial_bbox_samples": spatial_samples,
         "steps": int(steps),
         "initial_loss": round(losses[0], 4) if losses else 0.0,
         "final_loss": round(losses[-1], 4) if losses else 0.0,
@@ -459,6 +478,8 @@ def run_phase3_overfit_check(
         "per_primitive_recall": per_primitive_recall,
         "sharp_bbox_acc_pct": round(sharp_acc, 2),
         "subpixel_bbox_acc_pct": round(sub_acc, 2),
+        "overall_sharp_bbox_acc_pct": round(overall_sharp_acc, 2),
+        "overall_subpixel_bbox_acc_pct": round(overall_sub_acc, 2),
         "elapsed_s": round(elapsed_s, 2),
         "gate3_passed": gate3_passed,
     }

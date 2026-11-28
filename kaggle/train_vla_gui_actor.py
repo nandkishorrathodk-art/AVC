@@ -2992,7 +2992,9 @@ def run_ddp_training(
     optimizer = torch.optim.AdamW(param_groups, lr=learning_rate, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambdas)
     has_windows_mix = bool(sampled_win_items)
-    action_class_weights = compute_windows_class_weights(sampled_win_items, device=device) if has_windows_mix else None
+    # Stratified round-robin sampling in `build_mixed_train_val` already balances all 10 Windows
+    # classes uniformly (~1.0); use uniform CE weights so no class is double-adjusted.
+    action_class_weights = None
     criterion = UnifiedMultiTaskLoss(
         weight_action=(2.5 if has_windows_mix else 0.5),
         weight_coord_l1=10.0,
