@@ -78,6 +78,15 @@ def main() -> None:
     subprocess.run(["git", "pull", "origin", "forge-bounded-agency"], check=True)
     subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
 
+    ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"
+    if not os.path.isfile(ms_ref_ready):
+        if os.path.exists("/tmp/GUI-Actor"):
+            shutil.rmtree("/tmp/GUI-Actor", ignore_errors=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", "/tmp/GUI-Actor"],
+            check=True,
+        )
+
     demo_dirs = find_verified_demo_dirs()
     if len(demo_dirs) == 0:
         raise RuntimeError("Fail-closed Step 3 gate: demo_10..19 dataset not found under /kaggle/input/!")

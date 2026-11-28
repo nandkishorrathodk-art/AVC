@@ -14,9 +14,12 @@ import functools
 import inspect
 import logging
 import math
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -490,10 +493,31 @@ def load_ms_gui_actor_backbone(
         from gui_actor.modeling_qwen25vl import Qwen2_5_VLForConditionalGenerationWithPointer
     except ImportError:
         local_ref = Path(__file__).resolve().parent.parent.parent / "runs" / "_ref_gui_actor"
-        ms_repo_dir = local_ref if (local_ref / "src" / "gui_actor").is_dir() else Path("/tmp/GUI-Actor")
-        if not ms_repo_dir.exists():
-            logger.info("Cloning https://github.com/microsoft/GUI-Actor.git to /tmp/GUI-Actor...")
-            subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", str(ms_repo_dir)])
+        ms_repo_dir = local_ref if (local_ref / "src" / "gui_actor" / "modeling_qwen25vl.py").is_file() else Path("/tmp/GUI-Actor")
+        ready_file = ms_repo_dir / "src" / "gui_actor" / "modeling_qwen25vl.py"
+        if not ready_file.is_file():
+            is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+            my_rank = torch.distributed.get_rank() if is_dist else 0
+            if my_rank == 0 and not ready_file.is_file():
+                tmp_clone = Path(f"{ms_repo_dir}.tmp.{os.getpid()}")
+                shutil.rmtree(tmp_clone, ignore_errors=True)
+                logger.info("Cloning https://github.com/microsoft/GUI-Actor.git to %s...", ms_repo_dir)
+                subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", str(tmp_clone)])
+                if not ready_file.is_file():
+                    shutil.rmtree(ms_repo_dir, ignore_errors=True)
+                    try:
+                        os.replace(tmp_clone, ms_repo_dir)
+                    except OSError:
+                        if not ready_file.is_file():
+                            shutil.move(str(tmp_clone), str(ms_repo_dir))
+                shutil.rmtree(tmp_clone, ignore_errors=True)
+            if is_dist:
+                torch.distributed.barrier()
+            else:
+                for _ in range(60):
+                    if ready_file.is_file():
+                        break
+                    time.sleep(0.5)
         ms_src = str(ms_repo_dir / "src")
         if ms_src not in sys.path:
             sys.path.insert(0, ms_src)
