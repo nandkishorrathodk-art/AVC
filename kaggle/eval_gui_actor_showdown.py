@@ -83,6 +83,28 @@ def compute_edge_distance(px: float, py: float, x1: float, y1: float, x2: float,
     return math.hypot(dx, dy)
 
 
+def _set_model_max_pixels(model: Any, max_pixels: int) -> Tuple[Optional[int], Any, Any]:
+    """Temporarily sets `max_pixels` on single-pass model/processor and returns previous values."""
+    prev_model_px = getattr(model, "max_pixels", None)
+    proc = getattr(model, "processor", None)
+    ip = getattr(proc, "image_processor", None) if proc is not None else None
+    prev_ip_max = getattr(ip, "max_pixels", None) if ip is not None else None
+    prev_ip_size = dict(ip.size) if (ip is not None and isinstance(getattr(ip, "size", None), dict)) else None
+    if max_pixels > 0:
+        if hasattr(model, "max_pixels"):
+            model.max_pixels = int(max_pixels)
+        if ip is not None:
+            min_px = min(256 * 28 * 28, int(max_pixels))
+            if hasattr(ip, "min_pixels"):
+                ip.min_pixels = min_px
+            if hasattr(ip, "max_pixels"):
+                ip.max_pixels = int(max_pixels)
+            if isinstance(getattr(ip, "size", None), dict):
+                ip.size["shortest_edge"] = min_px
+                ip.size["longest_edge"] = int(max_pixels)
+    return prev_model_px, prev_ip_max, prev_ip_size
+
+
 def run_evaluation(
     checkpoint_path: str = "runs/checkpoints/gui_actor_step6_2_epoch_3.pt",
     limit: Optional[int] = None,
@@ -97,11 +119,14 @@ def run_evaluation(
     max_pixels: int = 560 * 896,
     allow_untrained: bool = False,
     legacy_ms_generate: bool = False,
+    preloaded_model: Optional[Any] = None,
 ) -> Dict[str, Any]:
     print("=" * 80)
     print("  AVCS STEP 6.2: HELD-OUT BENCHMARK EVALUATION (showdown-clicks-dev)  ")
     is_ms_gui_actor = "gui-actor" in model_name.lower() or "microsoft" in model_name.lower()
-    if is_ms_gui_actor:
+    if preloaded_model is not None:
+        model_label = f"In-Memory {type(preloaded_model).__name__} (0-generate single-pass)"
+    elif is_ms_gui_actor:
         mode_tag = "legacy generate()" if legacy_ms_generate else "0-generate single-pass"
         model_label = f"GUI-Actor-3B ({model_name}, {mode_tag})"
     else:
@@ -109,7 +134,7 @@ def run_evaluation(
     print(f"  {model_label}   ")
     print("=" * 80)
 
-    if not is_ms_gui_actor and not Path(checkpoint_path).exists() and not allow_untrained:
+    if preloaded_model is None and not is_ms_gui_actor and not Path(checkpoint_path).exists() and not allow_untrained:
         raise FileNotFoundError(
             f"Fail-closed eval gate: checkpoint not found at '{checkpoint_path}'. "
             "Refusing to evaluate un-finetuned weights (pass --allow-untrained to override)."
@@ -152,7 +177,12 @@ def run_evaluation(
     ms_generate_calls = 0
     use_legacy_ms_gen = bool(is_ms_gui_actor and legacy_ms_generate)
 
-    if use_legacy_ms_gen:
+    if preloaded_model is not None:
+        model = preloaded_model
+        was_training = bool(getattr(model, "training", False))
+        prev_px_state = _set_model_max_pixels(model, max_pixels)
+        model.eval()
+    elif use_legacy_ms_gen:
         print(f"\n[BENCHMARK] Loading Microsoft Reference Baseline (legacy generate): {model_name}...")
         # Patch transformers.trainer.ALL_LAYERNORM_LAYERS if missing on newer transformers versions
         try:
@@ -487,6 +517,7 @@ def run_evaluation(
                 from train_vla_gui_actor import load_checkpoint_into_model
 
                 meta = load_checkpoint_into_model(model, ckpt_file)
+                model.to(device).eval()
                 print(f"Restored MSGUIActorSinglePassVLA checkpoint ({meta['loaded_tensors']} tensors).")
             else:
                 print(
@@ -805,6 +836,20 @@ def run_evaluation(
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"Saved evaluation artifact to: {out_file}")
+
+    if preloaded_model is not None:
+        prev_model_px, prev_ip_max, prev_ip_size = prev_px_state
+        if prev_model_px is not None and hasattr(preloaded_model, "max_pixels"):
+            preloaded_model.max_pixels = prev_model_px
+        proc = getattr(preloaded_model, "processor", None)
+        ip = getattr(proc, "image_processor", None) if proc is not None else None
+        if ip is not None:
+            if prev_ip_max is not None and hasattr(ip, "max_pixels"):
+                ip.max_pixels = prev_ip_max
+            if prev_ip_size is not None and isinstance(getattr(ip, "size", None), dict):
+                ip.size.update(prev_ip_size)
+        if was_training:
+            preloaded_model.train()
 
     return summary
 

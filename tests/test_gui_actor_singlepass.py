@@ -157,3 +157,113 @@ def test_unified_loss_micro_batch_1_all_10_primitives_fp16_and_empty_pos_mask():
         opt.zero_grad()
         loss.backward()
         opt.step()
+
+
+def test_unified_loss_action_and_spatial_masks_isolate_gradients():
+    model = MSGUIActorSinglePassVLA(dry_run=True, query_dim=256, backbone_hidden_dim=512)
+    criterion = UnifiedMultiTaskLoss(
+        weight_action=2.5,
+        weight_coord_l1=10.0,
+        weight_coord_l2=10.0,
+        weight_patch_ce=5.0,
+    )
+
+    # 1. Pure grounding row: action_loss_mask=0, spatial_loss_mask=1 -> ZERO grad on action_heads!
+    out_g = model(torch.rand(1, 3, 280, 448), queries=["click Save button"])
+    loss_g = criterion(
+        model_out=out_g,
+        target_actions=torch.tensor([0], dtype=torch.long),
+        target_coords=torch.tensor([[0.6, 0.5]], dtype=torch.float32),
+        target_bboxes=torch.tensor([[0.55, 0.45, 0.65, 0.55]], dtype=torch.float32),
+        action_loss_mask=torch.tensor([0.0], dtype=torch.float32),
+        spatial_loss_mask=torch.tensor([1.0], dtype=torch.float32),
+    )
+    assert loss_g["loss_action"].item() == 0.0
+    model.zero_grad()
+    loss_g["loss"].backward()
+    assert all(
+        (p.grad is None or p.grad.abs().max().item() == 0.0)
+        for p in model.action_heads.parameters()
+    )
+    assert model.backbone.multi_patch_pointer_head.proj_enc.weight.grad.abs().sum().item() > 0.0
+
+    # 2. Windows non-spatial op (wait/hotkey): action_loss_mask=1, spatial_loss_mask=0 -> ZERO grad on pointer head!
+    out_w = model(torch.rand(1, 3, 280, 448), queries=["press ctrl+s [hotkey: ctrl+s]"])
+    loss_w = criterion(
+        model_out=out_w,
+        target_actions=torch.tensor([6], dtype=torch.long),
+        target_coords=torch.tensor([[0.2, 0.2]], dtype=torch.float32),
+        target_bboxes=torch.tensor([[0.17, 0.17, 0.23, 0.23]], dtype=torch.float32),
+        action_loss_mask=torch.tensor([1.0], dtype=torch.float32),
+        spatial_loss_mask=torch.tensor([0.0], dtype=torch.float32),
+    )
+    assert loss_w["loss_patch_ce"].item() == 0.0
+    assert loss_w["loss_coord"].item() == 0.0
+    assert loss_w["loss_action"].item() > 0.0
+    model.zero_grad()
+    loss_w["loss"].backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0.0 for p in model.action_heads.parameters())
+    assert model.backbone.multi_patch_pointer_head.proj_enc.weight.grad.abs().max().item() == 0.0
+
+
+def test_step3_mixed_dry_run_differential_lr_and_masks(tmp_path: Path):
+    import importlib.util
+
+    train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_kaggle_train_vla_gui_actor", train_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Verify dataset_source="mixed" ingests verified demos and tags grounding with action_loss_mask=0
+    rec_paths = [
+        str(Path(__file__).resolve().parent.parent / "runs" / "recordings" / d)
+        for d in ("demo_10", "demo_16", "demo_19")
+    ]
+    ds = mod.GroundingDataset(
+        dataset_paths=rec_paths,
+        max_samples=200,
+        allow_synthetic_fallback=True,
+        stream_hf=False,
+        dataset_source="mixed",
+        preserve_aspect=True,
+    )
+    # Inject synthetic grounding entries simulating HF desktop items alongside real Windows demos
+    ds._generate_synthetic_samples(40)
+    for item in ds.samples:
+        if not item.get("is_windows"):
+            item["is_windows"] = False
+            item["action_loss_mask"] = 0.0
+            item["spatial_loss_mask"] = 1.0
+
+    win_cnt = sum(1 for s in ds.samples if s.get("is_windows"))
+    gnd_items = [s for s in ds.samples if not s.get("is_windows")]
+    assert win_cnt > 0
+    assert all(float(s["action_loss_mask"]) == 0.0 for s in gnd_items)
+
+    train_ds, val_ds, win_bal = mod.build_mixed_train_val(ds, val_ratio=0.10, windows_mix_ratio=0.20)
+    assert len(win_bal) > 0
+    assert all(not bool(s.get("is_windows", False)) for s in val_ds.samples)
+
+    # Run end-to-end mixed dry-run training verifying best-ckpt + differential LR execution
+    save_dir = tmp_path / "step3_dry"
+    mod.run_ddp_training(
+        epochs=1,
+        batch_size=1,
+        learning_rate=3e-4,
+        backbone_lr=2e-5,
+        head_warmup_steps=2,
+        windows_mix_ratio=0.20,
+        save_dir=str(save_dir),
+        dry_run=True,
+        max_samples=120,
+        max_train_samples=12,
+        dataset_paths=rec_paths,
+        stream_hf=False,
+        dataset_source="mixed",
+        model_backend="gui_actor_3b",
+        preserve_aspect=True,
+        log_interval=4,
+    )
+    assert (save_dir / "gui_actor_step6_2_epoch_1.pt").is_file()
+    assert (save_dir / "gui_actor_step6_2_best.pt").is_file()

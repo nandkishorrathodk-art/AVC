@@ -2437,6 +2437,8 @@ class UnifiedMultiTaskLoss(nn.Module):
         target_patch_idx: Optional[torch.Tensor] = None,
         target_bboxes: Optional[torch.Tensor] = None,
         action_class_weights: Optional[torch.Tensor] = None,
+        action_loss_mask: Optional[torch.Tensor] = None,
+        spatial_loss_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         # Support structured output (PureRGBVLAOutput or dict) and raw tensor calling signatures
         subpixel_xy = None
@@ -2515,13 +2517,31 @@ class UnifiedMultiTaskLoss(nn.Module):
                     "subpixel_pos_frac": torch.ones((), device=dev, dtype=torch.float32),
                 }
 
-            # 1. Action type cross-entropy loss (optional class-balanced weights)
+            # 1. Action type cross-entropy loss (optional class-balanced weights + sample mask)
             ce_weight = (
                 action_class_weights.to(device=dev, dtype=torch.float32)
                 if action_class_weights is not None
                 else None
             )
-            loss_act = F.cross_entropy(pred_act_logits, actual_target_act, weight=ce_weight)
+            if action_loss_mask is not None:
+                act_mask = action_loss_mask.to(device=dev, dtype=torch.float32).reshape(-1) > 0.0
+                if act_mask.any():
+                    per_item_ce = F.cross_entropy(
+                        pred_act_logits,
+                        actual_target_act,
+                        weight=ce_weight,
+                        reduction="none",
+                    )
+                    act_w = act_mask.to(dtype=torch.float32)
+                    loss_act = (per_item_ce * act_w).sum() / act_w.sum().clamp_min(1.0)
+                else:
+                    loss_act = 0.0 * torch.nan_to_num(pred_act_logits, nan=0.0, posinf=0.0, neginf=0.0).sum()
+            else:
+                loss_act = F.cross_entropy(pred_act_logits, actual_target_act, weight=ce_weight)
+
+            sp_mask: Optional[torch.Tensor] = None
+            if spatial_loss_mask is not None:
+                sp_mask = spatial_loss_mask.to(device=dev, dtype=torch.float32).reshape(-1) > 0.0
 
             # 2 & 3. Pre-compute patch attention targets / positive-patch mask so offset_mlp
             # is only supervised when argmax lands inside a ground-truth target bbox.
@@ -2579,9 +2599,21 @@ class UnifiedMultiTaskLoss(nn.Module):
 
                     pred_patch_idx = torch.argmax(attn_logits_2d, dim=-1)
                     pos_mask = target_probs.gather(1, pred_patch_idx.unsqueeze(1)).squeeze(1) > 0
-                    patch_top1_acc = pos_mask.float().mean() if pos_mask.numel() > 0 else zero_f32
-                    if self.weight_patch_ce > 0.0:
-                        loss_patch_ce = F.cross_entropy(attn_logits_2d, target_probs)
+                    if sp_mask is not None and sp_mask.numel() == b_sz:
+                        if sp_mask.any():
+                            patch_top1_acc = pos_mask[sp_mask].float().mean()
+                            if self.weight_patch_ce > 0.0:
+                                per_item_pce = -(target_probs * F.log_softmax(attn_logits_2d, dim=-1)).sum(dim=-1)
+                                sp_w = sp_mask.to(dtype=torch.float32)
+                                loss_patch_ce = (per_item_pce * sp_w).sum() / sp_w.sum().clamp_min(1.0)
+                        else:
+                            patch_top1_acc = zero_f32
+                            if self.weight_patch_ce > 0.0:
+                                loss_patch_ce = 0.0 * torch.nan_to_num(attn_logits_2d, nan=0.0, posinf=0.0, neginf=0.0).sum()
+                    else:
+                        patch_top1_acc = pos_mask.float().mean() if pos_mask.numel() > 0 else zero_f32
+                        if self.weight_patch_ce > 0.0:
+                            loss_patch_ce = F.cross_entropy(attn_logits_2d, target_probs)
                 elif self.weight_patch_ce > 0.0 and k_patches > 0:
                     # Single nearest patch supervision fallback
                     if target_patch_idx is None and patch_coords_exp is not None and patch_coords_exp.shape[1] == k_patches:
@@ -2590,9 +2622,19 @@ class UnifiedMultiTaskLoss(nn.Module):
                         target_patch_idx = torch.argmin(dists, dim=-1)
 
                     if target_patch_idx is not None and target_patch_idx.shape[0] == b_sz:
-                        loss_patch_ce = F.cross_entropy(attn_logits_2d, target_patch_idx)
                         pred_patch_idx = torch.argmax(attn_logits_2d, dim=-1)
-                        patch_top1_acc = (pred_patch_idx == target_patch_idx).float().mean()
+                        if sp_mask is not None and sp_mask.numel() == b_sz:
+                            if sp_mask.any():
+                                per_item_pce = F.cross_entropy(attn_logits_2d, target_patch_idx, reduction="none")
+                                sp_w = sp_mask.to(dtype=torch.float32)
+                                loss_patch_ce = (per_item_pce * sp_w).sum() / sp_w.sum().clamp_min(1.0)
+                                patch_top1_acc = (pred_patch_idx[sp_mask] == target_patch_idx[sp_mask]).float().mean()
+                            else:
+                                loss_patch_ce = 0.0 * torch.nan_to_num(attn_logits_2d, nan=0.0, posinf=0.0, neginf=0.0).sum()
+                                patch_top1_acc = zero_f32
+                        else:
+                            loss_patch_ce = F.cross_entropy(attn_logits_2d, target_patch_idx)
+                            patch_top1_acc = (pred_patch_idx == target_patch_idx).float().mean()
 
             # 2. GUI-Actor Pointer coordinate loss (L1 + L2)
             # Supervise soft centroid globally; when target_bboxes is available, gate
@@ -2600,15 +2642,35 @@ class UnifiedMultiTaskLoss(nn.Module):
             # patch selections never saturate offset_mlp into the patch corners.
             loss_subpixel_gated = zero_f32
             subpixel_pos_frac = torch.ones((), device=dev, dtype=torch.float32)
-            if subpixel_xy is not None and subpixel_xy.numel() > 0:
+            has_sp = True if (sp_mask is None or sp_mask.numel() != pred_xy.shape[0]) else bool(sp_mask.any().item())
+            if not has_sp:
+                zero_pred_anchor = 0.0 * torch.nan_to_num(pred_xy, nan=0.0, posinf=0.0, neginf=0.0).sum()
+                if subpixel_xy is not None and subpixel_xy.numel() > 0:
+                    zero_sub_anchor = 0.0 * torch.nan_to_num(subpixel_xy, nan=0.0, posinf=0.0, neginf=0.0).sum()
+                    loss_subpixel_gated = zero_sub_anchor
+                    loss_coord_l1 = zero_pred_anchor + zero_sub_anchor
+                    loss_coord_l2 = zero_pred_anchor + zero_sub_anchor
+                else:
+                    loss_coord_l1 = zero_pred_anchor
+                    loss_coord_l2 = zero_pred_anchor
+                subpixel_pos_frac = zero_f32
+            elif subpixel_xy is not None and subpixel_xy.numel() > 0:
+                sp_pred = pred_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == pred_xy.shape[0]) else pred_xy
+                sp_tgt = actual_target_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == actual_target_xy.shape[0]) else actual_target_xy
+                sp_sub = subpixel_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == subpixel_xy.shape[0]) else subpixel_xy
                 if pos_mask is not None and pos_mask.numel() == subpixel_xy.shape[0]:
-                    subpixel_pos_frac = pos_mask.float().mean() if pos_mask.numel() > 0 else zero_f32
-                    if pos_mask.any():
+                    eff_pos = (pos_mask & sp_mask) if (sp_mask is not None and sp_mask.numel() == pos_mask.numel()) else pos_mask
+                    subpixel_pos_frac = (
+                        eff_pos[sp_mask].float().mean()
+                        if (sp_mask is not None and sp_mask.numel() == pos_mask.numel())
+                        else (eff_pos.float().mean() if eff_pos.numel() > 0 else zero_f32)
+                    )
+                    if eff_pos.any():
                         loss_subpixel_gated = F.smooth_l1_loss(
-                            subpixel_xy[pos_mask], actual_target_xy[pos_mask], beta=0.01
+                            subpixel_xy[eff_pos], actual_target_xy[eff_pos], beta=0.01
                         )
                         loss_subpixel_l2 = F.mse_loss(
-                            subpixel_xy[pos_mask], actual_target_xy[pos_mask]
+                            subpixel_xy[eff_pos], actual_target_xy[eff_pos]
                         )
                     else:
                         zero_grad_anchor = (
@@ -2617,26 +2679,28 @@ class UnifiedMultiTaskLoss(nn.Module):
                         loss_subpixel_gated = zero_grad_anchor
                         loss_subpixel_l2 = zero_grad_anchor
                     loss_coord_l1 = (
-                        0.35 * F.l1_loss(pred_xy, actual_target_xy)
+                        0.35 * F.l1_loss(sp_pred, sp_tgt)
                         + 0.65 * loss_subpixel_gated
                     )
                     loss_coord_l2 = (
-                        0.35 * F.mse_loss(pred_xy, actual_target_xy)
+                        0.35 * F.mse_loss(sp_pred, sp_tgt)
                         + 0.65 * loss_subpixel_l2
                     )
                 else:
-                    loss_subpixel_gated = F.l1_loss(subpixel_xy, actual_target_xy)
+                    loss_subpixel_gated = F.l1_loss(sp_sub, sp_tgt)
                     loss_coord_l1 = (
-                        0.35 * F.l1_loss(pred_xy, actual_target_xy)
+                        0.35 * F.l1_loss(sp_pred, sp_tgt)
                         + 0.65 * loss_subpixel_gated
                     )
                     loss_coord_l2 = (
-                        0.35 * F.mse_loss(pred_xy, actual_target_xy)
-                        + 0.65 * F.mse_loss(subpixel_xy, actual_target_xy)
+                        0.35 * F.mse_loss(sp_pred, sp_tgt)
+                        + 0.65 * F.mse_loss(sp_sub, sp_tgt)
                     )
             else:
-                loss_coord_l1 = F.l1_loss(pred_xy, actual_target_xy)
-                loss_coord_l2 = F.mse_loss(pred_xy, actual_target_xy)
+                sp_pred = pred_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == pred_xy.shape[0]) else pred_xy
+                sp_tgt = actual_target_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == actual_target_xy.shape[0]) else actual_target_xy
+                loss_coord_l1 = F.l1_loss(sp_pred, sp_tgt)
+                loss_coord_l2 = F.mse_loss(sp_pred, sp_tgt)
             weighted_coord_l1 = self.weight_coord_l1 * loss_coord_l1
             weighted_coord_l2 = self.weight_coord_l2 * loss_coord_l2
             loss_coord = weighted_coord_l1 + weighted_coord_l2

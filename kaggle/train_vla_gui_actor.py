@@ -19,7 +19,7 @@ Hardware & Optimization Guardrails:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import copy
 import datetime
 import functools
@@ -1051,7 +1051,7 @@ class GroundingDataset(Dataset):
             "avcs/runtime/skills_vault/golden",
         ]
 
-        if dataset_paths is not None:
+        if dataset_paths is not None and dataset_source != "mixed":
             # Explicit dataset paths provided (e.g. unit tests or custom dataset directories)
             for p_str in dataset_paths:
                 p = Path(p_str)
@@ -1088,7 +1088,10 @@ class GroundingDataset(Dataset):
                     self._ingest_jsonl(p, max_samples)
         elif dataset_source in ("hf_showui", "hf_desktop_clean", "mixed"):
             if dataset_source == "mixed":
-                for p_str in default_local_paths:
+                # Ingest ONLY explicitly passed local/LeRobot Windows paths (e.g. demo_10..19)
+                # BEFORE streaming clean Apache-2.0 HF desktop grounding.
+                mixed_local_paths = dataset_paths if dataset_paths is not None else default_local_paths
+                for p_str in mixed_local_paths:
                     p = Path(p_str)
                     if not p.is_absolute() and not p.exists() and (Path(repo_root) / p).exists():
                         p = Path(repo_root) / p
@@ -1096,15 +1099,19 @@ class GroundingDataset(Dataset):
                         continue
                     if p.is_dir() and "golden" in p_str:
                         self._ingest_golden_directory(p)
+                    elif p.is_dir():
+                        self._ingest_lerobot_v3_root(p, max_samples)
                     elif p.is_file() and p.suffix == ".jsonl":
                         self._ingest_jsonl(p, max_samples)
 
-            target_hf = hf_samples if dataset_source in ("hf_showui", "hf_desktop_clean") else max(0, hf_samples - len(self.samples))
+            target_hf = hf_samples if dataset_source in ("hf_showui", "hf_desktop_clean", "mixed") else 0
             if stream_hf and target_hf > 0:
                 is_dist = dist.is_available() and dist.is_initialized()
                 env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
                 env_rank = dist.get_rank() if is_dist else int(os.environ.get("RANK", "0"))
-                cache_prefix = "cache_desktop_clean_v1" if dataset_source == "hf_desktop_clean" else "cache_stage1_v2"
+                use_desktop_clean = dataset_source in ("hf_desktop_clean", "mixed")
+                aspect_tag = "_aspect" if self.preserve_aspect else ""
+                cache_prefix = f"cache_desktop_clean_v1{aspect_tag}" if use_desktop_clean else f"cache_stage1_v2{aspect_tag}"
                 cache_file = os.path.join(
                     self.cache_dir,
                     f"{cache_prefix}_{target_hf}_max{self.max_elements_per_image}.pt",
@@ -1112,7 +1119,7 @@ class GroundingDataset(Dataset):
                 done_sentinel = cache_file + ".done"
                 ingest_fn = (
                     self._ingest_hf_desktop_clean
-                    if dataset_source == "hf_desktop_clean"
+                    if use_desktop_clean
                     else self._ingest_from_hf
                 )
 
@@ -1349,15 +1356,21 @@ class GroundingDataset(Dataset):
                     break
                 if not ep:
                     continue
-                # Keep meaningful actions (click, double/right click, drag, scroll, hotkey, type, stop)
-                # plus up to 1 active wait per episode; fall back to move if episode has only moves.
+                # Keep all active OS actions (click, double/right click, drag, scroll, hotkey, type, stop)
+                # plus evenly sampled mouse_move (action 3) and wait (action 8) frames so all 10 primitives learn cleanly.
                 interactive = [s for s in ep if s.action_kind in (0, 1, 2, 4, 5, 6, 7, 9)]
-                chosen_steps = list(interactive) if interactive else [s for s in ep if s.action_kind == 3]
-                waits_added = 0
-                for s in ep:
-                    if s.action_kind == 8 and s.pixel_diff_ratio > 0.005 and waits_added < 1:
-                        chosen_steps.append(s)
-                        waits_added += 1
+                moves = [s for s in ep if s.action_kind == 3]
+                waits = [s for s in ep if s.action_kind == 8]
+
+                def _evenly_cap(seq: List[Any], cap: int) -> List[Any]:
+                    if len(seq) <= cap:
+                        return list(seq)
+                    step = len(seq) / float(cap)
+                    return [seq[min(len(seq) - 1, int(i * step))] for i in range(cap)]
+
+                chosen_steps = list(interactive) + _evenly_cap(moves, 12) + _evenly_cap(waits, 8)
+                if not chosen_steps:
+                    chosen_steps = list(ep[:4])
 
                 for s in chosen_steps:
                     if len(self.samples) >= max_samples:
@@ -1376,6 +1389,7 @@ class GroundingDataset(Dataset):
                     tx = min(1.0, max(0.0, float(s.target_xy[0])))
                     ty = min(1.0, max(0.0, float(s.target_xy[1])))
                     bbox = [max(0.0, tx - 0.03), max(0.0, ty - 0.03), min(1.0, tx + 0.03), min(1.0, ty + 0.03)]
+                    is_spatial_action = int(s.action_kind) in (0, 1, 2, 3, 4)
                     self.samples.append({
                         "instruction": instr,
                         "action_idx": int(s.action_kind),
@@ -1384,6 +1398,9 @@ class GroundingDataset(Dataset):
                         "image_bytes": s.image_bytes if s.image_bytes else None,
                         "image_path": None,
                         "image_id": f"lerobot_v3:{s.episode_id}",
+                        "is_windows": True,
+                        "action_loss_mask": 1.0,
+                        "spatial_loss_mask": 1.0 if is_spatial_action else 0.0,
                     })
 
     def _ingest_golden_directory(self, golden_dir: Path) -> None:
@@ -1732,6 +1749,9 @@ class GroundingDataset(Dataset):
             "image_bytes": jpeg_bytes,
             "image_path": None,
             "image_id": img_key,
+            "is_windows": False,
+            "action_loss_mask": 0.0,
+            "spatial_loss_mask": 1.0,
         }
 
     def _ingest_os_atlas_desktop_archive(
@@ -1850,9 +1870,10 @@ class GroundingDataset(Dataset):
         if cache_dir:
             try:
                 os.makedirs(cache_dir, exist_ok=True)
+                aspect_tag = "_aspect" if getattr(self, "preserve_aspect", False) else ""
                 cache_path = os.path.join(
                     cache_dir,
-                    f"cache_desktop_clean_v1_{max_samples}_max{max_elements_per_image}.pt",
+                    f"cache_desktop_clean_v1{aspect_tag}_{max_samples}_max{max_elements_per_image}.pt",
                 )
                 if os.path.exists(cache_path):
                     logger.info(f"[HF-CLEAN-CACHE] Loading cached desktop corpus from {cache_path}...")
@@ -2071,9 +2092,13 @@ class GroundingDataset(Dataset):
                         break
             if os.path.exists(cand_p):
                 try:
-                    pil_img = Image.open(cand_p).convert("RGB").resize(
-                        (self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR
-                    )
+                    pil_img = Image.open(cand_p).convert("RGB")
+                    if getattr(self, "preserve_aspect", False):
+                        pil_img = preserve_aspect_resize(pil_img, max_w=self.target_size[1], max_h=self.target_size[0])
+                    elif pil_img.size != (self.target_size[1], self.target_size[0]):
+                        pil_img = pil_img.resize(
+                            (self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR
+                        )
                     arr = np.array(pil_img, dtype=np.uint8).transpose(2, 0, 1)
                     img_tensor = torch.from_numpy(arr)
                 except Exception as e:
@@ -2102,6 +2127,8 @@ class GroundingDataset(Dataset):
             "target_action": torch.tensor(item["action_idx"], dtype=torch.long),
             "target_coord": torch.tensor(item["target_xy"], dtype=torch.float32),
             "target_bbox": torch.tensor(bbox, dtype=torch.float32),
+            "action_loss_mask": torch.tensor(float(item.get("action_loss_mask", 1.0)), dtype=torch.float32),
+            "spatial_loss_mask": torch.tensor(float(item.get("spatial_loss_mask", 1.0)), dtype=torch.float32),
         }
 
 
@@ -2613,6 +2640,8 @@ def load_checkpoint_into_model(
         cleaned_state[clean_k] = v
 
     missing, unexpected = model.load_state_dict(cleaned_state, strict=False)
+    if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
+        model.backbone.multi_patch_pointer_head.float()
     head_missing = [k for k in missing if not k.startswith("backbone.")]
     logger.info(
         f"[RESUME] Loaded {len(cleaned_state)} tensors from {ckpt_file} "
@@ -2625,6 +2654,100 @@ def load_checkpoint_into_model(
         "unexpected": unexpected,
         "lora_config": ckpt_lora,
     }
+
+
+def compute_windows_class_weights(
+    win_samples: Sequence[Dict[str, Any]],
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Computes stabilized inverse-frequency class weights across Windows OS primitives."""
+    if not win_samples:
+        return None
+    counts: Counter[int] = Counter(int(s.get("action_idx", 0)) for s in win_samples)
+    if len(counts) <= 1:
+        return None
+    weights = torch.ones(len(ACTION_VOCAB_10), dtype=torch.float32, device=device)
+    total_n = float(len(win_samples))
+    n_present = float(len(counts))
+    for cls_idx, cnt in counts.items():
+        if 0 <= cls_idx < len(ACTION_VOCAB_10):
+            raw_w = total_n / (n_present * float(max(1, cnt)))
+            weights[cls_idx] = min(4.0, max(0.4, raw_w))
+    present_mean = float(sum(weights[c].item() for c in counts if 0 <= c < len(ACTION_VOCAB_10)) / max(1.0, n_present))
+    if present_mean > 0.0:
+        for c in counts:
+            if 0 <= c < len(ACTION_VOCAB_10):
+                weights[c] = weights[c] / present_mean
+    return weights
+
+
+def build_mixed_train_val(
+    full_dataset: GroundingDataset,
+    *,
+    val_ratio: float = 0.10,
+    windows_mix_ratio: float = 0.18,
+    seed: int = 42,
+) -> Tuple[GroundingDataset, GroundingDataset, List[Dict[str, Any]]]:
+    """Partitions grounding train/val while keeping ALL verified Windows episodes in train with class-balanced oversampling."""
+    win_samples = [s for s in full_dataset.samples if bool(s.get("is_windows", False))]
+    ground_samples = [s for s in full_dataset.samples if not bool(s.get("is_windows", False))]
+
+    if not win_samples or not ground_samples:
+        train_ds, val_ds = full_dataset.split_train_val(val_ratio=val_ratio, seed=seed)
+        return train_ds, val_ds, win_samples
+
+    ground_ds = copy.copy(full_dataset)
+    ground_ds.samples = ground_samples
+    train_ds, val_ds = ground_ds.split_train_val(val_ratio=val_ratio, seed=seed)
+    base_ground = list(train_ds.samples)
+
+    ratio = min(0.45, max(0.05, float(windows_mix_ratio)))
+    target_win = max(len(win_samples), int(round((ratio / max(0.01, 1.0 - ratio)) * len(base_ground))))
+
+    by_cls: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for s in win_samples:
+        by_cls[int(s.get("action_idx", 0))].append(s)
+
+    priority_order = [1, 2, 4, 9, 5, 6, 7, 0, 8, 3]
+    cursors = {k: 0 for k in by_cls}
+    balanced_win: List[Dict[str, Any]] = []
+    while len(balanced_win) < target_win:
+        progressed = False
+        for k in priority_order:
+            pool = by_cls.get(k)
+            if not pool:
+                continue
+            item = pool[cursors[k] % len(pool)]
+            cursors[k] += 1
+            balanced_win.append(item)
+            progressed = True
+            if len(balanced_win) >= target_win:
+                break
+        if not progressed:
+            break
+
+    import random
+    rng = random.Random(seed)
+    rng.shuffle(base_ground)
+    rng.shuffle(balanced_win)
+
+    mixed_train: List[Dict[str, Any]] = []
+    # Deterministically interleave Windows OS batches into grounding stream
+    n_g = len(base_ground)
+    n_w = len(balanced_win)
+    w_idx = 0
+    for g_idx, g_item in enumerate(base_ground):
+        mixed_train.append(g_item)
+        target_w_so_far = int(round(((g_idx + 1) / float(max(1, n_g))) * n_w))
+        while w_idx < target_w_so_far and w_idx < n_w:
+            mixed_train.append(balanced_win[w_idx])
+            w_idx += 1
+    while w_idx < n_w:
+        mixed_train.append(balanced_win[w_idx])
+        w_idx += 1
+
+    train_ds.samples = mixed_train
+    return train_ds, val_ds, balanced_win
 
 
 def run_ddp_training(
@@ -2656,6 +2779,11 @@ def run_ddp_training(
     resume_checkpoint: Optional[str] = None,
     model_backend: str = "custom",
     preserve_aspect: Optional[bool] = None,
+    backbone_lr: Optional[float] = None,
+    head_warmup_steps: int = 0,
+    windows_mix_ratio: float = 0.18,
+    epoch_showdown_samples: int = 0,
+    showdown_max_pixels: int = 1003520,
 ) -> None:
     use_preserve_aspect = (
         bool(preserve_aspect)
@@ -2679,7 +2807,12 @@ def run_ddp_training(
         cache_dir=cache_dir,
         preserve_aspect=use_preserve_aspect,
     )
-    train_dataset, val_dataset = full_dataset.split_train_val(val_ratio=0.10)
+    train_dataset, val_dataset, sampled_win_items = build_mixed_train_val(
+        full_dataset,
+        val_ratio=0.10,
+        windows_mix_ratio=windows_mix_ratio,
+        seed=42,
+    )
     if max_train_samples is not None and len(train_dataset) > max_train_samples:
         train_dataset.samples = train_dataset.samples[:max_train_samples]
     val_eval_dataset = copy.copy(val_dataset)
@@ -2802,30 +2935,66 @@ def run_ddp_training(
         persistent_workers=(loader_workers > 0),
     ) if len(val_eval_dataset) > 0 else None
 
-    # 3. Optimizer (differential LR for LoRA vs heads), Warmup+Cosine LR Scheduler & Rebalanced Loss
-    head_params = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
-    lora_params = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" in n]
-    param_groups = [{"params": head_params, "lr": learning_rate}]
-    if lora_params:
-        param_groups.append({"params": lora_params, "lr": learning_rate * 0.25})
-    trainable_params = head_params + lora_params
-    optimizer = torch.optim.AdamW(param_groups, lr=learning_rate, weight_decay=1e-3)
+    # 3. Optimizer (differential LR: new action/query heads vs pretrained pointer+LoRA), Warmup+Cosine LR Scheduler & Masked Loss
+    new_head_params = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and ("lora_" not in n and "multi_patch_pointer_head." not in n)
+    ]
+    pretrained_params = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and ("lora_" in n or "multi_patch_pointer_head." in n)
+    ]
+    eff_backbone_lr = float(backbone_lr) if backbone_lr is not None else (learning_rate * 0.25)
+    param_groups: List[Dict[str, Any]] = []
+    lr_lambdas = []
+
     steps_per_epoch_optim = max(1, math.ceil(max(1, len(dataloader)) / accum_batches))
     total_optim_steps = max(1, epochs * steps_per_epoch_optim)
     warmup_steps = max(1, min(20, total_optim_steps // 10))
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer,
-        lr_lambda=lambda step: (
-            float(step + 1) / float(warmup_steps)
-            if step < warmup_steps
-            else max(
-                0.05,
-                0.5 * (1.0 + math.cos(math.pi * float(step - warmup_steps) / float(max(1, total_optim_steps - warmup_steps)))),
-            )
-        ),
-    )
+    head_warm = max(0, int(head_warmup_steps))
+
+    def _head_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        return max(
+            0.05,
+            0.5 * (1.0 + math.cos(math.pi * float(step - warmup_steps) / float(max(1, total_optim_steps - warmup_steps)))),
+        )
+
+    def _pretrained_lambda(step: int) -> float:
+        if step < head_warm:
+            return 0.0
+        adj_step = step - head_warm
+        adj_total = max(1, total_optim_steps - head_warm)
+        adj_warm = max(1, min(20, adj_total // 10))
+        if adj_step < adj_warm:
+            return float(adj_step + 1) / float(adj_warm)
+        return max(
+            0.05,
+            0.5 * (1.0 + math.cos(math.pi * float(adj_step - adj_warm) / float(max(1, adj_total - adj_warm)))),
+        )
+
+    if new_head_params:
+        param_groups.append({"params": new_head_params, "lr": learning_rate})
+        lr_lambdas.append(_head_lambda)
+    if pretrained_params:
+        param_groups.append({"params": pretrained_params, "lr": eff_backbone_lr})
+        lr_lambdas.append(_pretrained_lambda)
+    if rank == 0:
+        print(
+            f"Differential LR: heads_lr={learning_rate:.2e} ({sum(p.numel() for p in new_head_params):,} params), "
+            f"pretrained_pointer_lora_lr={eff_backbone_lr:.2e} ({sum(p.numel() for p in pretrained_params):,} params), "
+            f"head_warmup_steps={head_warm}, windows_mix_samples={len(sampled_win_items)}",
+            flush=True,
+        )
+
+    trainable_params = new_head_params + pretrained_params
+    optimizer = torch.optim.AdamW(param_groups, lr=learning_rate, weight_decay=1e-3)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambdas)
+    has_windows_mix = bool(sampled_win_items)
+    action_class_weights = compute_windows_class_weights(sampled_win_items, device=device) if has_windows_mix else None
     criterion = UnifiedMultiTaskLoss(
-        weight_action=0.5,
+        weight_action=(2.5 if has_windows_mix else 0.5),
         weight_coord_l1=10.0,
         weight_coord_l2=10.0,
         weight_patch_ce=5.0,
@@ -2834,6 +3003,8 @@ def run_ddp_training(
     save_path = Path(save_dir)
     if rank == 0:
         save_path.mkdir(parents=True, exist_ok=True)
+    best_guard_score = -1.0
+    best_guard_epoch = 0
 
     # 4. Training Loop
     model.train()
@@ -2885,6 +3056,8 @@ def run_ddp_training(
             target_actions = batch["target_action"].to(device)
             target_coords = batch["target_coord"].to(device)
             target_bboxes = batch["target_bbox"].to(device)
+            action_loss_mask = batch["action_loss_mask"].to(device) if "action_loss_mask" in batch else None
+            spatial_loss_mask = batch["spatial_loss_mask"].to(device) if "spatial_loss_mask" in batch else None
 
             b_len = target_actions.shape[0]
             n_chunks = max(1, math.ceil(b_len / effective_micro_bs))
@@ -2904,6 +3077,8 @@ def run_ddp_training(
                 sub_actions = target_actions[s:e]
                 sub_coords = target_coords[s:e]
                 sub_bboxes = target_bboxes[s:e]
+                sub_act_mask = action_loss_mask[s:e] if action_loss_mask is not None else None
+                sub_sp_mask = spatial_loss_mask[s:e] if spatial_loss_mask is not None else None
 
                 is_final_micro = is_last_batch_in_window and (chunk_idx == n_chunks - 1)
                 sync_ctx = (
@@ -2919,6 +3094,9 @@ def run_ddp_training(
                         target_actions=sub_actions,
                         target_coords=sub_coords,
                         target_bboxes=sub_bboxes,
+                        action_class_weights=action_class_weights,
+                        action_loss_mask=sub_act_mask,
+                        spatial_loss_mask=sub_sp_mask,
                     )
                     step_overflow = bool(outputs.get("backbone_overflow", False))
                     loss = loss_dict["loss"]
@@ -3101,6 +3279,8 @@ def run_ddp_training(
                     v_coords = v_batch["target_coord"].to(device)
                     v_actions = v_batch["target_action"].to(device)
                     v_bboxes = v_batch["target_bbox"].to(device)
+                    v_act_mask = v_batch["action_loss_mask"].to(device) if "action_loss_mask" in v_batch else None
+                    v_sp_mask = v_batch["spatial_loss_mask"].to(device) if "spatial_loss_mask" in v_batch else None
 
                     v_out = unwrapped(v_imgs, queries=v_batch.get("instruction"))
                     v_loss_dict = criterion(
@@ -3108,6 +3288,9 @@ def run_ddp_training(
                         target_actions=v_actions,
                         target_coords=v_coords,
                         target_bboxes=v_bboxes,
+                        action_class_weights=action_class_weights,
+                        action_loss_mask=v_act_mask,
+                        spatial_loss_mask=v_sp_mask,
                     )
                     local_loss_acc += v_loss_dict["loss"].item()
                     local_batches += 1
@@ -3191,14 +3374,90 @@ def run_ddp_training(
         if rank == 0:
             # Save checkpoint (adapter heads + any trained LoRA weights)
             global_epoch = resumed_epoch + epoch
-            ckpt_file = save_path / f"gui_actor_step6_2_epoch_{global_epoch}.pt"
             unwrapped = model.module if hasattr(model, "module") else model
             adapter_state = {
                 k: v
                 for k, v in unwrapped.state_dict().items()
                 if (not k.startswith("backbone.") or ".lora_" in k or "multi_patch_pointer_head." in k)
             }
-            torch.save({
+
+            ep_showdown_strict = -1.0
+            ep_showdown_sub = -1.0
+            ep_win_action_acc = -1.0
+            ep_win_macro_recall = -1.0
+
+            if epoch_showdown_samples > 0 and not dry_run:
+                try:
+                    import eval_gui_actor_showdown as showdown_mod
+                except ImportError:
+                    import importlib.util
+                    eval_path = Path(__file__).resolve().parent / "eval_gui_actor_showdown.py"
+                    spec = importlib.util.spec_from_file_location("eval_gui_actor_showdown", eval_path)
+                    assert spec is not None and spec.loader is not None
+                    showdown_mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(showdown_mod)
+                sd_out = str(save_path / f"showdown_guard_epoch_{global_epoch}.json")
+                sd_summary = showdown_mod.run_evaluation(
+                    limit=int(epoch_showdown_samples),
+                    output_path=sd_out,
+                    max_pixels=int(showdown_max_pixels),
+                    preloaded_model=unwrapped,
+                )
+                ep_showdown_sub = float(sd_summary["subpixel_argmax"]["accuracy_percent"])
+                ep_showdown_strict = max(
+                    ep_showdown_sub,
+                    float(sd_summary["sharpened_centroid"]["accuracy_percent"]),
+                )
+                print(
+                    f"[GUARD-EVAL] Epoch {global_epoch} Showdown ({epoch_showdown_samples} samples, px={showdown_max_pixels}): "
+                    f"subpixel={ep_showdown_sub:.2f}% | best_strict={ep_showdown_strict:.2f}%",
+                    flush=True,
+                )
+
+            if has_windows_mix and dataset_paths and not dry_run:
+                try:
+                    from avcs.train.overfit_check import audit_recorded_coverage, _extract_training_samples
+
+                    cov = audit_recorded_coverage(dataset_paths)
+                    win_eval_items = _extract_training_samples(
+                        cov["episodes"],
+                        max_samples=min(64, max(32, cov["total_steps"])),
+                        balance_classes=True,
+                    )
+                    if win_eval_items:
+                        was_train = unwrapped.training
+                        unwrapped.eval()
+                        per_tot: Counter[int] = Counter()
+                        per_ok: Counter[int] = Counter()
+                        w_ok = 0
+                        with torch.no_grad():
+                            for item in win_eval_items:
+                                img_in = item["image"].unsqueeze(0)
+                                w_out = unwrapped(img_in, queries=[item["instruction"]])
+                                pred_cls = int(w_out["action_logits"].argmax(dim=-1)[0].item())
+                                tgt_cls = int(item["action_idx"])
+                                per_tot[tgt_cls] += 1
+                                if pred_cls == tgt_cls:
+                                    per_ok[tgt_cls] += 1
+                                    w_ok += 1
+                        if was_train:
+                            unwrapped.train()
+                        ep_win_action_acc = (w_ok / float(len(win_eval_items))) * 100.0
+                        ep_win_macro_recall = (
+                            sum((per_ok[c] / float(t)) * 100.0 for c, t in per_tot.items() if t > 0)
+                            / float(max(1, len(per_tot)))
+                        )
+                        print(
+                            f"[GUARD-EVAL] Epoch {global_epoch} Windows 10-Primitive Recall: "
+                            f"action_acc={ep_win_action_acc:.2f}% ({w_ok}/{len(win_eval_items)}), "
+                            f"macro_recall={ep_win_macro_recall:.2f}%",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    logger.warning(f"[GUARD-EVAL] Windows recall eval skipped: {exc}")
+
+            guard_score = ep_showdown_strict if ep_showdown_strict >= 0.0 else (val_strict_acc * 100.0)
+            ckpt_payload = {
                 "epoch": global_epoch,
                 "resumed_from_epoch": resumed_epoch,
                 "model_backend": model_backend,
@@ -3209,8 +3468,29 @@ def run_ddp_training(
                 "val_sharp_acc": val_sharp_acc,
                 "val_subpixel_acc": val_sub_acc,
                 "val_patch_acc": val_patch_acc,
-            }, ckpt_file)
+                "guard_showdown_strict_pct": ep_showdown_strict,
+                "guard_showdown_subpixel_pct": ep_showdown_sub,
+                "guard_windows_action_acc_pct": ep_win_action_acc,
+                "guard_windows_macro_recall_pct": ep_win_macro_recall,
+            }
+            ckpt_file = save_path / f"gui_actor_step6_2_epoch_{global_epoch}.pt"
+            torch.save(ckpt_payload, ckpt_file)
             print(f"Saved trainable adapter checkpoint to: {ckpt_file} ({len(adapter_state)} tensors)", flush=True)
+
+            if guard_score >= best_guard_score:
+                best_guard_score = guard_score
+                best_guard_epoch = global_epoch
+                best_ckpt = save_path / "gui_actor_step6_2_best.pt"
+                torch.save(ckpt_payload, best_ckpt)
+                print(
+                    f"[BEST-CKPT] Updated {best_ckpt} from Epoch {best_guard_epoch} (guard_score={best_guard_score:.2f}%)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[BEST-CKPT] Kept Epoch {best_guard_epoch} ({best_guard_score:.2f}%) over Epoch {global_epoch} ({guard_score:.2f}%)",
+                    flush=True,
+                )
 
         if is_distributed:
             dist.barrier()
@@ -3284,6 +3564,11 @@ def main():
         help="Model architecture: 'custom' (Qwen2.5-VL + external GUIActorPatchPointer) or 'gui_actor_3b' (0-generate MS GUI-Actor-3B + ParallelActionHeads)",
     )
     parser.add_argument("--preserve-aspect", action="store_true", help="Preserve native image aspect ratio (requires batch_size=1)")
+    parser.add_argument("--backbone-lr", type=float, default=None, help="Conservative LR for pretrained LoRA & multi_patch_pointer_head (default: 0.25 * --lr)")
+    parser.add_argument("--head-warmup-steps", type=int, default=0, help="Optimizer steps to warm up new heads before updating pretrained LoRA/pointer weights")
+    parser.add_argument("--windows-mix-ratio", type=float, default=0.18, help="Target fraction of mixed training samples from Windows LeRobot demos (default: 0.18)")
+    parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Run N showdown-clicks-dev samples in-memory at epoch end on rank 0 for best-checkpoint selection")
+    parser.add_argument("--showdown-max-pixels", type=int, default=1003520, help="Visual max_pixels for epoch-end Showdown guard eval (default: 1003520)")
     args = parser.parse_args()
 
     # 0. Pre-cache dataset only mode (CPU-only, zero GPU/DDP overhead)
@@ -3371,6 +3656,11 @@ def main():
         resume_checkpoint=args.resume_checkpoint,
         model_backend=args.model_backend,
         preserve_aspect=(True if args.preserve_aspect else None),
+        backbone_lr=args.backbone_lr,
+        head_warmup_steps=args.head_warmup_steps,
+        windows_mix_ratio=args.windows_mix_ratio,
+        epoch_showdown_samples=args.epoch_showdown_samples,
+        showdown_max_pixels=args.showdown_max_pixels,
     )
 
 
