@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -60,10 +61,12 @@ class FastVLAInferenceEngine:
         checkpoint_path: Optional[str] = None,
         dry_run: bool = True,
         max_pixels: int = 560 * 896,
-        coord_strategy: str = "sharpened",
+        coord_strategy: Optional[str] = None,
         temperature: float = 0.05,
         min_peak_probability: float = 0.75,
         fail_closed_wait: bool = False,
+        model_backend: str = "auto",
+        scroll_head_trained: bool = False,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -77,7 +80,9 @@ class FastVLAInferenceEngine:
         self.canonical_resolution = canonical_resolution
         self.checkpoint_path = checkpoint_path
         self.checkpoint_loaded = False
-        self.coord_strategy = (coord_strategy or "sharpened").strip().lower()
+        self.max_pixels = int(max_pixels)
+        self.model_backend = (model_backend or "auto").strip().lower()
+        self.scroll_head_trained = bool(scroll_head_trained)
         self.temperature = float(temperature)
         self.min_peak_probability = float(min_peak_probability)
         self.fail_closed_wait = bool(fail_closed_wait)
@@ -96,11 +101,21 @@ class FastVLAInferenceEngine:
         else:
             self.model = self._build_default_model(
                 dry_run=dry_run,
-                max_pixels=max_pixels,
+                max_pixels=self.max_pixels,
                 checkpoint_path=checkpoint_path,
+                model_backend=self.model_backend,
             )
 
         is_qwen_actor = hasattr(self.model, "extract_features") and hasattr(self.model, "patch_proj")
+        is_singlepass = hasattr(self.model, "generate_calls") and hasattr(self.model, "query_proj")
+        if is_singlepass and self.model_backend == "auto":
+            self.model_backend = "gui_actor_3b"
+        if coord_strategy is not None:
+            self.coord_strategy = coord_strategy.strip().lower()
+        else:
+            self.coord_strategy = "subpixel" if (is_singlepass or self.model_backend == "gui_actor_3b") else "sharpened"
+
+        preserves_fp32_heads = is_qwen_actor or is_singlepass
         if getattr(self.model, "load_in_4bit", False):
             for m_name, child in self.model.named_children():
                 if m_name != "backbone":
@@ -109,9 +124,9 @@ class FastVLAInferenceEngine:
             self.model.to(self.device)
         self.model.eval()
 
-        # Precision handling: keep QwenGUIActorModel adapter heads in FP32 while backbone uses auto FP16/BF16
+        # Precision handling: keep adapter/pointer heads in FP32 while backbone uses auto FP16/BF16
         if self.device.type == "cuda":
-            if self.precision in ("fp16", "half") and not is_qwen_actor:
+            if self.precision in ("fp16", "half") and not preserves_fp32_heads:
                 self.model = self.model.half()
             elif self.precision in ("fp8", "e4m3"):
                 self._apply_fp8_quantization()
@@ -130,14 +145,15 @@ class FastVLAInferenceEngine:
             if enable_rolling_kv
             else None
         )
-        if self.device.type == "cuda" and self.precision in ("fp16", "half") and not is_qwen_actor:
+        if self.device.type == "cuda" and self.precision in ("fp16", "half") and not preserves_fp32_heads:
             if self.pruner is not None:
                 self.pruner = self.pruner.half()
             if self.memory is not None:
                 self.memory = self.memory.half()
 
         logger.info(
-            f"FastVLAInferenceEngine initialized on {self.device} (precision={self.precision}, "
+            f"FastVLAInferenceEngine initialized on {self.device} (backend={self.model_backend}, "
+            f"precision={self.precision}, coord_strategy={self.coord_strategy}, max_pixels={self.max_pixels}, "
             f"token_pruning={self.enable_token_pruning}, rolling_kv={self.enable_rolling_kv}, "
             f"cuda_graphs={self.enable_cuda_graphs}, ckpt_loaded={self.checkpoint_loaded})"
         )
@@ -154,12 +170,14 @@ class FastVLAInferenceEngine:
         enable_token_pruning: bool = False,
         target_token_budget: int = 400,
         enable_rolling_kv: bool = True,
-        coord_strategy: str = "sharpened",
+        coord_strategy: Optional[str] = None,
         temperature: float = 0.05,
         min_peak_probability: float = 0.75,
         fail_closed_wait: bool = True,
+        model_backend: str = "auto",
+        scroll_head_trained: bool = False,
     ) -> "FastVLAInferenceEngine":
-        """Constructs a production FastVLAInferenceEngine from a trained Step-6.2 LoRA/head checkpoint."""
+        """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
             device=device,
             precision=precision,
@@ -173,6 +191,8 @@ class FastVLAInferenceEngine:
             temperature=temperature,
             min_peak_probability=min_peak_probability,
             fail_closed_wait=fail_closed_wait,
+            model_backend=model_backend,
+            scroll_head_trained=scroll_head_trained,
         )
 
     def _build_default_model(
@@ -181,13 +201,70 @@ class FastVLAInferenceEngine:
         dry_run: bool = True,
         max_pixels: int = 560 * 896,
         checkpoint_path: Optional[str] = None,
+        model_backend: str = "auto",
     ) -> nn.Module:
-        """Constructs GUI-Actor model with 512-dim widened heads and optional trained checkpoint."""
-        from pathlib import Path
+        """Constructs single-pass GUI-Actor model (gui_actor_3b or custom) and restores any checkpoint."""
         import importlib.util
 
-        if checkpoint_path is not None and not Path(checkpoint_path).is_file():
-            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+        ckpt_blob: Optional[Dict[str, Any]] = None
+        resolved_backend = (model_backend or "auto").strip().lower()
+        if checkpoint_path is not None:
+            ckpt_file = Path(checkpoint_path)
+            if not ckpt_file.is_file():
+                raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+            loaded_raw = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+            if not isinstance(loaded_raw, dict):
+                raise ValueError(f"Invalid checkpoint payload in {ckpt_file}: expected dict, got {type(loaded_raw).__name__}")
+            ckpt_blob = loaded_raw
+            if resolved_backend == "auto":
+                resolved_backend = str(ckpt_blob.get("model_backend") or "custom").strip().lower()
+            if ckpt_blob.get("scroll_head_trained"):
+                self.scroll_head_trained = True
+
+        self.model_backend = resolved_backend
+
+        if resolved_backend == "gui_actor_3b":
+            from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+
+            qdim = 512
+            hdim = 2048
+            cleaned_state: Optional[Dict[str, Any]] = None
+            if ckpt_blob is not None:
+                raw_state = ckpt_blob.get("model_state_dict", ckpt_blob)
+                if not isinstance(raw_state, dict) or len(raw_state) == 0:
+                    raise ValueError(f"Empty model_state_dict in checkpoint {checkpoint_path}")
+                cleaned_state = {
+                    (k[len("module."):] if k.startswith("module.") else k): v
+                    for k, v in raw_state.items()
+                }
+                q_proj_w = cleaned_state.get("query_proj.0.weight")
+                if torch.is_tensor(q_proj_w) and q_proj_w.dim() == 2:
+                    qdim = int(q_proj_w.shape[0])
+                    hdim = int(q_proj_w.shape[1])
+
+            model = MSGUIActorSinglePassVLA(
+                max_pixels=int(max_pixels),
+                backbone_dtype="auto",
+                query_dim=qdim,
+                backbone_hidden_dim=hdim,
+                train_pointer_head=True,
+                dry_run=bool(dry_run),
+            )
+            if ckpt_blob is not None and cleaned_state is not None:
+                ckpt_lora = ckpt_blob.get("lora_config")
+                if not dry_run and isinstance(ckpt_lora, dict) and int(ckpt_lora.get("lora_layers", 0)) > 0:
+                    if getattr(model, "lora_config", None) is None:
+                        model.enable_lora(
+                            lora_layers=int(ckpt_lora["lora_layers"]),
+                            r=int(ckpt_lora.get("r", 16)),
+                            lora_alpha=float(ckpt_lora.get("lora_alpha", 32.0)),
+                            lora_dropout=float(ckpt_lora.get("lora_dropout", 0.05)),
+                        )
+                model.load_state_dict(cleaned_state, strict=False)
+                if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
+                    model.backbone.multi_patch_pointer_head.float()
+                self.checkpoint_loaded = True
+            return model
 
         try:
             train_script = Path(__file__).resolve().parent.parent.parent / "kaggle" / "train_vla_gui_actor.py"
@@ -291,70 +368,93 @@ class FastVLAInferenceEngine:
 
         raise ValueError(f"Unsupported image type: {type(image)}")
 
+    def _to_native_pil(self, image: Union[Image.Image, np.ndarray, bytes]) -> Image.Image:
+        if isinstance(image, bytes):
+            image = decode_turbo_jpeg(image)
+        if isinstance(image, Image.Image):
+            return image.convert("RGB")
+        if isinstance(image, np.ndarray):
+            arr = image
+            if arr.ndim == 2:
+                return Image.fromarray(arr.astype(np.uint8), mode="L").convert("RGB")
+            if arr.shape[-1] == 4:
+                arr = arr[:, :, :3]
+            return Image.fromarray(arr.astype(np.uint8), mode="RGB")
+        raise ValueError(f"Unsupported image type: {type(image)}")
+
     def act(
         self,
         image: Union[Image.Image, np.ndarray, bytes],
         instruction: str = "Perform action",
-        canvas_w: int = 1280,
-        canvas_h: int = 800,
+        canvas_w: Optional[int] = None,
+        canvas_h: Optional[int] = None,
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Executes a single end-to-end forward step in sub-350ms."""
         t0 = time.perf_counter()
 
-        # 1. Preprocess & Turbo JPEG decode
-        tensor, (in_w, in_h) = self.preprocess_image(image)
-        tensor = tensor.to(device=self.device)
-        if self.precision in ("fp16", "half"):
-            tensor = tensor.half()
+        is_singlepass = hasattr(self.model, "generate_calls") and hasattr(self.model, "query_proj")
+        if is_singlepass:
+            pil_img = self._to_native_pil(image)
+            in_w, in_h = pil_img.size
+            gh = max(1, in_h // 28)
+            gw = max(1, in_w // 28)
+            with torch.no_grad():
+                out = self.model([pil_img], queries=[instruction])
+        else:
+            # 1. Preprocess & Turbo JPEG decode
+            tensor, (in_w, in_h) = self.preprocess_image(image)
+            tensor = tensor.to(device=self.device)
+            if self.precision in ("fp16", "half"):
+                tensor = tensor.half()
 
-        # 2. Dynamic non-square patch grid computation
-        # (H_patches, W_patches) = (H_grid // 2, W_grid // 2) matching native canvas aspect ratio
-        gh = max(2, self.canonical_resolution[0] // 28)
-        gw = max(2, self.canonical_resolution[1] // 28)
-        grid_thw = torch.tensor([[1, gh * 2, gw * 2]], dtype=torch.long, device=self.device)
+            # 2. Dynamic non-square patch grid computation
+            # (H_patches, W_patches) = (H_grid // 2, W_grid // 2) matching native canvas aspect ratio
+            gh = max(2, self.canonical_resolution[0] // 28)
+            gw = max(2, self.canonical_resolution[1] // 28)
+            grid_thw = torch.tensor([[1, gh * 2, gw * 2]], dtype=torch.long, device=self.device)
 
-        # 3. Session memory lookup for rolling KV (thread-safe & bounded)
-        mem_state = None
-        if self.enable_rolling_kv and session_id:
-            with self._memory_lock:
-                if session_id not in self.session_memories:
-                    if len(self.session_memories) >= self._max_sessions:
-                        self.session_memories.popitem(last=False)
-                    self.session_memories[session_id] = RollingMemoryState(
-                        max_history_steps=self.max_history_steps
-                    )
-                else:
-                    self.session_memories.move_to_end(session_id)
-                mem_state = self.session_memories[session_id]
+            # 3. Session memory lookup for rolling KV (thread-safe & bounded)
+            mem_state = None
+            if self.enable_rolling_kv and session_id:
+                with self._memory_lock:
+                    if session_id not in self.session_memories:
+                        if len(self.session_memories) >= self._max_sessions:
+                            self.session_memories.popitem(last=False)
+                        self.session_memories[session_id] = RollingMemoryState(
+                            max_history_steps=self.max_history_steps
+                        )
+                    else:
+                        self.session_memories.move_to_end(session_id)
+                    mem_state = self.session_memories[session_id]
 
-        # 4. Model forward execution (pass instruction when supported by model signature)
-        forward_kwargs: Dict[str, Any] = {
-            "image_grid_thw": grid_thw,
-            "grid_hw": (gh, gw),
-            "memory_state": mem_state,
-        }
-        try:
-            sig = inspect.signature(self.model.forward)
-            params = sig.parameters
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if "goals" in params or has_var_kw:
-                forward_kwargs["goals"] = [instruction]
-            elif "queries" in params:
-                forward_kwargs["queries"] = [instruction]
-            elif "instruction" in params:
-                forward_kwargs["instruction"] = instruction
-        except (TypeError, ValueError):
-            pass
-
-        with torch.no_grad():
+            # 4. Model forward execution (pass instruction when supported by model signature)
+            forward_kwargs: Dict[str, Any] = {
+                "image_grid_thw": grid_thw,
+                "grid_hw": (gh, gw),
+                "memory_state": mem_state,
+            }
             try:
-                out = self.model(tensor, **forward_kwargs)
-            except TypeError:
+                sig = inspect.signature(self.model.forward)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if "goals" in params or has_var_kw:
+                    forward_kwargs["goals"] = [instruction]
+                elif "queries" in params:
+                    forward_kwargs["queries"] = [instruction]
+                elif "instruction" in params:
+                    forward_kwargs["instruction"] = instruction
+            except (TypeError, ValueError):
+                pass
+
+            with torch.no_grad():
                 try:
-                    out = self.model(tensor, [instruction])
+                    out = self.model(tensor, **forward_kwargs)
                 except TypeError:
-                    out = self.model(tensor)
+                    try:
+                        out = self.model(tensor, [instruction])
+                    except TypeError:
+                        out = self.model(tensor)
 
         # 5. Extract predicted discrete action, calibrated peak_probability, and coordinates
         if isinstance(out, dict):
@@ -402,28 +502,45 @@ class FastVLAInferenceEngine:
             target_coords = sharpened_coords if sharpened_coords is not None else (subpixel_coords if subpixel_coords is not None else soft_coords)
 
         # Fail-closed capability kernel safety check on point actions
-        point_ops = {"left_click", "right_click", "double_click", "drag"}
+        point_ops = {"left_click", "right_click", "double_click", "drag", "drag_start"}
         authorized = math.isfinite(peak_probability) and (
             (act_name not in point_ops) or (peak_probability >= self.min_peak_probability)
         )
         if self.fail_closed_wait and not authorized:
             act_name = "wait"
 
+        eff_w = int(canvas_w) if canvas_w is not None else (int(in_w) if is_singlepass else 1280)
+        eff_h = int(canvas_h) if canvas_h is not None else (int(in_h) if is_singlepass else 800)
+
         # Coordinates normalized [0, 1] mapped to canvas pixels
         if target_coords is not None:
             norm_xy = target_coords[0].detach().cpu().float().numpy().tolist()
             nx = float(np.clip(norm_xy[0], 0.0, 1.0)) if math.isfinite(norm_xy[0]) else 0.5
             ny = float(np.clip(norm_xy[1], 0.0, 1.0)) if math.isfinite(norm_xy[1]) else 0.5
-            pixel_x = min(int(round(nx * canvas_w)), canvas_w - 1)
-            pixel_y = min(int(round(ny * canvas_h)), canvas_h - 1)
+            pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
+            pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
             coord = [pixel_x, pixel_y]
         else:
             nx, ny = 0.5, 0.5
-            coord = [canvas_w // 2, canvas_h // 2]
+            coord = [eff_w // 2, eff_h // 2]
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
+        raw_sd = out.get("scroll_delta") if isinstance(out, dict) else getattr(out, "scroll_delta", None)
+        scroll_delta_val: Optional[List[int]] = None
+        if self.scroll_head_trained and torch.is_tensor(raw_sd) and raw_sd.numel() >= 2:
+            sd_list = raw_sd.reshape(-1)[:2].detach().cpu().float().tolist()
+            if all(math.isfinite(v) for v in sd_list):
+                sx_d, sy_d = int(round(sd_list[0])), int(round(sd_list[1]))
+                if sx_d != 0 or sy_d != 0:
+                    scroll_delta_val = [sx_d, sy_d]
 
         raw_response = f'{{"action": "{act_name}", "coordinate": [{coord[0]}, {coord[1]}]}}'
+        grid_hw_out = out.get("grid_hw") if isinstance(out, dict) else (gh, gw)
+        tok_cnt = (
+            (int(grid_hw_out[0]) * int(grid_hw_out[1]))
+            if isinstance(grid_hw_out, (tuple, list)) and len(grid_hw_out) == 2
+            else (gh * gw)
+        )
 
         return {
             "action": act_name,
@@ -433,9 +550,13 @@ class FastVLAInferenceEngine:
             "authorized": authorized,
             "coord_strategy": self.coord_strategy,
             "checkpoint_loaded": self.checkpoint_loaded,
+            "model_backend": self.model_backend,
+            "max_pixels": self.max_pixels,
+            "generate_calls": int(out.get("generate_calls", 0)) if isinstance(out, dict) else 0,
+            "scroll_delta": scroll_delta_val,
             "raw_response": raw_response,
             "latency_ms": round(dt_ms, 2),
-            "token_count": self.target_token_budget if self.enable_token_pruning else (gh * gw),
+            "token_count": self.target_token_budget if self.enable_token_pruning else tok_cnt,
             "engine": "FastVLA-Production",
             "precision": self.precision,
             "cuda_graph": self._cuda_graph_active,

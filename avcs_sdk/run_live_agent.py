@@ -17,11 +17,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
+from pathlib import Path
 import re
 import sys
 import time
 from typing import List, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw
 
 # Ensure safe UTF-8 output on Windows consoles
 if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
@@ -137,6 +142,101 @@ def _resolve_screen_point(
     return None
 
 
+_DPI_CONTEXT_APPLIED = False
+
+
+def ensure_windows_dpi_awareness() -> str:
+    """Enforce Win32 PER_MONITOR_AWARE_V2 (-4) so normalized [0, 1] points match 150% DPI pixels with 0.0 px drift."""
+    global _DPI_CONTEXT_APPLIED
+    if sys.platform != "win32":
+        return "non_win32"
+    if _DPI_CONTEXT_APPLIED:
+        return "PER_MONITOR_AWARE_V2"
+    try:
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                _DPI_CONTEXT_APPLIED = True
+                return "PER_MONITOR_AWARE_V2"
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore
+        if shcore.SetProcessDpiAwareness(2) == 0:
+            _DPI_CONTEXT_APPLIED = True
+            return "PROCESS_PER_MONITOR_DPI_AWARE"
+    except Exception:
+        pass
+    try:
+        if ctypes.windll.user32.SetProcessDPIAware():
+            _DPI_CONTEXT_APPLIED = True
+            return "PROCESS_DPI_AWARE"
+    except Exception:
+        pass
+    return "unavailable"
+
+
+def is_kill_switch_pressed(motor: Optional[HandMotor] = None) -> Tuple[bool, str]:
+    """Check both Escape key hardware emergency kill-switch and 4-corner cursor breakout failsafe."""
+    if motor is not None:
+        try:
+            if motor.is_failsafe_tripped():
+                return True, "corner_breakout_failsafe"
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        try:
+            state = int(ctypes.windll.user32.GetAsyncKeyState(0x1B))
+            if state & 0x8000:
+                return True, "esc_key_kill_switch"
+        except Exception:
+            pass
+    return False, ""
+
+
+def save_dry_run_overlay_png(
+    frame: np.ndarray,
+    out_path: Path,
+    *,
+    action: str,
+    point_px: Optional[Tuple[int, int]],
+    peak_probability: float,
+    allowed: bool,
+    reason: str,
+    turn: int,
+) -> Path:
+    """Render predicted crosshair + action + CapabilityKernel decision overlay PNG for safe dry-run review."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(frame)
+    if arr.ndim == 2:
+        pil_img = Image.fromarray(arr.astype(np.uint8), mode="L").convert("RGB")
+    elif arr.shape[-1] == 4:
+        pil_img = Image.fromarray(arr[:, :, :3].astype(np.uint8), mode="RGB")
+    else:
+        pil_img = Image.fromarray(arr[:, :, :3].astype(np.uint8), mode="RGB")
+
+    draw = ImageDraw.Draw(pil_img)
+    w, h = pil_img.size
+    if point_px is not None:
+        px = max(0, min(w - 1, int(point_px[0])))
+        py = max(0, min(h - 1, int(point_px[1])))
+        r = 14
+        draw.ellipse((px - r, py - r, px + r, py + r), outline=(255, 48, 48), width=3)
+        draw.line((px - r - 6, py, px + r + 6, py), fill=(255, 48, 48), width=2)
+        draw.line((px, py - r - 6, px, py + r + 6), fill=(255, 48, 48), width=2)
+        draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=(255, 255, 0))
+
+    badge = "ALLOW" if allowed else "BLOCK"
+    hud = (
+        f"Turn {turn} | act={action} | peak={peak_probability:.3f} | "
+        f"kernel={badge} ({reason[:64]})"
+    )
+    draw.rectangle((0, 0, w, 28), fill=(15, 18, 24))
+    draw.text((8, 6), hud, fill=(90, 245, 140) if allowed else (255, 110, 110))
+    pil_img.save(out_path, format="PNG")
+    return out_path
+
+
 def _authorize_live_action(
     kernel: CapabilityKernel,
     *,
@@ -168,13 +268,21 @@ def run_agent(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     granted_ops: Optional[List[str]] = None,
+    checkpoint_path: Optional[str] = None,
+    model_backend: str = "auto",
+    max_pixels: int = 560 * 896,
+    coord_strategy: Optional[str] = None,
+    overlay_dir: str = "runs/live_dry_run_overlays",
+    fixture_image: Optional[str] = None,
 ) -> None:
+    dpi_mode = ensure_windows_dpi_awareness()
     print("\n[AVCS Agent] Initializing Autonomous Live Agent...")
     print(f"[Objective]: {goal}")
+    print(f"[DPI Awareness]: {dpi_mode}")
     if dry_run:
-        print("[Safety Mode]: DRY-RUN active (Physical actuation bypassed). Corner breakout active.\n")
+        print(f"[Safety Mode]: DRY-RUN active (Physical actuation bypassed; overlays -> {overlay_dir}). Corner breakout active.\n")
     else:
-        print("[Safety Mode]: LIVE ACTUATION active (CapabilityKernel gated). Move cursor to any screen corner to abort.\n")
+        print("[Safety Mode]: LIVE ACTUATION active (CapabilityKernel gated). Press ESC or move cursor to any corner to abort.\n")
 
     active_grants = (
         tuple(granted_ops)
@@ -185,12 +293,52 @@ def run_agent(
         granted_ops=active_grants if not dry_run else (),
         min_peak_probability=0.75,
     )
+    preview_kernel = CapabilityKernel(
+        granted_ops=tuple(KERNEL_MUTATING_OPS),
+        min_peak_probability=0.75,
+    )
+
+    vla_engine = None
+    backend_norm = (model_backend or "auto").strip().lower()
+    if checkpoint_path or backend_norm == "gui_actor_3b":
+        from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+        use_mock_weights = dry_run and not checkpoint_path
+        if checkpoint_path:
+            vla_engine = FastVLAInferenceEngine.from_checkpoint(
+                checkpoint_path,
+                dry_run=use_mock_weights,
+                max_pixels=int(max_pixels),
+                coord_strategy=coord_strategy or "subpixel",
+                min_peak_probability=0.75,
+                fail_closed_wait=False,
+                model_backend=backend_norm,
+            )
+        else:
+            vla_engine = FastVLAInferenceEngine(
+                dry_run=use_mock_weights,
+                max_pixels=int(max_pixels),
+                coord_strategy=coord_strategy or "subpixel",
+                min_peak_probability=0.75,
+                fail_closed_wait=False,
+                model_backend=backend_norm,
+            )
+        print(
+            f"[Single-Pass VLA] backend={vla_engine.model_backend} | coord={vla_engine.coord_strategy} "
+            f"| max_pixels={vla_engine.max_pixels} | ckpt_loaded={vla_engine.checkpoint_loaded}"
+        )
 
     eye = EyeStream()
     fovea = FoveaReader()
     narrator = LiveNarrator()
     motor = HandMotor()
-    brain = LLMBridge(api_key=api_key, base_url=base_url)
+    brain = LLMBridge(api_key=api_key, base_url=base_url, vla_engine=vla_engine)
+
+    fixture_frame: Optional[np.ndarray] = None
+    if fixture_image:
+        with Image.open(fixture_image) as fim:
+            fixture_frame = np.asarray(fim.convert("RGB"), dtype=np.uint8)
+        eye.grab_screen = lambda: fixture_frame  # type: ignore[method-assign]
 
     # Prefrontal Cognitive Mission Operators
     planner = CognitivePlanner()
@@ -210,6 +358,10 @@ def run_agent(
     last_ripple = None
 
     for turn in range(1, max_turns + 1):
+        tripped, trip_reason = is_kill_switch_pressed(motor)
+        if tripped and not dry_run:
+            print(f"[SAFETY] Hardware kill-switch triggered ({trip_reason}); halting live agent.")
+            break
         print(f"--- [Turn {turn}/{max_turns}] ---")
 
         # Check if plan is already completed
@@ -277,9 +429,21 @@ def run_agent(
                 print("[LLMBridge] No local VLA weights loaded; using offline heuristic planner.")
 
             act = directive.action.lower()
+            peak_prob = float(getattr(directive, "confidence", 0.0))
 
             if act in ("finish", "stop", "abort"):
                 print(f"[AVCS Agent] Task {act}: {directive.reason}")
+                if dry_run:
+                    save_dry_run_overlay_png(
+                        eye_frame.raw_frame,
+                        Path(overlay_dir) / f"turn_{turn:03d}_{act}.png",
+                        action=act,
+                        point_px=None,
+                        peak_probability=peak_prob,
+                        allowed=True,
+                        reason=directive.reason or act,
+                        turn=turn,
+                    )
                 if act != "abort" and current_step:
                     planner.mark_step_complete(current_step.id, directive.reason)
                 elif act == "abort":
@@ -288,7 +452,19 @@ def run_agent(
 
             if act == "wait":
                 print("[AVCS Agent] Waiting for screen content to settle...")
-                time.sleep(1.0)
+                if dry_run:
+                    save_dry_run_overlay_png(
+                        eye_frame.raw_frame,
+                        Path(overlay_dir) / f"turn_{turn:03d}_wait.png",
+                        action="wait",
+                        point_px=None,
+                        peak_probability=peak_prob,
+                        allowed=True,
+                        reason="wait",
+                        turn=turn,
+                    )
+                else:
+                    time.sleep(1.0)
                 if current_step and current_step.action_type == "wait":
                     planner.mark_step_complete(current_step.id, "wait completed")
                 continue
@@ -307,12 +483,16 @@ def run_agent(
                     print(f"[Hand Motor] {act} at ({screen_x}, {screen_y}) targeting {desc}...")
 
                     if not dry_run:
+                        tripped, trip_reason = is_kill_switch_pressed(motor)
+                        if tripped:
+                            print(f"[SAFETY] Halted before {act}: {trip_reason}")
+                            break
                         allowed, cap_reason = _authorize_live_action(
                             capability_kernel,
                             op=act,
                             query=directive.target or step_desc,
                             source=directive.source,
-                            peak_probability=float(getattr(directive, "confidence", 0.0)),
+                            peak_probability=peak_prob,
                             point_norm=norm_pt,
                             frame=eye_frame.raw_frame,
                         )
@@ -353,11 +533,49 @@ def run_agent(
                             print("[WARNING] Motor movement halted by corner breakout failsafe.")
                             break
                     else:
-                        print(f"[DRY RUN] Physical {act} bypassed (pass --live to authorize physical mouse actions).")
+                        prev_ok, prev_reason = _authorize_live_action(
+                            preview_kernel,
+                            op=act,
+                            query=directive.target or step_desc,
+                            source=directive.source,
+                            peak_probability=peak_prob,
+                            point_norm=norm_pt,
+                            frame=eye_frame.raw_frame,
+                        )
+                        fh, fw = eye_frame.raw_frame.shape[:2]
+                        ov_px = (int(round(norm_pt[0] * fw)), int(round(norm_pt[1] * fh)))
+                        ov_file = save_dry_run_overlay_png(
+                            eye_frame.raw_frame,
+                            Path(overlay_dir) / f"turn_{turn:03d}_{act}.png",
+                            action=act,
+                            point_px=ov_px,
+                            peak_probability=peak_prob,
+                            allowed=prev_ok,
+                            reason=prev_reason,
+                            turn=turn,
+                        )
+                        print(
+                            f"[DRY RUN] {act} preview={'ALLOW' if prev_ok else 'BLOCK'} ({prev_reason}) | "
+                            f"overlay={ov_file} (physical actuation bypassed)."
+                        )
                         if current_step:
                             planner.mark_step_complete(current_step.id, f"dry run {act}")
 
             elif act in ("left_click_drag", "drag", "drag_start"):
+                if directive.end_coordinate is None:
+                    print(f"[CapabilityKernel] Fail-closed NOOP for {act}: missing/untrained end_coordinate payload.")
+                    if dry_run:
+                        save_dry_run_overlay_png(
+                            eye_frame.raw_frame,
+                            Path(overlay_dir) / f"turn_{turn:03d}_{act}_noop.png",
+                            action=act,
+                            point_px=directive.coordinate,
+                            peak_probability=peak_prob,
+                            allowed=False,
+                            reason="missing end_coordinate -> safe NOOP",
+                            turn=turn,
+                        )
+                    continue
                 start_res = _resolve_screen_point(
                     eye, elements, directive.start_coordinate or directive.coordinate, directive.target
                 )
@@ -367,12 +585,16 @@ def run_agent(
                     (ex, ey), end_norm, end_desc = end_res
                     print(f"[Hand Motor] Dragging from ({sx}, {sy}) [{start_desc}] to ({ex}, {ey}) [{end_desc}]...")
                     if not dry_run:
+                        tripped, trip_reason = is_kill_switch_pressed(motor)
+                        if tripped:
+                            print(f"[SAFETY] Halted before drag: {trip_reason}")
+                            break
                         allowed, cap_reason = _authorize_live_action(
                             capability_kernel,
                             op="drag",
                             query=directive.target or step_desc,
                             source=directive.source,
-                            peak_probability=float(getattr(directive, "confidence", 0.0)),
+                            peak_probability=peak_prob,
                             point_norm=end_norm,
                             frame=eye_frame.raw_frame,
                         )
@@ -399,20 +621,36 @@ def run_agent(
                             planner.mark_step_complete(current_step.id, "dry run drag")
 
             elif act == "scroll":
-                delta = -3
-                if directive.scroll_delta:
-                    dx, dy = directive.scroll_delta
-                    delta = dy if dy != 0 else dx
+                if not directive.scroll_delta or directive.scroll_delta == (0, 0):
+                    print("[CapabilityKernel] Fail-closed NOOP for scroll: missing/untrained scroll_delta payload.")
+                    if dry_run:
+                        save_dry_run_overlay_png(
+                            eye_frame.raw_frame,
+                            Path(overlay_dir) / f"turn_{turn:03d}_scroll_noop.png",
+                            action="scroll",
+                            point_px=directive.coordinate,
+                            peak_probability=peak_prob,
+                            allowed=False,
+                            reason="missing/untrained scroll_delta -> safe NOOP",
+                            turn=turn,
+                        )
+                    continue
+                dx, dy = directive.scroll_delta
+                delta = dy if dy != 0 else dx
                 resolved = _resolve_screen_point(eye, elements, directive.coordinate, directive.target) if directive.coordinate else None
                 sx, sy = resolved[0] if resolved is not None else (None, None)
                 print(f"[Hand Motor] Scrolling wheel delta={delta}" + (f" at ({sx}, {sy})" if sx is not None else ""))
                 if not dry_run:
+                    tripped, trip_reason = is_kill_switch_pressed(motor)
+                    if tripped:
+                        print(f"[SAFETY] Halted before scroll: {trip_reason}")
+                        break
                     allowed, cap_reason = _authorize_live_action(
                         capability_kernel,
                         op="scroll",
                         query=directive.target or step_desc,
                         source=directive.source,
-                        peak_probability=float(getattr(directive, "confidence", 0.0)),
+                        peak_probability=peak_prob,
                         point_norm=None,
                         frame=eye_frame.raw_frame,
                     )
@@ -432,45 +670,80 @@ def run_agent(
                     planner.mark_step_complete(current_step.id, f"scrolled delta={delta}")
 
             elif act in ("hotkey", "key"):
-                keys = directive.keys or ([directive.target] if directive.target else ([directive.text] if directive.text else []))
-                if keys:
-                    print(f"[Hand Motor] Sending key/hotkey: {keys}")
-                    if not dry_run:
-                        allowed, cap_reason = _authorize_live_action(
-                            capability_kernel,
-                            op="hotkey" if len(keys) > 1 else "press_key",
-                            query="+".join(keys),
-                            source=directive.source,
-                            peak_probability=float(getattr(directive, "confidence", 0.0)),
-                            point_norm=None,
-                            frame=eye_frame.raw_frame,
+                keys = directive.keys or []
+                if not keys:
+                    print(f"[CapabilityKernel] Fail-closed NOOP for {act}: missing/untrained keys payload.")
+                    if dry_run:
+                        save_dry_run_overlay_png(
+                            eye_frame.raw_frame,
+                            Path(overlay_dir) / f"turn_{turn:03d}_{act}_noop.png",
+                            action=act,
+                            point_px=None,
+                            peak_probability=peak_prob,
+                            allowed=False,
+                            reason="missing/untrained keys -> safe NOOP",
+                            turn=turn,
                         )
-                        if not allowed:
-                            print(f"[CapabilityKernel] Refused {act}: {cap_reason}")
-                            continue
-                        try:
-                            if len(keys) == 1:
-                                motor.key(keys[0])
-                            else:
-                                motor.hotkey(*keys)
-                            last_action = f"hotkey {'+'.join(keys)}"
-                        except RuntimeError as exc:
-                            print(f"[SAFETY] Key injection halted by fail-safe: {exc}")
-                            break
-                    else:
-                        print("[DRY RUN] Physical hotkey bypassed (pass --live to authorize real keystrokes).")
-                    if current_step:
-                        planner.mark_step_complete(current_step.id, f"hotkey {'+'.join(keys)}")
+                    continue
+                print(f"[Hand Motor] Sending key/hotkey: {keys}")
+                if not dry_run:
+                    tripped, trip_reason = is_kill_switch_pressed(motor)
+                    if tripped:
+                        print(f"[SAFETY] Halted before {act}: {trip_reason}")
+                        break
+                    allowed, cap_reason = _authorize_live_action(
+                        capability_kernel,
+                        op="hotkey" if len(keys) > 1 else "press_key",
+                        query="+".join(keys),
+                        source=directive.source,
+                        peak_probability=peak_prob,
+                        point_norm=None,
+                        frame=eye_frame.raw_frame,
+                    )
+                    if not allowed:
+                        print(f"[CapabilityKernel] Refused {act}: {cap_reason}")
+                        continue
+                    try:
+                        if len(keys) == 1:
+                            motor.key(keys[0])
+                        else:
+                            motor.hotkey(*keys)
+                        last_action = f"hotkey {'+'.join(keys)}"
+                    except RuntimeError as exc:
+                        print(f"[SAFETY] Key injection halted by fail-safe: {exc}")
+                        break
+                else:
+                    print("[DRY RUN] Physical hotkey bypassed (pass --live to authorize real keystrokes).")
+                if current_step:
+                    planner.mark_step_complete(current_step.id, f"hotkey {'+'.join(keys)}")
 
-            elif act in ("type", "type_text") and directive.text:
+            elif act in ("type", "type_text"):
+                if not directive.text:
+                    print(f"[CapabilityKernel] Fail-closed NOOP for {act}: missing/untrained text payload.")
+                    if dry_run:
+                        save_dry_run_overlay_png(
+                            eye_frame.raw_frame,
+                            Path(overlay_dir) / f"turn_{turn:03d}_{act}_noop.png",
+                            action=act,
+                            point_px=None,
+                            peak_probability=peak_prob,
+                            allowed=False,
+                            reason="missing/untrained text -> safe NOOP",
+                            turn=turn,
+                        )
+                    continue
                 print(f"[Hand Motor] Typing text: '{directive.text}'")
                 if not dry_run:
+                    tripped, trip_reason = is_kill_switch_pressed(motor)
+                    if tripped:
+                        print(f"[SAFETY] Halted before type_text: {trip_reason}")
+                        break
                     allowed, cap_reason = _authorize_live_action(
                         capability_kernel,
                         op="type_text",
                         query=directive.target or step_desc,
                         source=directive.source,
-                        peak_probability=float(getattr(directive, "confidence", 0.0)),
+                        peak_probability=peak_prob,
                         point_norm=None,
                         frame=eye_frame.raw_frame,
                     )
@@ -593,8 +866,16 @@ def main() -> None:
     parser.add_argument("--live", action="store_true", help="Authorize live physical Win32 mouse clicks and keyboard typing (default: disabled)")
     parser.add_argument("--api-key", type=str, default=None, help="Authentication key for encrypted .avcs model vault")
     parser.add_argument("--base-url", type=str, default=None, help="Custom LLM API Base URL")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained single-pass VLA checkpoint (.pt)")
+    parser.add_argument("--model-backend", type=str, default="auto", choices=["auto", "gui_actor_3b", "custom"], help="Local VLA model backend")
+    parser.add_argument("--max-pixels", type=int, default=560 * 896, help="Max visual pixels for single-pass Qwen processor (e.g. 501760 or 1003520)")
+    parser.add_argument("--coord-strategy", type=str, default=None, choices=["subpixel", "sharpened", "soft"], help="Coordinate decoding head (default: subpixel for gui_actor_3b)")
+    parser.add_argument("--max-turns", type=int, default=10, help="Maximum agent perception-action turns")
+    parser.add_argument("--overlay-dir", type=str, default="runs/live_dry_run_overlays", help="Directory to write dry-run crosshair preview PNGs")
+    parser.add_argument("--fixture-image", type=str, default=None, help="Optional static screenshot PNG path for repeatable dry-run verification")
     args = parser.parse_args()
 
+    ensure_windows_dpi_awareness()
     if args.api_key:
         os.environ["AVCS_API_KEY"] = args.api_key
 
@@ -604,7 +885,19 @@ def main() -> None:
         run_monitor(args.seconds, api_key=args.api_key)
     else:
         is_dry_run = bool(args.dry_run or not args.live)
-        run_agent(args.goal, dry_run=is_dry_run, api_key=args.api_key, base_url=args.base_url)
+        run_agent(
+            args.goal,
+            max_turns=args.max_turns,
+            dry_run=is_dry_run,
+            api_key=args.api_key,
+            base_url=args.base_url,
+            checkpoint_path=args.checkpoint,
+            model_backend=args.model_backend,
+            max_pixels=args.max_pixels,
+            coord_strategy=args.coord_strategy,
+            overlay_dir=args.overlay_dir,
+            fixture_image=args.fixture_image,
+        )
 
 
 if __name__ == "__main__":
