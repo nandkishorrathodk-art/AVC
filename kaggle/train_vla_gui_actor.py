@@ -57,7 +57,9 @@ if repo_root not in sys.path:
 
 from avcs.models.gui_actor_singlepass import (
     MSGUIActorSinglePassVLA,
+    install_fp16_overflow_guards as _install_fp16_overflow_guards,
     preserve_aspect_resize,
+    sanitize_fp16_value as _sanitize_fp16_value,
 )
 from avcs.models.vla_cortex import (
     ACTION_VOCAB_10,
@@ -245,21 +247,6 @@ class MockQwenBackbone(nn.Module):
         }
 
 
-def _sanitize_fp16_value(obj: Any, max_abs: float = 60000.0) -> Any:
-    """Recursively clamps FP16 tensors out-of-place to prevent Inf -> (Inf * 0 = NaN) inside RMSNorm."""
-    if isinstance(obj, torch.Tensor):
-        if obj.dtype == torch.float16:
-            return torch.nan_to_num(obj, nan=0.0, posinf=max_abs, neginf=-max_abs).clamp(-max_abs, max_abs)
-        return obj
-    if isinstance(obj, tuple):
-        return tuple(_sanitize_fp16_value(item, max_abs=max_abs) for item in obj)
-    if isinstance(obj, list):
-        return [_sanitize_fp16_value(item, max_abs=max_abs) for item in obj]
-    if isinstance(obj, dict):
-        return {k: _sanitize_fp16_value(v, max_abs=max_abs) for k, v in obj.items()}
-    return obj
-
-
 def _resolve_backbone_dtype(backbone_dtype: str) -> torch.dtype:
     """Resolve Qwen2.5-VL backbone precision.
 
@@ -277,35 +264,6 @@ def _resolve_backbone_dtype(backbone_dtype: str) -> torch.dtype:
         major, _ = torch.cuda.get_device_capability(0)
         return torch.bfloat16 if major >= 8 else torch.float16
     return torch.float16
-
-
-def _install_fp16_overflow_guards(backbone: nn.Module, max_abs: float = 32768.0) -> int:
-    """Attaches lightweight GPU clamp hooks on frozen Norm/MLP/Attention/down_proj layers for FP16 speed without NaNs."""
-    if getattr(backbone, "_fp16_guards_installed", False):
-        return 0
-
-    def _pre_hook(_mod: nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
-        return (
-            _sanitize_fp16_value(args, max_abs=max_abs),
-            _sanitize_fp16_value(kwargs, max_abs=max_abs),
-        )
-
-    def _post_hook(_mod: nn.Module, _args: Tuple[Any, ...], output: Any) -> Any:
-        return _sanitize_fp16_value(output, max_abs=max_abs)
-
-    hook_count = 0
-    post_suffixes = ("MLP", "Attention", "DecoderLayer", "Block", "PatchMerger", "PatchEmbed")
-    for mod_name, mod in backbone.named_modules():
-        cls_name = type(mod).__name__
-        if "Norm" in cls_name or mod_name.endswith(("down_proj", "o_proj")):
-            mod.register_forward_pre_hook(_pre_hook, with_kwargs=True)
-            hook_count += 1
-        elif cls_name.endswith(post_suffixes):
-            mod.register_forward_hook(_post_hook)
-            hook_count += 1
-
-    setattr(backbone, "_fp16_guards_installed", True)
-    return hook_count
 
 
 class LoRALinear(nn.Module):

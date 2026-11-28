@@ -9,6 +9,7 @@ preserving mathematical parity with `GUI-Actor-3B-Qwen2.5-VL` and attaching AVCS
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 import functools
 import inspect
 import logging
@@ -142,10 +143,60 @@ def resolve_backbone_dtype(backbone_dtype: str = "auto") -> torch.dtype:
     return torch.float16
 
 
+def sanitize_fp16_value(obj: Any, max_abs: float = 60000.0) -> Any:
+    """Recursively clamps FP16 tensors out-of-place to prevent Inf -> (Inf * 0 = NaN) inside RMSNorm."""
+    if isinstance(obj, torch.Tensor):
+        if obj.dtype == torch.float16:
+            return torch.nan_to_num(obj, nan=0.0, posinf=max_abs, neginf=-max_abs).clamp(-max_abs, max_abs)
+        return obj
+    if isinstance(obj, tuple):
+        return tuple(sanitize_fp16_value(item, max_abs=max_abs) for item in obj)
+    if isinstance(obj, list):
+        return [sanitize_fp16_value(item, max_abs=max_abs) for item in obj]
+    if isinstance(obj, dict):
+        return {k: sanitize_fp16_value(v, max_abs=max_abs) for k, v in obj.items()}
+    return obj
+
+
 def _sanitize_fp16(x: torch.Tensor, max_abs: float = 32768.0) -> torch.Tensor:
-    if x.dtype == torch.float16:
-        return torch.nan_to_num(x, nan=0.0, posinf=max_abs, neginf=-max_abs).clamp(-max_abs, max_abs)
-    return x
+    return sanitize_fp16_value(x, max_abs=max_abs)
+
+
+def install_fp16_overflow_guards(
+    backbone: nn.Module,
+    max_abs: float = 32768.0,
+    skip_prefixes: Tuple[str, ...] = ("multi_patch_pointer_head",),
+) -> int:
+    """Attaches lightweight clamp hooks on frozen Norm/MLP/Attention/down_proj layers for FP16 stability."""
+    if getattr(backbone, "_fp16_guards_installed", False):
+        return 0
+
+    def _pre_hook(_mod: nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
+        return (
+            sanitize_fp16_value(args, max_abs=max_abs),
+            sanitize_fp16_value(kwargs, max_abs=max_abs),
+        )
+
+    def _post_hook(_mod: nn.Module, _args: Tuple[Any, ...], output: Any) -> Any:
+        return sanitize_fp16_value(output, max_abs=max_abs)
+
+    hook_count = 0
+    post_suffixes = ("MLP", "Attention", "DecoderLayer", "Block", "PatchMerger", "PatchEmbed")
+    for mod_name, mod in backbone.named_modules():
+        if skip_prefixes and any(mod_name == p or mod_name.startswith(f"{p}.") for p in skip_prefixes):
+            continue
+        if isinstance(mod, LoRALinear):
+            continue
+        cls_name = type(mod).__name__
+        if "Norm" in cls_name or mod_name.endswith(("down_proj", "o_proj")):
+            mod.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+            hook_count += 1
+        elif cls_name.endswith(post_suffixes):
+            mod.register_forward_hook(_post_hook)
+            hook_count += 1
+
+    setattr(backbone, "_fp16_guards_installed", True)
+    return hook_count
 
 
 def preserve_aspect_resize(
@@ -587,9 +638,29 @@ class MSGUIActorSinglePassVLA(nn.Module):
             self.backbone_hidden_dim = int(getattr(self.backbone.config, "hidden_size", backbone_hidden_dim))
             for p in self.backbone.parameters():
                 p.requires_grad = False
-            if train_pointer_head and hasattr(self.backbone, "multi_patch_pointer_head"):
-                for p in self.backbone.multi_patch_pointer_head.parameters():
-                    p.requires_grad = True
+            if hasattr(self.backbone, "multi_patch_pointer_head"):
+                # Keep trainable pointer head in FP32 so AdamW (eps=1e-8 -> 0 in FP16)
+                # and variable-length QK^T/softmax never overflow or corrupt weights.
+                self.backbone.multi_patch_pointer_head.float()
+                if train_pointer_head:
+                    for p in self.backbone.multi_patch_pointer_head.parameters():
+                        p.requires_grad = True
+            has_fp16_backbone = any(
+                p.dtype == torch.float16
+                for n, p in self.backbone.named_parameters()
+                if not n.startswith("multi_patch_pointer_head.")
+            )
+            if has_fp16_backbone:
+                n_guards = install_fp16_overflow_guards(self.backbone, max_abs=32768.0)
+                logger.info(
+                    "Installed %d FP16 overflow clamp hooks (+/-32768) across frozen GUI-Actor-3B backbone.",
+                    n_guards,
+                )
+                print(
+                    f"[GUI-ACTOR-3B] Installed {n_guards} FP16 overflow clamp hooks (+/-32768) "
+                    "across frozen Qwen2.5-VL backbone; multi_patch_pointer_head pinned to float32.",
+                    flush=True,
+                )
             self.backbone.eval()
 
         self.query_proj = nn.Sequential(
@@ -871,18 +942,31 @@ class MSGUIActorSinglePassVLA(nn.Module):
         coords_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
 
+        fp32_ctx = torch.amp.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
+
         for i in range(b):
             vis_idx = torch.nonzero(input_ids[i] == img_tok_id, as_tuple=False).squeeze(-1)
             ptr_idx = torch.nonzero(input_ids[i] == ptr_pad_id, as_tuple=False).squeeze(-1)
             if ptr_idx.numel() == 0:
                 ptr_idx = torch.tensor([input_ids.shape[1] - 1], device=device)
 
-            vis_emb_i = inputs_embeds[i][vis_idx]
-            ptr_hid_i = last_hidden[i][ptr_idx[:1]]
+            vis_emb_i = inputs_embeds[i][vis_idx].float()
+            ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
+            if not torch.isfinite(vis_emb_i).all():
+                overflow = True
+                vis_emb_i = torch.nan_to_num(vis_emb_i, nan=0.0, posinf=64.0, neginf=-64.0)
+            if not torch.isfinite(ptr_hid_i).all():
+                overflow = True
+                ptr_hid_i = torch.nan_to_num(ptr_hid_i, nan=0.0, posinf=64.0, neginf=-64.0)
             ptr_vecs.append(ptr_hid_i.squeeze(0))
 
-            attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_hid_i)
+            with fp32_ctx:
+                attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_hid_i)
             attn_f = attn_i.float()
+            if not torch.isfinite(attn_f).all():
+                overflow = True
+                k_safe = max(1, int(attn_f.shape[-1]))
+                attn_f = torch.full_like(attn_f, 1.0 / float(k_safe))
 
             if image_grid_thw is not None:
                 thw = image_grid_thw[0] if image_grid_thw.dim() == 1 else image_grid_thw[i]
@@ -926,8 +1010,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
         subpixel_coords = torch.stack(sub_list, dim=0)
 
         ptr_stack = torch.stack(ptr_vecs, dim=0).float()
-        proj_q = self.query_proj(ptr_stack)
-        act_out = self.action_heads(proj_q)
+        if not torch.isfinite(ptr_stack).all():
+            overflow = True
+            ptr_stack = torch.nan_to_num(ptr_stack, nan=0.0, posinf=64.0, neginf=-64.0)
+        with fp32_ctx:
+            proj_q = self.query_proj(ptr_stack)
+            act_out = self.action_heads(proj_q)
 
         return {
             "action_logits": act_out.action_logits.float(),
@@ -948,8 +1036,10 @@ class MSGUIActorSinglePassVLA(nn.Module):
 __all__ = [
     "LoRALinear",
     "MSGUIActorSinglePassVLA",
+    "install_fp16_overflow_guards",
     "load_ms_gui_actor_backbone",
     "ms_region_point_from_attn",
     "preserve_aspect_resize",
     "resolve_backbone_dtype",
+    "sanitize_fp16_value",
 ]

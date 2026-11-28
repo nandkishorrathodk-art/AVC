@@ -300,6 +300,9 @@ def run_phase3_overfit_check(
         weight_patch_ce=5.0,
     )
     trainable = [p for p in model.parameters() if p.requires_grad]
+    for p in trainable:
+        if p.dtype != torch.float32:
+            p.data = p.data.float()
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.0)
 
     imgs = torch.stack([s["image"] for s in samples], dim=0).to(device)
@@ -319,7 +322,7 @@ def run_phase3_overfit_check(
 
     t0 = time.perf_counter()
     losses: List[float] = []
-    for _ in range(int(steps)):
+    for step_idx in range(int(steps)):
         optimizer.zero_grad()
         step_loss_acc = 0.0
         n_chunks = max(1, math.ceil(n_samples / mb))
@@ -336,12 +339,36 @@ def run_phase3_overfit_check(
             )
             loss = loss_dict["loss"]
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss during Gate 3 overfit check: {loss.item()}")
+                batch_actions = [
+                    ACTION_VOCAB_10[int(a)] if 0 <= int(a) < len(ACTION_VOCAB_10) else str(int(a))
+                    for a in target_actions[s_idx:e_idx].tolist()
+                ]
+                finite_flags = {
+                    k: bool(torch.isfinite(out[k]).all().item())
+                    for k in ("action_logits", "attn_logits", "attn_probs", "target_coords", "subpixel_coords")
+                    if k in out and torch.is_tensor(out[k])
+                }
+                term_vals = {
+                    k: float(v.item()) if torch.is_tensor(v) else v
+                    for k, v in loss_dict.items()
+                }
+                diag = (
+                    f"step={step_idx}/{steps} slice=[{s_idx}:{e_idx}] actions={batch_actions} "
+                    f"backbone_overflow={out.get('backbone_overflow')} "
+                    f"finite_flags={finite_flags} terms={term_vals}"
+                )
+                print(f"[Gate3][NON-FINITE] {diag}", flush=True)
+                raise RuntimeError(f"Non-finite loss during Gate 3 overfit check: {loss.item()} | {diag}")
             (loss * chunk_weight).backward()
             step_loss_acc += float(loss.item()) * chunk_weight
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
         losses.append(step_loss_acc)
+        if step_idx == 0 or (step_idx + 1) % 5 == 0 or (step_idx + 1) == int(steps):
+            print(
+                f"[Gate3] step {step_idx + 1}/{int(steps)} | loss={step_loss_acc:.4f}",
+                flush=True,
+            )
 
     model.eval()
     all_preds: List[torch.Tensor] = []

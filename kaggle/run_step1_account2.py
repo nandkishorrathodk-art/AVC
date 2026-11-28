@@ -49,7 +49,7 @@ def main() -> None:
         check=True,
     )
 
-    repo = "/kaggle/working/AVCS-v1"
+    repo = "/tmp/AVCS-v1"
     if not os.path.exists(repo):
         subprocess.run(
             ["git", "clone", "-b", "forge-bounded-agency", "https://github.com/nandkishorrathodk-art/AVCS-v1.git", repo],
@@ -66,17 +66,21 @@ def main() -> None:
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env["PYTHONPATH"] = repo
 
-    print("\nStep 2A: Evaluating 0-generate single-pass microsoft/GUI-Actor-3B-Qwen2.5-VL (557 samples, max_pixels=1003520)...", flush=True)
-    run_live(
-        [
-            sys.executable, "-u", "kaggle/eval_gui_actor_showdown.py",
-            "--model-name", "microsoft/GUI-Actor-3B-Qwen2.5-VL",
-            "--max-pixels", "1003520",
-            "--output", "benchmarks/results/showdown_ms_gui_actor_1m_0gen.json",
-        ],
-        "/kaggle/working/step2a_ms_0gen.log",
-        env,
-    )
+    run_step2a = os.environ.get("AVCS_RUN_STEP2A", "0") == "1" or "--run-step2a" in sys.argv
+    if run_step2a:
+        print("\nStep 2A: Evaluating 0-generate single-pass microsoft/GUI-Actor-3B-Qwen2.5-VL (557 samples, max_pixels=1003520)...", flush=True)
+        run_live(
+            [
+                sys.executable, "-u", "kaggle/eval_gui_actor_showdown.py",
+                "--model-name", "microsoft/GUI-Actor-3B-Qwen2.5-VL",
+                "--max-pixels", "1003520",
+                "--output", "benchmarks/results/showdown_ms_gui_actor_1m_0gen.json",
+            ],
+            "/kaggle/working/step2a_ms_0gen.log",
+            env,
+        )
+    else:
+        print("\nSkipping Step 2A (63.20% Strict / 71.81% @15px already verified & saved). Running Step 2B only...", flush=True)
 
     demo_dirs = find_demo_dirs()
     print(f"\nStep 2B: Found {len(demo_dirs)} demo dirs: {demo_dirs}", flush=True)

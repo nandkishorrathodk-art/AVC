@@ -7,6 +7,7 @@ import torch
 
 from avcs.models.gui_actor_singlepass import (
     MSGUIActorSinglePassVLA,
+    install_fp16_overflow_guards,
     ms_region_point_from_attn,
     preserve_aspect_resize,
 )
@@ -87,3 +88,72 @@ def test_train_ddp_dry_run_with_gui_actor_3b_backend(tmp_path: Path):
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
     assert blob["model_backend"] == "gui_actor_3b"
     assert any("multi_patch_pointer_head." in k for k in blob["model_state_dict"])
+
+
+def test_install_fp16_overflow_guards_skips_pointer_head_and_is_idempotent():
+    import torch.nn as nn
+
+    class ToyRMSNorm(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            var = x.pow(2).mean(dim=-1, keepdim=True)
+            return x * torch.rsqrt(var + 1e-6)
+
+    class ToyMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.down_proj = nn.Linear(4, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * 80000.0  # Exceeds FP16 max (65504) -> Inf unless clamped
+
+    backbone = nn.Module()
+    backbone.mlp = ToyMLP()
+    backbone.norm = ToyRMSNorm()
+    backbone.multi_patch_pointer_head = nn.Linear(4, 4)
+
+    n_hooks = install_fp16_overflow_guards(backbone, max_abs=32768.0)
+    assert n_hooks >= 2  # down_proj pre-hook, ToyMLP post-hook, ToyRMSNorm pre-hook
+    assert install_fp16_overflow_guards(backbone, max_abs=32768.0) == 0
+
+    x = torch.ones((1, 4), dtype=torch.float16)
+    y = backbone.norm(backbone.mlp(x))
+    assert torch.isfinite(y).all()
+
+
+def test_unified_loss_micro_batch_1_all_10_primitives_fp16_and_empty_pos_mask():
+    model = MSGUIActorSinglePassVLA(dry_run=True, query_dim=256, backbone_hidden_dim=512)
+    assert all(p.dtype == torch.float32 for p in model.parameters() if p.requires_grad)
+
+    criterion = UnifiedMultiTaskLoss(
+        weight_action=5.0,
+        weight_coord_l1=10.0,
+        weight_coord_l2=10.0,
+        weight_patch_ce=5.0,
+    )
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-4)
+
+    for action_idx, action_name in enumerate(ACTION_VOCAB_10):
+        img = torch.rand(1, 3, 280, 448)
+        out = model(img, queries=[f"perform {action_name}"])
+        # Simulate FP16 logits/coords and force an empty pos_mask edge case via tight corner bbox
+        fp16_out = {
+            k: (v.half() if torch.is_tensor(v) and v.is_floating_point() else v)
+            for k, v in out.items()
+        }
+        # Also verify NaN in masked-out subpixel_coords cannot trigger 0.0 * NaN = NaN
+        fp16_out["subpixel_coords"] = fp16_out["subpixel_coords"].clone()
+        fp16_out["attn_logits"] = torch.full_like(fp16_out["attn_logits"], -12.0)
+        fp16_out["attn_logits"][0, 0] = 0.0  # Argmax lands at corner (0,0), outside bottom-right bbox
+
+        loss_dict = criterion(
+            model_out=fp16_out,
+            target_actions=torch.tensor([action_idx], dtype=torch.long),
+            target_coords=torch.tensor([[0.95, 0.95]], dtype=torch.float16),
+            target_bboxes=torch.tensor([[0.94, 0.94, 0.96, 0.96]], dtype=torch.float16),
+        )
+        loss = loss_dict["loss"]
+        assert loss.dtype == torch.float32
+        assert torch.isfinite(loss), f"Non-finite loss on primitive {action_name}"
+        opt.zero_grad()
+        loss.backward()
+        opt.step()

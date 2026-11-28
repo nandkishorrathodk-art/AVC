@@ -12,6 +12,7 @@ Includes:
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import dataclasses
 from dataclasses import dataclass
 import math
@@ -2478,177 +2479,218 @@ class UnifiedMultiTaskLoss(nn.Module):
         if actual_target_act is None or actual_target_xy is None:
             raise ValueError("target_actions and target_coords must be provided")
 
-        # 1. Action type cross-entropy loss (optional class-balanced weights)
-        ce_weight = (
-            action_class_weights.to(device=pred_act_logits.device, dtype=pred_act_logits.dtype)
-            if action_class_weights is not None
-            else None
-        )
-        loss_act = F.cross_entropy(pred_act_logits, actual_target_act, weight=ce_weight)
+        dev = actual_target_act.device
+        fp32_ctx = torch.amp.autocast(device_type=dev.type, enabled=False) if dev.type in ("cuda", "cpu") else nullcontext()
+        with fp32_ctx:
+            pred_act_logits = pred_act_logits.float()
+            pred_xy = pred_xy.float()
+            actual_target_xy = actual_target_xy.float()
+            if subpixel_xy is not None:
+                subpixel_xy = subpixel_xy.float()
+            if target_bboxes is not None:
+                target_bboxes = target_bboxes.float()
+            if target_scroll is not None:
+                target_scroll = target_scroll.float()
 
-        # 2 & 3. Pre-compute patch attention targets / positive-patch mask so offset_mlp
-        # is only supervised when argmax lands inside a ground-truth target bbox.
-        loss_patch_ce = torch.tensor(0.0, device=actual_target_act.device)
-        patch_top1_acc = torch.tensor(0.0, device=actual_target_act.device)
+            zero_f32 = torch.zeros((), device=dev, dtype=torch.float32)
 
-        attn_logits = None
-        patch_coords = None
-        if isinstance(model_out, dict):
-            attn_logits = model_out.get("attn_logits")
-            patch_coords = model_out.get("patch_coords")
-        elif hasattr(model_out, "attn_logits"):
-            attn_logits = getattr(model_out, "attn_logits")
-            patch_coords = getattr(model_out, "patch_coords", None)
+            if actual_target_act.numel() == 0:
+                return {
+                    "loss": zero_f32,
+                    "total_loss": zero_f32,
+                    "loss_action": zero_f32,
+                    "loss_coord_l1": zero_f32,
+                    "loss_coord_l2": zero_f32,
+                    "loss_coord": zero_f32,
+                    "loss_patch_ce": zero_f32,
+                    "patch_top1_acc": zero_f32,
+                    "weighted_action": zero_f32,
+                    "weighted_coord_l1": zero_f32,
+                    "weighted_coord_l2": zero_f32,
+                    "weighted_coord": zero_f32,
+                    "weighted_patch_ce": zero_f32,
+                    "loss_scroll": zero_f32,
+                    "loss_drag": zero_f32,
+                    "loss_subpixel_gated": zero_f32,
+                    "subpixel_pos_frac": torch.ones((), device=dev, dtype=torch.float32),
+                }
 
-        pos_mask = None
-        if attn_logits is not None:
-            if attn_logits.dim() == 3 and attn_logits.shape[1] == 1:
-                attn_logits_2d = attn_logits.squeeze(1)
-            else:
-                attn_logits_2d = attn_logits.view(attn_logits.shape[0], -1)
+            # 1. Action type cross-entropy loss (optional class-balanced weights)
+            ce_weight = (
+                action_class_weights.to(device=dev, dtype=torch.float32)
+                if action_class_weights is not None
+                else None
+            )
+            loss_act = F.cross_entropy(pred_act_logits, actual_target_act, weight=ce_weight)
 
-            b_sz = attn_logits_2d.shape[0]
-            k_patches = attn_logits_2d.shape[1]
+            # 2 & 3. Pre-compute patch attention targets / positive-patch mask so offset_mlp
+            # is only supervised when argmax lands inside a ground-truth target bbox.
+            loss_patch_ce = zero_f32
+            patch_top1_acc = zero_f32
 
-            if patch_coords is not None:
-                if patch_coords.dim() == 2:
-                    patch_coords_exp = patch_coords.unsqueeze(0).expand(b_sz, -1, -1)
-                else:
-                    patch_coords_exp = patch_coords
-            else:
-                patch_coords_exp = None
-
-            # Multi-positive bounding box supervision if target_bboxes is supplied
-            if target_bboxes is not None and patch_coords_exp is not None and patch_coords_exp.shape[1] == k_patches:
-                x_min = torch.minimum(target_bboxes[:, 0], target_bboxes[:, 2]).unsqueeze(1)
-                x_max = torch.maximum(target_bboxes[:, 0], target_bboxes[:, 2]).unsqueeze(1)
-                y_min = torch.minimum(target_bboxes[:, 1], target_bboxes[:, 3]).unsqueeze(1)
-                y_max = torch.maximum(target_bboxes[:, 1], target_bboxes[:, 3]).unsqueeze(1)
-
-                px = patch_coords_exp[:, :, 0]
-                py = patch_coords_exp[:, :, 1]
-                in_bbox = (px >= x_min) & (px <= x_max) & (py >= y_min) & (py <= y_max)
-                num_pos = in_bbox.sum(dim=1, keepdim=True)
-
-                dists = torch.sum((patch_coords_exp - actual_target_xy.unsqueeze(1)) ** 2, dim=-1)
-                nearest_idx = torch.argmin(dists, dim=1, keepdim=True)
-                nearest_one_hot = torch.zeros_like(attn_logits_2d).scatter_(1, nearest_idx, 1.0)
-
-                safe_num_pos = torch.clamp(num_pos, min=1).to(dtype=attn_logits_2d.dtype)
-                bbox_probs = in_bbox.to(dtype=attn_logits_2d.dtype) / safe_num_pos
-                target_probs = torch.where(num_pos > 0, bbox_probs, nearest_one_hot)
-
-                pred_patch_idx = torch.argmax(attn_logits_2d, dim=-1)
-                pos_mask = target_probs.gather(1, pred_patch_idx.unsqueeze(1)).squeeze(1) > 0
-                patch_top1_acc = pos_mask.float().mean()
-                if self.weight_patch_ce > 0.0:
-                    loss_patch_ce = F.cross_entropy(attn_logits_2d, target_probs)
-            elif self.weight_patch_ce > 0.0:
-                # Single nearest patch supervision fallback
-                if target_patch_idx is None and patch_coords_exp is not None and patch_coords_exp.shape[1] == k_patches:
-                    target_exp = actual_target_xy.unsqueeze(1)
-                    dists = torch.sum((patch_coords_exp - target_exp) ** 2, dim=-1)
-                    target_patch_idx = torch.argmin(dists, dim=-1)
-
-                if target_patch_idx is not None and target_patch_idx.shape[0] == b_sz:
-                    loss_patch_ce = F.cross_entropy(attn_logits_2d, target_patch_idx)
-                    pred_patch_idx = torch.argmax(attn_logits_2d, dim=-1)
-                    patch_top1_acc = (pred_patch_idx == target_patch_idx).float().mean()
-
-        # 2. GUI-Actor Pointer coordinate loss (L1 + L2)
-        # Supervise soft centroid globally; when target_bboxes is available, gate
-        # subpixel_xy Smooth-L1/MSE strictly onto positive argmax patches so wrong
-        # patch selections never saturate offset_mlp into the patch corners.
-        loss_subpixel_gated = torch.tensor(0.0, device=actual_target_act.device)
-        subpixel_pos_frac = torch.tensor(1.0, device=actual_target_act.device)
-        if subpixel_xy is not None:
-            if pos_mask is not None:
-                subpixel_pos_frac = pos_mask.float().mean()
-                if pos_mask.any():
-                    loss_subpixel_gated = F.smooth_l1_loss(
-                        subpixel_xy[pos_mask], actual_target_xy[pos_mask], beta=0.01
-                    )
-                    loss_subpixel_l2 = F.mse_loss(
-                        subpixel_xy[pos_mask], actual_target_xy[pos_mask]
-                    )
-                else:
-                    loss_subpixel_gated = 0.0 * subpixel_xy.sum()
-                    loss_subpixel_l2 = 0.0 * subpixel_xy.sum()
-                loss_coord_l1 = (
-                    0.35 * F.l1_loss(pred_xy, actual_target_xy)
-                    + 0.65 * loss_subpixel_gated
-                )
-                loss_coord_l2 = (
-                    0.35 * F.mse_loss(pred_xy, actual_target_xy)
-                    + 0.65 * loss_subpixel_l2
-                )
-            else:
-                loss_subpixel_gated = F.l1_loss(subpixel_xy, actual_target_xy)
-                loss_coord_l1 = (
-                    0.35 * F.l1_loss(pred_xy, actual_target_xy)
-                    + 0.65 * loss_subpixel_gated
-                )
-                loss_coord_l2 = (
-                    0.35 * F.mse_loss(pred_xy, actual_target_xy)
-                    + 0.65 * F.mse_loss(subpixel_xy, actual_target_xy)
-                )
-        else:
-            loss_coord_l1 = F.l1_loss(pred_xy, actual_target_xy)
-            loss_coord_l2 = F.mse_loss(pred_xy, actual_target_xy)
-        weighted_coord_l1 = self.weight_coord_l1 * loss_coord_l1
-        weighted_coord_l2 = self.weight_coord_l2 * loss_coord_l2
-        loss_coord = weighted_coord_l1 + weighted_coord_l2
-
-        weighted_act = self.weight_action * loss_act
-        weighted_patch_ce = self.weight_patch_ce * loss_patch_ce
-        total_loss = weighted_act + loss_coord + weighted_patch_ce
-        loss_scroll = torch.tensor(0.0, device=actual_target_act.device)
-        loss_drag = torch.tensor(0.0, device=actual_target_act.device)
-
-        # 3. Continuous scroll parameter loss
-        if self.enable_scroll and target_scroll is not None:
-            pred_scroll = model_out["scroll_delta"] if isinstance(model_out, dict) else getattr(model_out, "scroll_delta", None)
-            if pred_scroll is not None:
-                loss_scroll = F.mse_loss(pred_scroll, target_scroll)
-                total_loss = total_loss + self.weight_scroll * loss_scroll
-
-        # 4. Conditional flow-matching drag expert trajectory loss
-        if context is None:
+            attn_logits = None
+            patch_coords = None
             if isinstance(model_out, dict):
-                context = model_out.get("context")
+                attn_logits = model_out.get("attn_logits")
+                patch_coords = model_out.get("patch_coords")
+            elif hasattr(model_out, "attn_logits"):
+                attn_logits = getattr(model_out, "attn_logits")
+                patch_coords = getattr(model_out, "patch_coords", None)
+
+            pos_mask = None
+            if attn_logits is not None and attn_logits.numel() > 0:
+                attn_logits_f = attn_logits.float()
+                if attn_logits_f.dim() == 3 and attn_logits_f.shape[1] == 1:
+                    attn_logits_2d = attn_logits_f.squeeze(1)
+                else:
+                    attn_logits_2d = attn_logits_f.view(attn_logits_f.shape[0], -1)
+
+                b_sz = attn_logits_2d.shape[0]
+                k_patches = attn_logits_2d.shape[1]
+
+                if patch_coords is not None and patch_coords.numel() > 0:
+                    pc_f = patch_coords.float()
+                    if pc_f.dim() == 2:
+                        patch_coords_exp = pc_f.unsqueeze(0).expand(b_sz, -1, -1)
+                    else:
+                        patch_coords_exp = pc_f
+                else:
+                    patch_coords_exp = None
+
+                # Multi-positive bounding box supervision if target_bboxes is supplied
+                if target_bboxes is not None and target_bboxes.shape[0] == b_sz and patch_coords_exp is not None and patch_coords_exp.shape[1] == k_patches and k_patches > 0:
+                    x_min = torch.minimum(target_bboxes[:, 0], target_bboxes[:, 2]).unsqueeze(1)
+                    x_max = torch.maximum(target_bboxes[:, 0], target_bboxes[:, 2]).unsqueeze(1)
+                    y_min = torch.minimum(target_bboxes[:, 1], target_bboxes[:, 3]).unsqueeze(1)
+                    y_max = torch.maximum(target_bboxes[:, 1], target_bboxes[:, 3]).unsqueeze(1)
+
+                    px = patch_coords_exp[:, :, 0]
+                    py = patch_coords_exp[:, :, 1]
+                    in_bbox = (px >= x_min) & (px <= x_max) & (py >= y_min) & (py <= y_max)
+                    num_pos = in_bbox.sum(dim=1, keepdim=True)
+
+                    dists = torch.sum((patch_coords_exp - actual_target_xy.unsqueeze(1)) ** 2, dim=-1)
+                    nearest_idx = torch.argmin(dists, dim=1, keepdim=True)
+                    nearest_one_hot = torch.zeros_like(attn_logits_2d, dtype=torch.float32).scatter_(1, nearest_idx, 1.0)
+
+                    safe_num_pos = torch.clamp(num_pos, min=1).to(dtype=torch.float32)
+                    bbox_probs = in_bbox.to(dtype=torch.float32) / safe_num_pos
+                    target_probs = torch.where(num_pos > 0, bbox_probs, nearest_one_hot)
+
+                    pred_patch_idx = torch.argmax(attn_logits_2d, dim=-1)
+                    pos_mask = target_probs.gather(1, pred_patch_idx.unsqueeze(1)).squeeze(1) > 0
+                    patch_top1_acc = pos_mask.float().mean() if pos_mask.numel() > 0 else zero_f32
+                    if self.weight_patch_ce > 0.0:
+                        loss_patch_ce = F.cross_entropy(attn_logits_2d, target_probs)
+                elif self.weight_patch_ce > 0.0 and k_patches > 0:
+                    # Single nearest patch supervision fallback
+                    if target_patch_idx is None and patch_coords_exp is not None and patch_coords_exp.shape[1] == k_patches:
+                        target_exp = actual_target_xy.unsqueeze(1)
+                        dists = torch.sum((patch_coords_exp - target_exp) ** 2, dim=-1)
+                        target_patch_idx = torch.argmin(dists, dim=-1)
+
+                    if target_patch_idx is not None and target_patch_idx.shape[0] == b_sz:
+                        loss_patch_ce = F.cross_entropy(attn_logits_2d, target_patch_idx)
+                        pred_patch_idx = torch.argmax(attn_logits_2d, dim=-1)
+                        patch_top1_acc = (pred_patch_idx == target_patch_idx).float().mean()
+
+            # 2. GUI-Actor Pointer coordinate loss (L1 + L2)
+            # Supervise soft centroid globally; when target_bboxes is available, gate
+            # subpixel_xy Smooth-L1/MSE strictly onto positive argmax patches so wrong
+            # patch selections never saturate offset_mlp into the patch corners.
+            loss_subpixel_gated = zero_f32
+            subpixel_pos_frac = torch.ones((), device=dev, dtype=torch.float32)
+            if subpixel_xy is not None and subpixel_xy.numel() > 0:
+                if pos_mask is not None and pos_mask.numel() == subpixel_xy.shape[0]:
+                    subpixel_pos_frac = pos_mask.float().mean() if pos_mask.numel() > 0 else zero_f32
+                    if pos_mask.any():
+                        loss_subpixel_gated = F.smooth_l1_loss(
+                            subpixel_xy[pos_mask], actual_target_xy[pos_mask], beta=0.01
+                        )
+                        loss_subpixel_l2 = F.mse_loss(
+                            subpixel_xy[pos_mask], actual_target_xy[pos_mask]
+                        )
+                    else:
+                        zero_grad_anchor = (
+                            0.0 * torch.nan_to_num(subpixel_xy, nan=0.0, posinf=0.0, neginf=0.0).sum()
+                        )
+                        loss_subpixel_gated = zero_grad_anchor
+                        loss_subpixel_l2 = zero_grad_anchor
+                    loss_coord_l1 = (
+                        0.35 * F.l1_loss(pred_xy, actual_target_xy)
+                        + 0.65 * loss_subpixel_gated
+                    )
+                    loss_coord_l2 = (
+                        0.35 * F.mse_loss(pred_xy, actual_target_xy)
+                        + 0.65 * loss_subpixel_l2
+                    )
+                else:
+                    loss_subpixel_gated = F.l1_loss(subpixel_xy, actual_target_xy)
+                    loss_coord_l1 = (
+                        0.35 * F.l1_loss(pred_xy, actual_target_xy)
+                        + 0.65 * loss_subpixel_gated
+                    )
+                    loss_coord_l2 = (
+                        0.35 * F.mse_loss(pred_xy, actual_target_xy)
+                        + 0.65 * F.mse_loss(subpixel_xy, actual_target_xy)
+                    )
             else:
-                context = getattr(model_out, "context", None)
+                loss_coord_l1 = F.l1_loss(pred_xy, actual_target_xy)
+                loss_coord_l2 = F.mse_loss(pred_xy, actual_target_xy)
+            weighted_coord_l1 = self.weight_coord_l1 * loss_coord_l1
+            weighted_coord_l2 = self.weight_coord_l2 * loss_coord_l2
+            loss_coord = weighted_coord_l1 + weighted_coord_l2
 
-        if self.enable_flow_drag and target_drag is not None and raw_policy is not None and context is not None:
-            try:
-                loss_drag = raw_policy.drag_expert.compute_loss(
-                    target_trajectory=target_drag,
-                    cond=context,
-                    start_pos=cursor_pre_xy if cursor_pre_xy is not None else actual_target_xy,
-                )
-                total_loss = total_loss + self.weight_drag * loss_drag
-            except Exception:
-                pass
+            weighted_act = self.weight_action * loss_act
+            weighted_patch_ce = self.weight_patch_ce * loss_patch_ce
+            total_loss = weighted_act + loss_coord + weighted_patch_ce
+            loss_scroll = zero_f32
+            loss_drag = zero_f32
 
-        return {
-            "loss": total_loss,
-            "total_loss": total_loss,
-            "loss_action": loss_act,
-            "loss_coord_l1": loss_coord_l1,
-            "loss_coord_l2": loss_coord_l2,
-            "loss_coord": loss_coord,
-            "loss_patch_ce": loss_patch_ce,
-            "patch_top1_acc": patch_top1_acc,
-            "weighted_action": weighted_act,
-            "weighted_coord_l1": weighted_coord_l1,
-            "weighted_coord_l2": weighted_coord_l2,
-            "weighted_coord": loss_coord,
-            "weighted_patch_ce": weighted_patch_ce,
-            "loss_scroll": loss_scroll,
-            "loss_drag": loss_drag,
-            "loss_subpixel_gated": loss_subpixel_gated,
-            "subpixel_pos_frac": subpixel_pos_frac,
-        }
+            # 3. Continuous scroll parameter loss
+            if self.enable_scroll and target_scroll is not None:
+                pred_scroll = model_out["scroll_delta"] if isinstance(model_out, dict) else getattr(model_out, "scroll_delta", None)
+                if pred_scroll is not None and pred_scroll.numel() > 0:
+                    loss_scroll = F.mse_loss(pred_scroll.float(), target_scroll)
+                    total_loss = total_loss + self.weight_scroll * loss_scroll
+
+            # 4. Conditional flow-matching drag expert trajectory loss
+            if context is None:
+                if isinstance(model_out, dict):
+                    context = model_out.get("context")
+                else:
+                    context = getattr(model_out, "context", None)
+
+            if self.enable_flow_drag and target_drag is not None and raw_policy is not None and context is not None:
+                try:
+                    loss_drag = raw_policy.drag_expert.compute_loss(
+                        target_trajectory=target_drag,
+                        cond=context.float(),
+                        start_pos=cursor_pre_xy.float() if cursor_pre_xy is not None else actual_target_xy,
+                    ).float()
+                    total_loss = total_loss + self.weight_drag * loss_drag
+                except Exception:
+                    pass
+
+            return {
+                "loss": total_loss,
+                "total_loss": total_loss,
+                "loss_action": loss_act,
+                "loss_coord_l1": loss_coord_l1,
+                "loss_coord_l2": loss_coord_l2,
+                "loss_coord": loss_coord,
+                "loss_patch_ce": loss_patch_ce,
+                "patch_top1_acc": patch_top1_acc,
+                "weighted_action": weighted_act,
+                "weighted_coord_l1": weighted_coord_l1,
+                "weighted_coord_l2": weighted_coord_l2,
+                "weighted_coord": loss_coord,
+                "weighted_patch_ce": weighted_patch_ce,
+                "loss_scroll": loss_scroll,
+                "loss_drag": loss_drag,
+                "loss_subpixel_gated": loss_subpixel_gated,
+                "subpixel_pos_frac": subpixel_pos_frac,
+            }
 
 
 AVCSPhase4MultiTaskLoss = UnifiedMultiTaskLoss
