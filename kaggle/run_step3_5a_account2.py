@@ -12,22 +12,42 @@
 """
 from __future__ import annotations
 
-import importlib.util
+import glob
 import os
 import shutil
 import subprocess
 import sys
 import zipfile
 
-_runner_dir = os.path.dirname(os.path.abspath(__file__))
-_step3_spec = importlib.util.spec_from_file_location(
-    "avcs_run_step3_account2", os.path.join(_runner_dir, "run_step3_account2.py")
-)
-assert _step3_spec is not None and _step3_spec.loader is not None
-_step3_mod = importlib.util.module_from_spec(_step3_spec)
-_step3_spec.loader.exec_module(_step3_mod)
-find_verified_demo_dirs = _step3_mod.find_verified_demo_dirs
-run_live = _step3_mod.run_live
+
+def run_live(cmd: list[str], log_path: str, env: dict[str, str]) -> int:
+    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+    with open(log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            lf.write(line)
+        return proc.wait()
+
+
+def find_verified_demo_dirs() -> list[str]:
+    """Discovers ONLY verified Windows demo_10..19 directories (never demo_01..09)."""
+    demo_dirs: list[str] = []
+    for i in range(10, 20):
+        matches = sorted(glob.glob(f"/kaggle/input/**/demo_{i}", recursive=True))
+        for m in matches:
+            if os.path.isdir(os.path.join(m, "data")):
+                demo_dirs.append(m)
+                break
+    for bad_i in range(1, 10):
+        bad_matches = glob.glob(f"/kaggle/input/**/demo_0{bad_i}", recursive=True)
+        for bm in bad_matches:
+            if bm in demo_dirs:
+                raise RuntimeError(f"Refusing unaudited demo directory: {bm}")
+    return demo_dirs
 
 
 def main() -> None:
