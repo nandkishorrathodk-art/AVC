@@ -94,18 +94,22 @@ def _extract_training_samples(
     bbox_half_width: float = 0.035,
     canvas_hw: Tuple[int, int] = (400, 640),
     balance_classes: bool = True,
+    preserve_aspect: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts stratified pure-RGB training samples across all present primitives."""
     import io
     from PIL import Image
+    from avcs.models.gui_actor_singlepass import preserve_aspect_resize
 
     h_tgt, w_tgt = int(canvas_hw[0]), int(canvas_hw[1])
 
-    def _pack_step(s: LeRobotV3TrajectoryEpisode) -> Dict[str, Any]:
+    def _pack_step(s: LeRobotV3TrajectoryEpisode, prev_act: int) -> Dict[str, Any]:
         if s.image_bytes:
             with Image.open(io.BytesIO(s.image_bytes)) as im:
                 rgb = im.convert("RGB")
-                if rgb.size != (w_tgt, h_tgt):
+                if preserve_aspect:
+                    rgb = preserve_aspect_resize(rgb, max_w=1280, max_h=800)
+                elif rgb.size != (w_tgt, h_tgt):
                     rgb = rgb.resize((w_tgt, h_tgt), Image.Resampling.BILINEAR)
                 arr = np.array(rgb, dtype=np.uint8).transpose(2, 0, 1)
                 img_t = torch.from_numpy(np.ascontiguousarray(arr)).float().div_(255.0)
@@ -133,18 +137,37 @@ def _extract_training_samples(
             "image": img_t,
             "instruction": instr,
             "action_idx": int(s.action_kind),
+            "prev_action_idx": int(prev_act),
+            "cursor_pre_xy": [float(s.cursor_pre_xy[0]), float(s.cursor_pre_xy[1])],
             "target_xy": [tx, ty],
             "target_bbox": bbox,
         }
 
+    annotated_steps: List[Tuple[LeRobotV3TrajectoryEpisode, int]] = []
+    for ep in episodes:
+        prev_act = len(ACTION_VOCAB_10)
+        for s in ep:
+            annotated_steps.append((s, prev_act))
+            prev_act = int(s.action_kind) if 0 <= int(s.action_kind) < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
+
     if not balance_classes:
         out: List[Dict[str, Any]] = []
         for ep in episodes:
-            chosen = [s for s in ep if s.action_kind in (0, 1, 2, 4, 5, 6, 7, 9)] or list(ep[:4])
-            for s in chosen:
+            chosen_pairs: List[Tuple[LeRobotV3TrajectoryEpisode, int]] = []
+            prev_act = len(ACTION_VOCAB_10)
+            for s in ep:
+                if s.action_kind in (0, 1, 2, 4, 5, 6, 7, 9):
+                    chosen_pairs.append((s, prev_act))
+                prev_act = int(s.action_kind) if 0 <= int(s.action_kind) < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
+            if not chosen_pairs and ep:
+                p_a = len(ACTION_VOCAB_10)
+                for s in ep[:4]:
+                    chosen_pairs.append((s, p_a))
+                    p_a = int(s.action_kind)
+            for s, prev_act in chosen_pairs:
                 if len(out) >= max_samples:
                     break
-                out.append(_pack_step(s))
+                out.append(_pack_step(s, prev_act))
             if len(out) >= max_samples:
                 break
         return out
@@ -152,15 +175,14 @@ def _extract_training_samples(
     # Stratified round-robin selection across ALL 10 primitives so rare ops
     # (double_click, right_click, drag_start, stop, scroll) are guaranteed
     # representation while mouse_move/wait cannot crowd them out.
-    by_kind: Dict[int, List[LeRobotV3TrajectoryEpisode]] = {}
-    for ep in episodes:
-        for s in ep:
-            k = int(s.action_kind)
-            if 0 <= k < len(ACTION_VOCAB_10):
-                by_kind.setdefault(k, []).append(s)
+    by_kind: Dict[int, List[Tuple[LeRobotV3TrajectoryEpisode, int]]] = {}
+    for s, prev_act in annotated_steps:
+        k = int(s.action_kind)
+        if 0 <= k < len(ACTION_VOCAB_10):
+            by_kind.setdefault(k, []).append((s, prev_act))
 
     priority_order = [1, 2, 4, 9, 5, 6, 7, 0, 8, 3]
-    selected: List[LeRobotV3TrajectoryEpisode] = []
+    selected: List[Tuple[LeRobotV3TrajectoryEpisode, int]] = []
     cursors = {k: 0 for k in by_kind}
     idle_cap = max(2, max_samples // 6)
     idle_counts = {3: 0, 8: 0}
@@ -189,7 +211,7 @@ def _extract_training_samples(
         if not progressed:
             break
 
-    return [_pack_step(s) for s in selected]
+    return [_pack_step(s, prev_act) for s, prev_act in selected]
 
 
 def _load_train_vla_module() -> Any:
@@ -220,6 +242,7 @@ def run_phase3_overfit_check(
     canvas_hw: Tuple[int, int] = (400, 640),
     class_balanced: bool = True,
     micro_batch_size: Optional[int] = None,
+    preserve_aspect: Optional[bool] = None,
     output_path: Optional[str] = "benchmarks/results/phase3_gate3_overfit.json",
     export_overlays_dir: Optional[str] = None,
     export_overlays_count: int = 15,
@@ -229,18 +252,21 @@ def run_phase3_overfit_check(
     QwenGUIActorModel = train_mod.QwenGUIActorModel
     load_checkpoint_into_model = train_mod.load_checkpoint_into_model
     from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import RollingMemoryState
 
     coverage = audit_recorded_coverage(dataset_paths, min_dpi_scale=min_dpi_scale)
     episodes = coverage["episodes"]
     if not episodes:
         raise RuntimeError(f"Fail-closed Gate 3: No valid LeRobot v3 episodes found in {list(dataset_paths)}")
 
+    use_preserve_aspect = (model_backend == "gui_actor_3b") if preserve_aspect is None else bool(preserve_aspect)
     samples = _extract_training_samples(
         episodes,
         max_samples=max_samples,
         bbox_half_width=bbox_half_width,
         canvas_hw=canvas_hw,
         balance_classes=class_balanced,
+        preserve_aspect=use_preserve_aspect,
     )
     if not samples:
         raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
@@ -248,12 +274,32 @@ def run_phase3_overfit_check(
     use_dry = bool(dry_run or not torch.cuda.is_available())
     device = torch.device("cuda" if (torch.cuda.is_available() and not use_dry) else "cpu")
 
+    ckpt_rolling_kv = False
+    ckpt_flow_drag = False
+    if checkpoint_path and Path(checkpoint_path).is_file():
+        try:
+            raw_meta = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            if isinstance(raw_meta, dict):
+                sd_keys = raw_meta.get("model_state_dict", raw_meta)
+                ckpt_rolling_kv = bool(
+                    raw_meta.get("rolling_kv_enabled")
+                    or (isinstance(sd_keys, dict) and any(str(k).startswith("rolling_memory.") for k in sd_keys))
+                )
+                ckpt_flow_drag = bool(
+                    raw_meta.get("flow_drag_trained")
+                    or (isinstance(sd_keys, dict) and any(str(k).startswith("drag_expert.") for k in sd_keys))
+                )
+        except Exception:
+            pass
+
     if model_backend == "gui_actor_3b":
         model = MSGUIActorSinglePassVLA(
             dry_run=use_dry,
             max_pixels=1003520,
             lora_layers=0,
             train_pointer_head=True,
+            enable_rolling_kv=ckpt_rolling_kv,
+            enable_flow_drag=ckpt_flow_drag,
         )
         if checkpoint_path and not use_dry:
             load_checkpoint_into_model(model, checkpoint_path)
@@ -307,20 +353,31 @@ def run_phase3_overfit_check(
             p.data = p.data.float()
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.0)
 
-    imgs = torch.stack([s["image"] for s in samples], dim=0).to(device)
+    imgs_list = [s["image"] for s in samples]
+    uniform_shapes = len({tuple(im.shape) for im in imgs_list}) == 1
+    imgs = torch.stack(imgs_list, dim=0).to(device) if uniform_shapes else None
     queries = [s["instruction"] for s in samples]
     target_actions = torch.tensor([s["action_idx"] for s in samples], dtype=torch.long, device=device)
     target_coords = torch.tensor([s["target_xy"] for s in samples], dtype=torch.float32, device=device)
     target_bboxes = torch.tensor([s["target_bbox"] for s in samples], dtype=torch.float32, device=device)
 
     n_samples = len(samples)
-    if micro_batch_size is not None and micro_batch_size > 0:
+    if (not uniform_shapes) or ckpt_rolling_kv:
+        mb = 1
+    elif micro_batch_size is not None and micro_batch_size > 0:
         mb = min(n_samples, int(micro_batch_size))
     elif use_dry:
         mb = n_samples
     else:
         has_lora = bool(getattr(model, "lora_config", None))
         mb = 1 if has_lora else 2
+
+    def _slice_imgs(s_idx: int, e_idx: int) -> Any:
+        if imgs is not None:
+            return imgs[s_idx:e_idx]
+        if e_idx - s_idx == 1:
+            return imgs_list[s_idx].unsqueeze(0).to(device)
+        return [imgs_list[i].to(device) for i in range(s_idx, e_idx)]
 
     t0 = time.perf_counter()
     losses: List[float] = []
@@ -331,7 +388,7 @@ def run_phase3_overfit_check(
         for s_idx in range(0, n_samples, mb):
             e_idx = min(n_samples, s_idx + mb)
             chunk_weight = float(e_idx - s_idx) / float(n_samples)
-            out = model(imgs[s_idx:e_idx], queries=queries[s_idx:e_idx])
+            out = model(_slice_imgs(s_idx, e_idx), queries=queries[s_idx:e_idx])
             loss_dict = criterion(
                 model_out=out,
                 target_actions=target_actions[s_idx:e_idx],
@@ -377,10 +434,23 @@ def run_phase3_overfit_check(
     all_sharp_xy: List[torch.Tensor] = []
     all_sub_xy: List[torch.Tensor] = []
     all_peak_probs: List[torch.Tensor] = []
+    eval_ep_memories: Dict[str, RollingMemoryState] = {}
     with torch.no_grad():
         for s_idx in range(0, n_samples, mb):
             e_idx = min(n_samples, s_idx + mb)
-            eval_out = model(imgs[s_idx:e_idx], queries=queries[s_idx:e_idx])
+            if model_backend == "gui_actor_3b" and ckpt_rolling_kv and (e_idx - s_idx == 1):
+                sample_i = samples[s_idx]
+                eid = str(sample_i.get("episode_id") or "ep")
+                ms = eval_ep_memories.setdefault(eid, RollingMemoryState(max_history_steps=16))
+                eval_out = model(
+                    _slice_imgs(s_idx, e_idx),
+                    queries=queries[s_idx:e_idx],
+                    memory_state=ms,
+                    prev_actions=torch.tensor([int(sample_i.get("prev_action_idx", 10))], dtype=torch.long, device=device),
+                    cursor_pre_xy=torch.tensor([sample_i.get("cursor_pre_xy", [0.5, 0.5])], dtype=torch.float32, device=device),
+                )
+            else:
+                eval_out = model(_slice_imgs(s_idx, e_idx), queries=queries[s_idx:e_idx])
             all_preds.append(eval_out["action_logits"].argmax(dim=-1))
 
             logits = eval_out["attn_logits"]
@@ -503,7 +573,7 @@ def run_phase3_overfit_check(
             px_norm = float(sub_xy[idx, 0].item())
             py_norm = float(sub_xy[idx, 1].item())
 
-            rgb_np = (imgs[idx].detach().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+            rgb_np = (imgs_list[idx].detach().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
             pil_img = Image.fromarray(rgb_np, mode="RGB")
             ih, iw = rgb_np.shape[0], rgb_np.shape[1]
 

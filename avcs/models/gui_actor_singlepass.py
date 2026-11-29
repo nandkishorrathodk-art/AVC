@@ -28,7 +28,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from avcs.models.vla_cortex import ACTION_VOCAB_10, ParallelActionHeads
+from avcs.models.vla_cortex import (
+    ACTION_VOCAB_10,
+    FlowMatchingDragExpert,
+    ParallelActionHeads,
+    RollingKVMemory,
+    RollingMemoryState,
+)
 
 logger = logging.getLogger("avcs.models.gui_actor_singlepass")
 
@@ -634,6 +640,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         lora_layers: int = 0,
         lora_r: int = 16,
         train_pointer_head: bool = True,
+        enable_rolling_kv: bool = False,
+        enable_flow_drag: bool = False,
+        max_history_steps: int = 16,
         dry_run: bool = False,
     ) -> None:
         super().__init__()
@@ -642,6 +651,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         self.backbone_dtype = backbone_dtype
         self.query_dim = int(query_dim)
         self.backbone_hidden_dim = int(backbone_hidden_dim)
+        self.enable_rolling_kv = bool(enable_rolling_kv)
+        self.enable_flow_drag = bool(enable_flow_drag)
+        self.max_history_steps = int(max_history_steps)
         self.dry_run = bool(dry_run)
         self.lora_config: Optional[Dict[str, Any]] = None
         self.generate_calls = 0
@@ -700,6 +712,29 @@ class MSGUIActorSinglePassVLA(nn.Module):
         self.action_heads = ParallelActionHeads(
             in_dim=self.query_dim,
             num_actions=len(ACTION_VOCAB_10),
+        )
+        self.rolling_memory: Optional[RollingKVMemory] = None
+        self.prev_action_embed: Optional[nn.Embedding] = None
+        self.cursor_proj: Optional[nn.Linear] = None
+        if self.enable_rolling_kv:
+            self.rolling_memory = RollingKVMemory(
+                feat_dim=self.query_dim,
+                context_dim=self.query_dim,
+                max_history_steps=self.max_history_steps,
+            )
+            self.prev_action_embed = nn.Embedding(len(ACTION_VOCAB_10) + 1, self.query_dim)
+            nn.init.normal_(self.prev_action_embed.weight, std=0.02)
+            self.cursor_proj = nn.Linear(2, self.query_dim)
+            nn.init.normal_(self.cursor_proj.weight, std=0.02)
+            nn.init.zeros_(self.cursor_proj.bias)
+        self.drag_expert: Optional[FlowMatchingDragExpert] = (
+            FlowMatchingDragExpert(
+                cond_dim=self.query_dim,
+                hidden_dim=min(256, max(128, self.query_dim // 2)),
+                trajectory_points=16,
+            )
+            if self.enable_flow_drag
+            else None
         )
 
         if int(lora_layers) > 0 and not dry_run:
@@ -829,7 +864,83 @@ class MSGUIActorSinglePassVLA(nn.Module):
             "frozen_params": total_params - trainable_params,
         }
 
-    def _forward_dry(self, images: Any, queries: Sequence[str]) -> Dict[str, Any]:
+    def _decode_temporal_and_actions(
+        self,
+        ptr_stack: torch.Tensor,
+        *,
+        target_coords: torch.Tensor,
+        subpixel_coords: torch.Tensor,
+        attn_logits: torch.Tensor,
+        attn_probs: torch.Tensor,
+        grid_hw: Tuple[int, int],
+        patch_coords: torch.Tensor,
+        backbone_overflow: bool = False,
+        memory_state: Optional[RollingMemoryState] = None,
+        prev_actions: Optional[torch.Tensor] = None,
+        cursor_pre_xy: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Any]:
+        """Projects pointer state through optional RollingKV + ParallelActionHeads + FlowMatchingDragExpert."""
+        device = ptr_stack.device
+        fp32_ctx = (
+            torch.amp.autocast(device_type=device.type, enabled=False)
+            if device.type in ("cuda", "cpu")
+            else nullcontext()
+        )
+        with fp32_ctx:
+            fused_q = self.query_proj(ptr_stack.float())
+            if self.enable_rolling_kv and self.rolling_memory is not None:
+                if prev_actions is not None and self.prev_action_embed is not None:
+                    pa = prev_actions.to(device=device, dtype=torch.long).reshape(-1).clamp(0, len(ACTION_VOCAB_10))
+                    fused_q = fused_q + 0.15 * self.prev_action_embed(pa)
+                if cursor_pre_xy is not None and self.cursor_proj is not None:
+                    cxy = cursor_pre_xy.to(device=device, dtype=torch.float32)
+                    if cxy.dim() == 1:
+                        cxy = cxy.unsqueeze(0)
+                    fused_q = fused_q + 0.15 * self.cursor_proj(cxy)
+                if memory_state is not None:
+                    fused_q = self.rolling_memory.update_and_fuse(fused_q.unsqueeze(1), fused_q, memory_state)
+            act_out = self.action_heads(fused_q)
+            drag_traj: Optional[torch.Tensor] = None
+            if self.enable_flow_drag and self.drag_expert is not None:
+                start_pos = (
+                    cursor_pre_xy.to(device=device, dtype=torch.float32)
+                    if cursor_pre_xy is not None
+                    else subpixel_coords.detach().float()
+                )
+                drag_traj = self.drag_expert.generate_trajectory(cond=fused_q, start_pos=start_pos, num_steps=5)
+
+        out_dict: Dict[str, Any] = {
+            "action_logits": act_out.action_logits.float(),
+            "target_coords": target_coords.float(),
+            "subpixel_coords": subpixel_coords.float(),
+            "attn_logits": attn_logits.float(),
+            "attn_probs": attn_probs.float(),
+            "scroll_delta": act_out.scroll_delta.float(),
+            "modifier_logits": act_out.modifier_logits.float(),
+            "modifier_probs": act_out.modifier_probs.float(),
+            "modifier_flags": act_out.modifier_flags,
+            "hid_logits": act_out.hid_logits.float(),
+            "hid_code": act_out.hid_code,
+            "action_index": act_out.action_index,
+            "action_names": act_out.action_name,
+            "context": fused_q.float(),
+            "grid_hw": grid_hw,
+            "patch_coords": patch_coords,
+            "backbone_overflow": bool(backbone_overflow),
+            "generate_calls": 0,
+        }
+        if drag_traj is not None:
+            out_dict["drag_trajectory"] = drag_traj.float()
+        return out_dict
+
+    def _forward_dry(
+        self,
+        images: Any,
+        queries: Sequence[str],
+        memory_state: Optional[RollingMemoryState] = None,
+        prev_actions: Optional[torch.Tensor] = None,
+        cursor_pre_xy: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Any]:
         device = next(self.query_proj.parameters()).device
         pil_list = _standardize_pil_batch(images)
         tensors = []
@@ -876,27 +987,27 @@ class MSGUIActorSinglePassVLA(nn.Module):
         target_coords = torch.stack(soft_list, dim=0)
         subpixel_coords = torch.stack(sub_list, dim=0)
 
-        proj_q = self.query_proj(pointer_hidden.float())
-        act_out = self.action_heads(proj_q)
-        return {
-            "action_logits": act_out.action_logits.float(),
-            "target_coords": target_coords.float(),
-            "subpixel_coords": subpixel_coords.float(),
-            "attn_logits": attn_logits.float(),
-            "attn_probs": attn_probs.float(),
-            "scroll_delta": act_out.scroll_delta.float(),
-            "action_index": act_out.action_index,
-            "action_names": act_out.action_name,
-            "grid_hw": (gh, gw),
-            "patch_coords": coords,
-            "backbone_overflow": False,
-            "generate_calls": 0,
-        }
+        return self._decode_temporal_and_actions(
+            pointer_hidden,
+            target_coords=target_coords,
+            subpixel_coords=subpixel_coords,
+            attn_logits=attn_logits,
+            attn_probs=attn_probs,
+            grid_hw=(gh, gw),
+            patch_coords=coords,
+            backbone_overflow=False,
+            memory_state=memory_state,
+            prev_actions=prev_actions,
+            cursor_pre_xy=cursor_pre_xy,
+        )
 
     def forward(
         self,
         images: Any,
         queries: Optional[Union[str, Sequence[str]]] = None,
+        memory_state: Optional[RollingMemoryState] = None,
+        prev_actions: Optional[torch.Tensor] = None,
+        cursor_pre_xy: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         if isinstance(queries, str):
             batch_queries = [queries]
@@ -906,7 +1017,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
             batch_queries = list(queries)
 
         if self.dry_run:
-            return self._forward_dry(images, batch_queries)
+            return self._forward_dry(
+                images,
+                batch_queries,
+                memory_state=memory_state,
+                prev_actions=prev_actions,
+                cursor_pre_xy=cursor_pre_xy,
+            )
 
         pil_images = _standardize_pil_batch(images)
         b = len(pil_images)
@@ -1073,24 +1190,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
         if not torch.isfinite(ptr_stack).all():
             overflow = True
             ptr_stack = torch.nan_to_num(ptr_stack, nan=0.0, posinf=64.0, neginf=-64.0)
-        with fp32_ctx:
-            proj_q = self.query_proj(ptr_stack)
-            act_out = self.action_heads(proj_q)
-
-        return {
-            "action_logits": act_out.action_logits.float(),
-            "target_coords": target_coords.float(),
-            "subpixel_coords": subpixel_coords.float(),
-            "attn_logits": attn_logits.float(),
-            "attn_probs": attn_probs.float(),
-            "scroll_delta": act_out.scroll_delta.float(),
-            "action_index": act_out.action_index,
-            "action_names": act_out.action_name,
-            "grid_hw": grid_hw_last,
-            "patch_coords": patch_coords,
-            "backbone_overflow": bool(overflow or not torch.isfinite(ptr_stack).all().item()),
-            "generate_calls": 0,
-        }
+        return self._decode_temporal_and_actions(
+            ptr_stack,
+            target_coords=target_coords,
+            subpixel_coords=subpixel_coords,
+            attn_logits=attn_logits,
+            attn_probs=attn_probs,
+            grid_hw=grid_hw_last,
+            patch_coords=patch_coords,
+            backbone_overflow=bool(overflow or not torch.isfinite(ptr_stack).all().item()),
+            memory_state=memory_state,
+            prev_actions=prev_actions,
+            cursor_pre_xy=cursor_pre_xy,
+        )
 
 
 __all__ = [

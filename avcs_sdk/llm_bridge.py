@@ -305,7 +305,20 @@ class LLMBridge:
         if engine is not None and img_array is not None:
             try:
                 if hasattr(engine, "act") and callable(engine.act):
-                    res = engine.act(img_array, user_goal)
+                    import inspect
+
+                    sess_id = getattr(self, "_vla_session_id", None)
+                    if sess_id is None:
+                        sess_id = f"bridge_{id(self)}"
+                        self._vla_session_id = sess_id
+                    try:
+                        act_params = inspect.signature(engine.act).parameters
+                    except (TypeError, ValueError):
+                        act_params = {}
+                    if "session_id" in act_params:
+                        res = engine.act(img_array, user_goal, session_id=sess_id)
+                    else:
+                        res = engine.act(img_array, user_goal)
                 elif hasattr(engine, "infer") and callable(engine.infer):
                     res = engine.infer(img_array, user_goal)
                 else:

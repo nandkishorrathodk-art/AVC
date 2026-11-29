@@ -44,6 +44,23 @@ from avcs.runtime.turbo_jpeg import decode_turbo_jpeg, encode_turbo_jpeg
 logger = logging.getLogger("avcs.runtime.vla_engine")
 
 
+HID_VK_TO_KEY: Dict[int, str] = {
+    8: "backspace",
+    9: "tab",
+    13: "enter",
+    27: "esc",
+    32: "space",
+    37: "left",
+    38: "up",
+    39: "right",
+    40: "down",
+    46: "delete",
+    **{code: chr(code).lower() for code in range(48, 58)},
+    **{code: chr(code).lower() for code in range(65, 91)},
+    **{111 + i: f"f{i}" for i in range(1, 13)},
+}
+
+
 class FastVLAInferenceEngine:
     """High-throughput, sub-350ms real-time VLA inference engine."""
 
@@ -67,6 +84,8 @@ class FastVLAInferenceEngine:
         fail_closed_wait: bool = False,
         model_backend: str = "auto",
         scroll_head_trained: bool = False,
+        flow_drag_trained: bool = False,
+        key_payload_trained: bool = False,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -83,11 +102,14 @@ class FastVLAInferenceEngine:
         self.max_pixels = int(max_pixels)
         self.model_backend = (model_backend or "auto").strip().lower()
         self.scroll_head_trained = bool(scroll_head_trained)
+        self.flow_drag_trained = bool(flow_drag_trained)
+        self.key_payload_trained = bool(key_payload_trained)
         self.temperature = float(temperature)
         self.min_peak_probability = float(min_peak_probability)
         self.fail_closed_wait = bool(fail_closed_wait)
 
         self.session_memories: OrderedDict[str, RollingMemoryState] = OrderedDict()
+        self._session_cursors: Dict[str, Tuple[int, Tuple[float, float]]] = {}
         self._memory_lock = threading.Lock()
         self._max_sessions = 64
         self._cuda_graph_active = False
@@ -220,6 +242,10 @@ class FastVLAInferenceEngine:
                 resolved_backend = str(ckpt_blob.get("model_backend") or "custom").strip().lower()
             if ckpt_blob.get("scroll_head_trained"):
                 self.scroll_head_trained = True
+            if ckpt_blob.get("flow_drag_trained"):
+                self.flow_drag_trained = True
+            if ckpt_blob.get("key_payload_trained"):
+                self.key_payload_trained = True
 
         self.model_backend = resolved_backend
 
@@ -228,6 +254,8 @@ class FastVLAInferenceEngine:
 
             qdim = 512
             hdim = 2048
+            ckpt_rolling_kv = False
+            ckpt_flow_drag = False
             cleaned_state: Optional[Dict[str, Any]] = None
             if ckpt_blob is not None:
                 raw_state = ckpt_blob.get("model_state_dict", ckpt_blob)
@@ -241,6 +269,14 @@ class FastVLAInferenceEngine:
                 if torch.is_tensor(q_proj_w) and q_proj_w.dim() == 2:
                     qdim = int(q_proj_w.shape[0])
                     hdim = int(q_proj_w.shape[1])
+                ckpt_rolling_kv = bool(
+                    ckpt_blob.get("rolling_kv_enabled")
+                    or any(k.startswith("rolling_memory.") for k in cleaned_state)
+                )
+                ckpt_flow_drag = bool(
+                    ckpt_blob.get("flow_drag_trained")
+                    or any(k.startswith("drag_expert.") for k in cleaned_state)
+                )
 
             model = MSGUIActorSinglePassVLA(
                 max_pixels=int(max_pixels),
@@ -248,6 +284,9 @@ class FastVLAInferenceEngine:
                 query_dim=qdim,
                 backbone_hidden_dim=hdim,
                 train_pointer_head=True,
+                enable_rolling_kv=ckpt_rolling_kv,
+                enable_flow_drag=ckpt_flow_drag,
+                max_history_steps=self.max_history_steps,
                 dry_run=bool(dry_run),
             )
             if ckpt_blob is not None and cleaned_state is not None:
@@ -386,6 +425,24 @@ class FastVLAInferenceEngine:
             return Image.fromarray(arr.astype(np.uint8), mode="RGB")
         raise ValueError(f"Unsupported image type: {type(image)}")
 
+    def _get_session_state(self, session_id: Optional[str]) -> Tuple[Optional[RollingMemoryState], int, Tuple[float, float]]:
+        """Fetches bounded per-session RollingMemoryState and prior action/cursor context."""
+        if not self.enable_rolling_kv or not session_id:
+            return None, len(ACTION_VOCAB_10), (0.5, 0.5)
+        with self._memory_lock:
+            if session_id not in self.session_memories:
+                if len(self.session_memories) >= self._max_sessions:
+                    evicted, _ = self.session_memories.popitem(last=False)
+                    self._session_cursors.pop(evicted, None)
+                self.session_memories[session_id] = RollingMemoryState(
+                    max_history_steps=self.max_history_steps
+                )
+            else:
+                self.session_memories.move_to_end(session_id)
+            mem_state = self.session_memories[session_id]
+            prev_act, prev_xy = self._session_cursors.get(session_id, (len(ACTION_VOCAB_10), (0.5, 0.5)))
+        return mem_state, prev_act, prev_xy
+
     def act(
         self,
         image: Union[Image.Image, np.ndarray, bytes],
@@ -396,6 +453,7 @@ class FastVLAInferenceEngine:
     ) -> Dict[str, Any]:
         """Executes a single end-to-end forward step in sub-350ms."""
         t0 = time.perf_counter()
+        mem_state, prev_act_idx, prev_xy = self._get_session_state(session_id)
 
         is_singlepass = hasattr(self.model, "generate_calls") and hasattr(self.model, "query_proj")
         if is_singlepass:
@@ -403,8 +461,13 @@ class FastVLAInferenceEngine:
             in_w, in_h = pil_img.size
             gh = max(1, in_h // 28)
             gw = max(1, in_w // 28)
+            sp_kwargs: Dict[str, Any] = {}
+            if getattr(self.model, "enable_rolling_kv", False) and mem_state is not None:
+                sp_kwargs["memory_state"] = mem_state
+                sp_kwargs["prev_actions"] = torch.tensor([prev_act_idx], dtype=torch.long, device=self.device)
+                sp_kwargs["cursor_pre_xy"] = torch.tensor([prev_xy], dtype=torch.float32, device=self.device)
             with torch.no_grad():
-                out = self.model([pil_img], queries=[instruction])
+                out = self.model([pil_img], queries=[instruction], **sp_kwargs)
         else:
             # 1. Preprocess & Turbo JPEG decode
             tensor, (in_w, in_h) = self.preprocess_image(image)
@@ -418,21 +481,7 @@ class FastVLAInferenceEngine:
             gw = max(2, self.canonical_resolution[1] // 28)
             grid_thw = torch.tensor([[1, gh * 2, gw * 2]], dtype=torch.long, device=self.device)
 
-            # 3. Session memory lookup for rolling KV (thread-safe & bounded)
-            mem_state = None
-            if self.enable_rolling_kv and session_id:
-                with self._memory_lock:
-                    if session_id not in self.session_memories:
-                        if len(self.session_memories) >= self._max_sessions:
-                            self.session_memories.popitem(last=False)
-                        self.session_memories[session_id] = RollingMemoryState(
-                            max_history_steps=self.max_history_steps
-                        )
-                    else:
-                        self.session_memories.move_to_end(session_id)
-                    mem_state = self.session_memories[session_id]
-
-            # 4. Model forward execution (pass instruction when supported by model signature)
+            # 3. Model forward execution (pass instruction when supported by model signature)
             forward_kwargs: Dict[str, Any] = {
                 "image_grid_thw": grid_thw,
                 "grid_hw": (gh, gw),
@@ -534,9 +583,36 @@ class FastVLAInferenceEngine:
         if self.scroll_head_trained and torch.is_tensor(raw_sd) and raw_sd.numel() >= 2:
             sd_list = raw_sd.reshape(-1)[:2].detach().cpu().float().tolist()
             if all(math.isfinite(v) for v in sd_list):
-                sx_d, sy_d = int(round(sd_list[0])), int(round(sd_list[1]))
+                sx_d = int(round(sd_list[0] * 10.0))
+                sy_d = int(round(sd_list[1] * 10.0))
                 if sx_d != 0 or sy_d != 0:
                     scroll_delta_val = [sx_d, sy_d]
+
+        raw_drag = out.get("drag_trajectory") if isinstance(out, dict) else getattr(out, "drag_trajectory", None)
+        end_coordinate_val: Optional[List[int]] = None
+        if self.flow_drag_trained and act_name in ("drag", "drag_start", "left_click_drag") and torch.is_tensor(raw_drag) and raw_drag.dim() >= 2 and raw_drag.shape[-1] == 2:
+            end_pt = raw_drag.reshape(-1, 2)[-1].detach().cpu().float().tolist()
+            if all(math.isfinite(v) for v in end_pt):
+                ex = min(int(round(max(0.0, min(1.0, end_pt[0])) * eff_w)), max(0, eff_w - 1))
+                ey = min(int(round(max(0.0, min(1.0, end_pt[1])) * eff_h)), max(0, eff_h - 1))
+                end_coordinate_val = [ex, ey]
+
+        keys_val: Optional[List[str]] = None
+        if self.key_payload_trained and act_name == "hotkey":
+            raw_hid = out.get("hid_code") if isinstance(out, dict) else getattr(out, "hid_code", None)
+            raw_mod = out.get("modifier_flags") if isinstance(out, dict) else getattr(out, "modifier_flags", None)
+            hid_int = int(raw_hid.reshape(-1)[0].item()) if torch.is_tensor(raw_hid) and raw_hid.numel() > 0 else -1
+            key_name = HID_VK_TO_KEY.get(hid_int)
+            if key_name:
+                mods_dict = raw_mod[0] if isinstance(raw_mod, list) and raw_mod else {}
+                combo = [m for m in ("ctrl", "alt", "shift", "cmd") if mods_dict.get(m)]
+                combo.append(key_name)
+                keys_val = combo
+
+        if self.enable_rolling_kv and session_id:
+            act_idx_cur = ACTION_VOCAB_10.index(act_name) if act_name in ACTION_VOCAB_10 else len(ACTION_VOCAB_10)
+            with self._memory_lock:
+                self._session_cursors[session_id] = (act_idx_cur, (nx, ny))
 
         raw_response = f'{{"action": "{act_name}", "coordinate": [{coord[0]}, {coord[1]}]}}'
         grid_hw_out = out.get("grid_hw") if isinstance(out, dict) else (gh, gw)
@@ -549,6 +625,8 @@ class FastVLAInferenceEngine:
         return {
             "action": act_name,
             "coordinate": coord,
+            "end_coordinate": end_coordinate_val,
+            "keys": keys_val,
             "normalized_xy": [round(nx, 6), round(ny, 6)],
             "peak_probability": round(peak_probability, 6) if math.isfinite(peak_probability) else 0.0,
             "authorized": authorized,
@@ -568,8 +646,9 @@ class FastVLAInferenceEngine:
 
     def clear_session(self, session_id: str) -> None:
         """Clears rolling KV cache for a given session."""
-        if session_id in self.session_memories:
-            del self.session_memories[session_id]
+        with self._memory_lock:
+            self.session_memories.pop(session_id, None)
+            self._session_cursors.pop(session_id, None)
 
 
 # Global singleton instance

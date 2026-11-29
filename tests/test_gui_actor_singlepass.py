@@ -468,3 +468,225 @@ def test_step3_5a_freeze_pointer_and_per_class_balance_training(tmp_path):
     assert any(k.startswith("action_heads.") for k in blob["model_state_dict"])
 
 
+def test_stage2_temporal_rolling_kv_and_payload_heads_preserve_pointer():
+    """Stage 2 RollingKVMemory + FlowMatchingDragExpert + scroll/key payloads train cleanly with atol=0 pointer lock."""
+    import torch
+    from PIL import Image
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import RollingMemoryState, UnifiedMultiTaskLoss
+
+    torch.manual_seed(23)
+    vla = MSGUIActorSinglePassVLA(
+        backbone_hidden_dim=32,
+        query_dim=32,
+        dry_run=True,
+        train_pointer_head=False,
+        enable_rolling_kv=True,
+        enable_flow_drag=True,
+        max_history_steps=8,
+    )
+    assert vla.rolling_memory is not None and vla.drag_expert is not None
+    assert not any(p.requires_grad for p in vla.backbone.parameters())
+
+    img = Image.new("RGB", (320, 200), color=(60, 80, 120))
+    mem = RollingMemoryState(max_history_steps=8)
+    vla.eval()
+    with torch.no_grad():
+        p0 = vla(
+            [img],
+            queries=["Drag slider"],
+            memory_state=RollingMemoryState(max_history_steps=8),
+            prev_actions=torch.tensor([10]),
+            cursor_pre_xy=torch.tensor([[0.2, 0.3]]),
+        )
+        p0_attn = p0["attn_logits"].clone()
+        p0_sub = p0["subpixel_coords"].clone()
+
+    assert p0["drag_trajectory"].shape == (1, 16, 2)
+    assert p0["hid_logits"].shape == (1, 128)
+    assert p0["modifier_logits"].shape == (1, 4)
+
+    vla.train()
+    criterion = UnifiedMultiTaskLoss(
+        weight_action=2.5,
+        weight_coord_l1=0.0,
+        weight_coord_l2=0.0,
+        weight_patch_ce=0.0,
+        weight_scroll=2.0,
+        weight_drag=5.0,
+        weight_hid=1.0,
+        weight_modifier=0.5,
+        enable_scroll=True,
+        enable_flow_drag=True,
+        enable_key_payload=True,
+    )
+    opt = torch.optim.AdamW([p for p in vla.parameters() if p.requires_grad], lr=2e-2)
+
+    target_drag = torch.linspace(0.2, 0.8, 16).unsqueeze(0).unsqueeze(-1).repeat(1, 1, 2)
+    for step_act, sm_val, dm_val, km_val, hid_t in [
+        (5, True, False, False, -1),
+        (4, False, True, False, -1),
+        (6, False, False, True, 67),
+    ]:
+        opt.zero_grad()
+        out = vla(
+            [img],
+            queries=["Execute stage2 step"],
+            memory_state=mem,
+            prev_actions=torch.tensor([0]),
+            cursor_pre_xy=torch.tensor([[0.2, 0.2]]),
+        )
+        ld = criterion(
+            model_out=out,
+            target_actions=torch.tensor([step_act], dtype=torch.long),
+            target_coords=torch.tensor([[0.8, 0.8]], dtype=torch.float32),
+            target_bboxes=torch.tensor([[0.75, 0.75, 0.85, 0.85]], dtype=torch.float32),
+            target_scroll=torch.tensor([[0.0, 0.5]], dtype=torch.float32),
+            target_drag=target_drag,
+            raw_policy=vla,
+            cursor_pre_xy=torch.tensor([[0.2, 0.2]], dtype=torch.float32),
+            scroll_mask=torch.tensor([sm_val]),
+            drag_mask=torch.tensor([dm_val]),
+            target_hid=torch.tensor([hid_t], dtype=torch.long),
+            target_modifiers=torch.tensor([[0.0, 1.0, 0.0, 0.0]], dtype=torch.float32),
+            key_mask=torch.tensor([km_val]),
+        )
+        assert torch.isfinite(ld["loss"])
+        ld["loss"].backward()
+        opt.step()
+
+    assert len(mem.step_summaries) == 3
+    vla.eval()
+    with torch.no_grad():
+        p1 = vla(
+            [img],
+            queries=["Drag slider"],
+            memory_state=RollingMemoryState(max_history_steps=8),
+            prev_actions=torch.tensor([10]),
+            cursor_pre_xy=torch.tensor([[0.2, 0.3]]),
+        )
+    assert torch.equal(p0_attn, p1["attn_logits"])
+    assert torch.equal(p0_sub, p1["subpixel_coords"])
+
+
+def test_stage2_end_to_end_sequential_training_and_engine_runtime(tmp_path):
+    """End-to-end Stage 2 sequential lerobot_v3 training saves payload flags and loads in FastVLAInferenceEngine."""
+    import importlib.util
+    import sys
+    import torch
+    from PIL import Image
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_kaggle_train_vla_gui_actor", train_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    t0 = 400_000_000
+    steps = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_seq_stage2",
+            step_index=0,
+            video_frame_index=0,
+            frame_present_ns=t0,
+            action_event_ns=t0 + 1_000_000,
+            screen_width=640,
+            screen_height=400,
+            dpi_scale=1.0,
+            task_instruction="Drag scrollbar, scroll page, press ctrl+c",
+            action_kind=4,
+            cursor_pre_xy=(0.2, 0.2),
+            target_xy=(0.7, 0.6),
+            drag_trajectory_xy=[(0.2, 0.2), (0.45, 0.4), (0.7, 0.6)],
+            pixel_diff_ratio=0.08,
+        ),
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_seq_stage2",
+            step_index=1,
+            video_frame_index=1,
+            frame_present_ns=t0 + 50_000_000,
+            action_event_ns=t0 + 51_000_000,
+            screen_width=640,
+            screen_height=400,
+            dpi_scale=1.0,
+            task_instruction="Drag scrollbar, scroll page, press ctrl+c",
+            action_kind=5,
+            cursor_pre_xy=(0.7, 0.6),
+            target_xy=(0.7, 0.6),
+            scroll_delta=(0.0, -5.0),
+            pixel_diff_ratio=0.05,
+        ),
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_seq_stage2",
+            step_index=2,
+            video_frame_index=2,
+            frame_present_ns=t0 + 100_000_000,
+            action_event_ns=t0 + 101_000_000,
+            screen_width=640,
+            screen_height=400,
+            dpi_scale=1.0,
+            task_instruction="Drag scrollbar, scroll page, press ctrl+c",
+            action_kind=6,
+            cursor_pre_xy=(0.7, 0.6),
+            target_xy=(0.7, 0.6),
+            hotkey_ids=[67],
+            typed_text="ctrl+c",
+            pixel_diff_ratio=0.02,
+        ),
+    ]
+    rec_dir = tmp_path / "seq_stage2"
+    save_lerobot_v3_shards([steps], rec_dir)
+    save_dir = tmp_path / "ckpt_stage2"
+
+    mod.run_ddp_training(
+        epochs=1,
+        batch_size=1,
+        grad_accum_steps=1,
+        learning_rate=3e-4,
+        backbone_lr=0.0,
+        save_dir=str(save_dir),
+        dry_run=True,
+        max_samples=50,
+        dataset_paths=[str(rec_dir)],
+        stream_hf=False,
+        dataset_source="lerobot_v3",
+        model_backend="gui_actor_3b",
+        preserve_aspect=True,
+        freeze_pointer_head=True,
+        use_rolling_kv=True,
+        enable_scroll=True,
+        enable_flow_drag=True,
+        enable_key_payload=True,
+        log_interval=1,
+    )
+    best_pt = save_dir / "gui_actor_step6_2_best.pt"
+    blob = torch.load(best_pt, map_location="cpu", weights_only=False)
+    assert blob["rolling_kv_enabled"] is True
+    assert blob["scroll_head_trained"] is True
+    assert blob["flow_drag_trained"] is True
+    assert blob["key_payload_trained"] is True
+
+    engine = FastVLAInferenceEngine.from_checkpoint(
+        str(best_pt),
+        dry_run=True,
+        model_backend="gui_actor_3b",
+        enable_rolling_kv=True,
+        fail_closed_wait=False,
+    )
+    assert engine.scroll_head_trained is True
+    assert engine.flow_drag_trained is True
+    assert engine.key_payload_trained is True
+    assert getattr(engine.model, "enable_rolling_kv", False) is True
+    assert getattr(engine.model, "enable_flow_drag", False) is True
+
+    probe = Image.new("RGB", (640, 400), color=(70, 90, 110))
+    r1 = engine.act(probe, "Drag scrollbar", session_id="s2_live")
+    r2 = engine.act(probe, "Scroll down", session_id="s2_live")
+    assert len(engine.session_memories["s2_live"].step_summaries) == 2
+    assert "end_coordinate" in r1 and "keys" in r2
+
+
+

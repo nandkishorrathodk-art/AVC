@@ -83,6 +83,50 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("train.gui_actor")
 
 
+def _resample_drag_trajectory(
+    traj_xy: Sequence[Tuple[float, float]],
+    start_xy: Tuple[float, float],
+    end_xy: Tuple[float, float],
+    num_points: int = 16,
+) -> List[List[float]]:
+    """Resamples variable-length recorded drag waypoints to fixed `(num_points, 2)` normalized chunk."""
+    if traj_xy and len(traj_xy) >= 2:
+        pts = [
+            [min(1.0, max(0.0, float(p[0]))), min(1.0, max(0.0, float(p[1])))]
+            for p in traj_xy
+        ]
+        if len(pts) == num_points:
+            return pts
+        idxs = [min(len(pts) - 1, int(round(i * (len(pts) - 1) / float(max(1, num_points - 1))))) for i in range(num_points)]
+        return [pts[i] for i in idxs]
+    sx, sy = min(1.0, max(0.0, float(start_xy[0]))), min(1.0, max(0.0, float(start_xy[1])))
+    ex, ey = min(1.0, max(0.0, float(end_xy[0]))), min(1.0, max(0.0, float(end_xy[1])))
+    return [
+        [
+            sx + (ex - sx) * (i / float(max(1, num_points - 1))),
+            sy + (ey - sy) * (i / float(max(1, num_points - 1))),
+        ]
+        for i in range(num_points)
+    ]
+
+
+def _extract_key_targets(hotkey_ids: Sequence[int], typed_text: str) -> Tuple[int, List[float]]:
+    """Extracts primary HID/VK class index (<128) and `[shift, ctrl, alt, cmd]` flags."""
+    txt = (typed_text or "").lower()
+    mods = [
+        1.0 if "shift" in txt else 0.0,
+        1.0 if "ctrl" in txt else 0.0,
+        1.0 if "alt" in txt else 0.0,
+        1.0 if ("cmd" in txt or "win" in txt or "meta" in txt) else 0.0,
+    ]
+    hid_id = -1
+    if hotkey_ids:
+        raw_id = int(hotkey_ids[0])
+        if 0 <= raw_id < 128:
+            hid_id = raw_id
+    return hid_id, mods
+
+
 def _norm_point_pair(
     pt: Sequence[Any], w: float, h: float, force_pixel: bool = False
 ) -> Tuple[float, float]:
@@ -1368,10 +1412,18 @@ class GroundingDataset(Dataset):
                     step = len(seq) / float(cap)
                     return [seq[min(len(seq) - 1, int(i * step))] for i in range(cap)]
 
-                chosen_steps = list(interactive) + _evenly_cap(moves, 12) + _evenly_cap(waits, 8)
+                # Preserve chronological step order across kept steps so sequential
+                # episodes keep exact `prev_action_idx` transitions for RollingKVMemory.
+                kept_ids = {id(s) for s in interactive}
+                for seq_item in _evenly_cap(moves, 12):
+                    kept_ids.add(id(seq_item))
+                for seq_item in _evenly_cap(waits, 8):
+                    kept_ids.add(id(seq_item))
+                chosen_steps = [s for s in ep if id(s) in kept_ids]
                 if not chosen_steps:
                     chosen_steps = list(ep[:4])
 
+                prev_act_idx = 10  # Sentinel index for episode step 0
                 for s in chosen_steps:
                     if len(self.samples) >= max_samples:
                         break
@@ -1388,20 +1440,48 @@ class GroundingDataset(Dataset):
 
                     tx = min(1.0, max(0.0, float(s.target_xy[0])))
                     ty = min(1.0, max(0.0, float(s.target_xy[1])))
+                    cpx = min(1.0, max(0.0, float(s.cursor_pre_xy[0])))
+                    cpy = min(1.0, max(0.0, float(s.cursor_pre_xy[1])))
                     bbox = [max(0.0, tx - 0.03), max(0.0, ty - 0.03), min(1.0, tx + 0.03), min(1.0, ty + 0.03)]
                     is_spatial_action = int(s.action_kind) in (0, 1, 2, 3, 4)
+
+                    sd_x = max(-1.0, min(1.0, float(s.scroll_delta[0]) / 10.0)) if getattr(s, "scroll_delta", None) else 0.0
+                    sd_y = max(-1.0, min(1.0, float(s.scroll_delta[1]) / 10.0)) if getattr(s, "scroll_delta", None) else 0.0
+                    drag_chunk = _resample_drag_trajectory(
+                        getattr(s, "drag_trajectory_xy", ()),
+                        (cpx, cpy),
+                        (tx, ty),
+                        num_points=16,
+                    )
+                    hid_tgt, mod_tgt = _extract_key_targets(
+                        getattr(s, "hotkey_ids", ()),
+                        getattr(s, "typed_text", ""),
+                    )
+                    if int(s.action_kind) != 6:
+                        hid_tgt = -1
+                        mod_tgt = [0.0, 0.0, 0.0, 0.0]
+
                     self.samples.append({
                         "instruction": instr,
                         "action_idx": int(s.action_kind),
+                        "prev_action_idx": int(prev_act_idx),
+                        "cursor_pre_xy": [cpx, cpy],
                         "target_xy": [tx, ty],
                         "target_bbox": bbox,
+                        "scroll_target": [sd_x, sd_y],
+                        "drag_target": drag_chunk,
+                        "hid_target": int(hid_tgt),
+                        "modifier_target": mod_tgt,
                         "image_bytes": s.image_bytes if s.image_bytes else None,
                         "image_path": None,
                         "image_id": f"lerobot_v3:{s.episode_id}",
+                        "episode_id": str(s.episode_id),
+                        "step_index": int(s.step_index),
                         "is_windows": True,
                         "action_loss_mask": 1.0,
                         "spatial_loss_mask": 1.0 if is_spatial_action else 0.0,
                     })
+                    prev_act_idx = int(s.action_kind) if 0 <= int(s.action_kind) < 10 else 10
 
     def _ingest_golden_directory(self, golden_dir: Path) -> None:
         if not golden_dir.exists() or not golden_dir.is_dir():
@@ -2121,12 +2201,21 @@ class GroundingDataset(Dataset):
             tx, ty = item["target_xy"]
             bbox = [max(0.0, tx - 0.03), max(0.0, ty - 0.03), min(1.0, tx + 0.03), min(1.0, ty + 0.03)]
 
+        default_drag = _resample_drag_trajectory((), (0.5, 0.5), tuple(item["target_xy"]), num_points=16)
         return {
             "image": img_tensor,
             "instruction": item["instruction"],
+            "episode_id": str(item.get("episode_id") or item.get("image_id") or "default"),
+            "step_index": int(item.get("step_index", 0)),
+            "prev_action": torch.tensor(int(item.get("prev_action_idx", 10)), dtype=torch.long),
+            "cursor_pre_xy": torch.tensor(item.get("cursor_pre_xy", [0.5, 0.5]), dtype=torch.float32),
             "target_action": torch.tensor(item["action_idx"], dtype=torch.long),
             "target_coord": torch.tensor(item["target_xy"], dtype=torch.float32),
             "target_bbox": torch.tensor(bbox, dtype=torch.float32),
+            "target_scroll": torch.tensor(item.get("scroll_target", [0.0, 0.0]), dtype=torch.float32),
+            "target_drag": torch.tensor(item.get("drag_target", default_drag), dtype=torch.float32),
+            "target_hid": torch.tensor(int(item.get("hid_target", -1)), dtype=torch.long),
+            "target_modifiers": torch.tensor(item.get("modifier_target", [0.0, 0.0, 0.0, 0.0]), dtype=torch.float32),
             "action_loss_mask": torch.tensor(float(item.get("action_loss_mask", 1.0)), dtype=torch.float32),
             "spatial_loss_mask": torch.tensor(float(item.get("spatial_loss_mask", 1.0)), dtype=torch.float32),
         }
@@ -2710,6 +2799,7 @@ def build_mixed_train_val(
     val_ratio: float = 0.10,
     windows_mix_ratio: float = 0.18,
     windows_samples_per_class: Optional[int] = None,
+    sequential_episodes: bool = False,
     seed: int = 42,
 ) -> Tuple[GroundingDataset, GroundingDataset, List[Dict[str, Any]]]:
     """Partitions grounding train/val while keeping ALL verified Windows episodes in train with class-balanced sampling."""
@@ -2727,6 +2817,27 @@ def build_mixed_train_val(
         by_cls[int(s.get("action_idx", 0))].append(s)
 
     if not ground_samples:
+        if sequential_episodes:
+            # Group chronologically by episode and shuffle episode order (never break step order inside an episode)
+            by_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            for s in win_samples:
+                by_ep[str(s.get("episode_id") or s.get("image_id") or "ep")].append(s)
+            ep_lists: List[List[Dict[str, Any]]] = []
+            for ep_id in sorted(by_ep.keys()):
+                ep_seq = sorted(by_ep[ep_id], key=lambda x: int(x.get("step_index", 0)))
+                ep_lists.append(ep_seq)
+                # Repeat episodes containing rare spatial/discrete ops (right_click, double_click, drag_start, scroll, stop)
+                rare_cnt = sum(1 for item in ep_seq if int(item.get("action_idx", 0)) in (1, 2, 4, 5, 9))
+                if rare_cnt > 0:
+                    ep_lists.append(list(ep_seq))
+            random.Random(seed).shuffle(ep_lists)
+            ordered_win = [item for ep_seq in ep_lists for item in ep_seq]
+            train_ds = copy.copy(full_dataset)
+            train_ds.samples = ordered_win
+            val_ds = copy.copy(full_dataset)
+            val_ds.samples = []
+            return train_ds, val_ds, ordered_win
+
         # Pure LeRobot Windows mode: keep all rare classes in train (do not drop singletons to val)
         # and build exact per-class round-robin balanced epochs.
         n_classes = max(1, len(by_cls))
@@ -2813,6 +2924,9 @@ def run_ddp_training(
     windows_mix_ratio: float = 0.18,
     windows_samples_per_class: Optional[int] = None,
     freeze_pointer_head: bool = False,
+    enable_scroll: bool = False,
+    enable_flow_drag: bool = False,
+    enable_key_payload: bool = False,
     epoch_showdown_samples: int = 0,
     showdown_max_pixels: int = 1003520,
 ) -> None:
@@ -2838,11 +2952,13 @@ def run_ddp_training(
         cache_dir=cache_dir,
         preserve_aspect=use_preserve_aspect,
     )
+    sequential_mode = bool(use_rolling_kv and dataset_source == "lerobot_v3")
     train_dataset, val_dataset, sampled_win_items = build_mixed_train_val(
         full_dataset,
         val_ratio=0.10,
         windows_mix_ratio=windows_mix_ratio,
         windows_samples_per_class=windows_samples_per_class,
+        sequential_episodes=sequential_mode,
         seed=42,
     )
     if max_train_samples is not None and len(train_dataset) > max_train_samples:
@@ -2878,6 +2994,8 @@ def run_ddp_training(
             lora_layers=eff_lora_layers,
             lora_r=lora_r,
             train_pointer_head=not freeze_pointer_head,
+            enable_rolling_kv=use_rolling_kv,
+            enable_flow_drag=enable_flow_drag,
         )
     else:
         model = QwenGUIActorModel(
@@ -2925,13 +3043,17 @@ def run_ddp_training(
         device_ids = [local_rank] if device.type == "cuda" else None
         model = DDP(model, device_ids=device_ids, find_unused_parameters=True)
 
-    sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True) if is_distributed else None
+    sampler = (
+        DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=not sequential_mode)
+        if is_distributed
+        else None
+    )
     drop_last = len(train_dataset) >= batch_size
     loader_workers = 2 if (device.type == "cuda" and not is_dry_backbone and len(train_dataset) >= 16) else 0
     dataloader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=(sampler is None),
+        shuffle=(sampler is None and not sequential_mode),
         sampler=sampler,
         drop_last=drop_last,
         num_workers=loader_workers,
@@ -3033,6 +3155,9 @@ def run_ddp_training(
         weight_coord_l1=(0.0 if freeze_pointer_head else 10.0),
         weight_coord_l2=(0.0 if freeze_pointer_head else 10.0),
         weight_patch_ce=(0.0 if freeze_pointer_head else 5.0),
+        enable_scroll=enable_scroll,
+        enable_flow_drag=enable_flow_drag,
+        enable_key_payload=enable_key_payload,
     )
 
     save_path = Path(save_dir)
@@ -3084,6 +3209,13 @@ def run_ddp_training(
         acc_overflow_any = False
         acc_loss_finite_all = True
 
+        from avcs.models.vla_cortex import RollingMemoryState
+        unwrapped_model = model.module if hasattr(model, "module") else model
+        ep_memory_state: Optional[RollingMemoryState] = (
+            RollingMemoryState(max_history_steps=16) if use_rolling_kv else None
+        )
+        cur_ep_id: Optional[str] = None
+
         for batch_idx, batch in enumerate(dataloader):
             data_time = time.time() - data_t0
             images = batch["image"].to(device) if is_dry_backbone else batch["image"]
@@ -3093,6 +3225,18 @@ def run_ddp_training(
             target_bboxes = batch["target_bbox"].to(device)
             action_loss_mask = batch["action_loss_mask"].to(device) if "action_loss_mask" in batch else None
             spatial_loss_mask = batch["spatial_loss_mask"].to(device) if "spatial_loss_mask" in batch else None
+            prev_actions = batch["prev_action"].to(device) if "prev_action" in batch else None
+            cursor_pre_xy_b = batch["cursor_pre_xy"].to(device) if "cursor_pre_xy" in batch else None
+            target_scroll = batch["target_scroll"].to(device) if "target_scroll" in batch else None
+            target_drag = batch["target_drag"].to(device) if "target_drag" in batch else None
+            target_hid = batch["target_hid"].to(device) if "target_hid" in batch else None
+            target_modifiers = batch["target_modifiers"].to(device) if "target_modifiers" in batch else None
+            ep_ids = batch.get("episode_id")
+            if use_rolling_kv and ep_ids is not None and len(ep_ids) > 0:
+                first_ep = str(ep_ids[0])
+                if first_ep != cur_ep_id:
+                    cur_ep_id = first_ep
+                    ep_memory_state = RollingMemoryState(max_history_steps=16)
 
             b_len = target_actions.shape[0]
             n_chunks = max(1, math.ceil(b_len / effective_micro_bs))
@@ -3114,6 +3258,12 @@ def run_ddp_training(
                 sub_bboxes = target_bboxes[s:e]
                 sub_act_mask = action_loss_mask[s:e] if action_loss_mask is not None else None
                 sub_sp_mask = spatial_loss_mask[s:e] if spatial_loss_mask is not None else None
+                sub_prev_act = prev_actions[s:e] if prev_actions is not None else None
+                sub_cursor_pre = cursor_pre_xy_b[s:e] if cursor_pre_xy_b is not None else None
+                sub_scroll = target_scroll[s:e] if target_scroll is not None else None
+                sub_drag = target_drag[s:e] if target_drag is not None else None
+                sub_hid = target_hid[s:e] if target_hid is not None else None
+                sub_mod = target_modifiers[s:e] if target_modifiers is not None else None
 
                 is_final_micro = is_last_batch_in_window and (chunk_idx == n_chunks - 1)
                 sync_ctx = (
@@ -3123,15 +3273,33 @@ def run_ddp_training(
                 )
 
                 with sync_ctx:
-                    outputs = model(sub_images, queries=sub_queries)
+                    if model_backend == "gui_actor_3b" and (use_rolling_kv or enable_flow_drag):
+                        outputs = model(
+                            sub_images,
+                            queries=sub_queries,
+                            memory_state=ep_memory_state,
+                            prev_actions=sub_prev_act,
+                            cursor_pre_xy=sub_cursor_pre,
+                        )
+                    else:
+                        outputs = model(sub_images, queries=sub_queries)
                     loss_dict = criterion(
                         model_out=outputs,
                         target_actions=sub_actions,
                         target_coords=sub_coords,
+                        target_scroll=sub_scroll,
+                        target_drag=sub_drag,
+                        raw_policy=unwrapped_model,
+                        cursor_pre_xy=sub_cursor_pre,
                         target_bboxes=sub_bboxes,
                         action_class_weights=action_class_weights,
                         action_loss_mask=sub_act_mask,
                         spatial_loss_mask=sub_sp_mask,
+                        scroll_mask=(sub_actions == 5),
+                        drag_mask=(sub_actions == 4),
+                        target_hid=sub_hid,
+                        target_modifiers=sub_mod,
+                        key_mask=(sub_actions == 6),
                     )
                     step_overflow = bool(outputs.get("backbone_overflow", False))
                     loss = loss_dict["loss"]
@@ -3461,7 +3629,8 @@ def run_ddp_training(
                     win_eval_items = _extract_training_samples(
                         cov["episodes"],
                         max_samples=min(64, max(32, cov["total_steps"])),
-                        balance_classes=True,
+                        balance_classes=not sequential_mode,
+                        preserve_aspect=use_preserve_aspect,
                     )
                     if win_eval_items:
                         was_train = unwrapped.training
@@ -3469,10 +3638,22 @@ def run_ddp_training(
                         per_tot: Counter[int] = Counter()
                         per_ok: Counter[int] = Counter()
                         w_ok = 0
+                        eval_ep_mem: Dict[str, RollingMemoryState] = {}
                         with torch.no_grad():
                             for item in win_eval_items:
                                 img_in = item["image"].unsqueeze(0)
-                                w_out = unwrapped(img_in, queries=[item["instruction"]])
+                                if model_backend == "gui_actor_3b" and use_rolling_kv:
+                                    eid = str(item.get("episode_id") or "ep")
+                                    ms = eval_ep_mem.setdefault(eid, RollingMemoryState(max_history_steps=16))
+                                    w_out = unwrapped(
+                                        img_in,
+                                        queries=[item["instruction"]],
+                                        memory_state=ms,
+                                        prev_actions=torch.tensor([int(item.get("prev_action_idx", 10))], dtype=torch.long, device=device),
+                                        cursor_pre_xy=torch.tensor([item.get("cursor_pre_xy", [0.5, 0.5])], dtype=torch.float32, device=device),
+                                    )
+                                else:
+                                    w_out = unwrapped(img_in, queries=[item["instruction"]])
                                 pred_cls = int(w_out["action_logits"].argmax(dim=-1)[0].item())
                                 tgt_cls = int(item["action_idx"])
                                 per_tot[tgt_cls] += 1
@@ -3508,6 +3689,10 @@ def run_ddp_training(
                 "resumed_from_epoch": resumed_epoch,
                 "model_backend": model_backend,
                 "pointer_frozen": bool(freeze_pointer_head),
+                "rolling_kv_enabled": bool(use_rolling_kv),
+                "scroll_head_trained": bool(enable_scroll),
+                "flow_drag_trained": bool(enable_flow_drag),
+                "key_payload_trained": bool(enable_key_payload),
                 "model_state_dict": adapter_state,
                 "lora_config": getattr(unwrapped, "lora_config", None),
                 "stats": stats,
@@ -3616,6 +3801,9 @@ def main():
     parser.add_argument("--windows-mix-ratio", type=float, default=0.18, help="Target fraction of mixed training samples from Windows LeRobot demos (default: 0.18)")
     parser.add_argument("--windows-samples-per-class", type=int, default=None, help="Optional fixed per-class round-robin samples per epoch for Windows demos (e.g. 32 -> 320/epoch)")
     parser.add_argument("--freeze-pointer-head", action="store_true", help="Freeze Qwen backbone + multi_patch_pointer_head + LoRA completely (train only query_proj + ParallelActionHeads with 0 spatial loss)")
+    parser.add_argument("--enable-scroll", action="store_true", help="Supervise continuous scroll_head delta on scroll steps")
+    parser.add_argument("--enable-flow-drag", action="store_true", help="Enable and supervise FlowMatchingDragExpert on drag steps")
+    parser.add_argument("--enable-key-payload", action="store_true", help="Supervise modifier_head and hid_head on hotkey steps")
     parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Run N showdown-clicks-dev samples in-memory at epoch end on rank 0 for best-checkpoint selection")
     parser.add_argument("--showdown-max-pixels", type=int, default=1003520, help="Visual max_pixels for epoch-end Showdown guard eval (default: 1003520)")
     args = parser.parse_args()
@@ -3710,6 +3898,9 @@ def main():
         windows_mix_ratio=args.windows_mix_ratio,
         windows_samples_per_class=args.windows_samples_per_class,
         freeze_pointer_head=args.freeze_pointer_head,
+        enable_scroll=args.enable_scroll,
+        enable_flow_drag=args.enable_flow_drag,
+        enable_key_payload=args.enable_key_payload,
         epoch_showdown_samples=args.epoch_showdown_samples,
         showdown_max_pixels=args.showdown_max_pixels,
     )

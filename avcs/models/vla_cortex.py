@@ -2410,8 +2410,11 @@ class UnifiedMultiTaskLoss(nn.Module):
         weight_patch_ce: float = 5.0,
         weight_scroll: float = 2.0,
         weight_drag: float = 5.0,
+        weight_hid: float = 1.0,
+        weight_modifier: float = 0.5,
         enable_flow_drag: bool = False,
         enable_scroll: bool = False,
+        enable_key_payload: bool = False,
     ) -> None:
         super().__init__()
         self.weight_action = weight_action
@@ -2420,8 +2423,11 @@ class UnifiedMultiTaskLoss(nn.Module):
         self.weight_patch_ce = weight_patch_ce
         self.weight_scroll = weight_scroll
         self.weight_drag = weight_drag
+        self.weight_hid = weight_hid
+        self.weight_modifier = weight_modifier
         self.enable_flow_drag = enable_flow_drag
         self.enable_scroll = enable_scroll
+        self.enable_key_payload = enable_key_payload
 
     def forward(
         self,
@@ -2439,6 +2445,11 @@ class UnifiedMultiTaskLoss(nn.Module):
         action_class_weights: Optional[torch.Tensor] = None,
         action_loss_mask: Optional[torch.Tensor] = None,
         spatial_loss_mask: Optional[torch.Tensor] = None,
+        scroll_mask: Optional[torch.Tensor] = None,
+        drag_mask: Optional[torch.Tensor] = None,
+        target_hid: Optional[torch.Tensor] = None,
+        target_modifiers: Optional[torch.Tensor] = None,
+        key_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         # Support structured output (PureRGBVLAOutput or dict) and raw tensor calling signatures
         subpixel_xy = None
@@ -2710,12 +2721,23 @@ class UnifiedMultiTaskLoss(nn.Module):
             total_loss = weighted_act + loss_coord + weighted_patch_ce
             loss_scroll = zero_f32
             loss_drag = zero_f32
+            loss_hid = zero_f32
+            loss_modifier = zero_f32
 
-            # 3. Continuous scroll parameter loss
+            # 3. Continuous scroll parameter loss (optionally masked to scroll steps)
             if self.enable_scroll and target_scroll is not None:
                 pred_scroll = model_out["scroll_delta"] if isinstance(model_out, dict) else getattr(model_out, "scroll_delta", None)
                 if pred_scroll is not None and pred_scroll.numel() > 0:
-                    loss_scroll = F.mse_loss(pred_scroll.float(), target_scroll)
+                    ps_f = pred_scroll.float()
+                    ts_f = target_scroll.to(device=dev, dtype=torch.float32)
+                    if scroll_mask is not None:
+                        sm = scroll_mask.to(device=dev, dtype=torch.bool).reshape(-1)
+                        if sm.any():
+                            loss_scroll = F.mse_loss(ps_f[sm], ts_f[sm])
+                        else:
+                            loss_scroll = 0.0 * torch.nan_to_num(ps_f, nan=0.0).sum()
+                    else:
+                        loss_scroll = F.mse_loss(ps_f, ts_f)
                     total_loss = total_loss + self.weight_scroll * loss_scroll
 
             # 4. Conditional flow-matching drag expert trajectory loss
@@ -2725,16 +2747,58 @@ class UnifiedMultiTaskLoss(nn.Module):
                 else:
                     context = getattr(model_out, "context", None)
 
-            if self.enable_flow_drag and target_drag is not None and raw_policy is not None and context is not None:
-                try:
-                    loss_drag = raw_policy.drag_expert.compute_loss(
-                        target_trajectory=target_drag,
-                        cond=context.float(),
-                        start_pos=cursor_pre_xy.float() if cursor_pre_xy is not None else actual_target_xy,
+            drag_expert = getattr(raw_policy, "drag_expert", None) if raw_policy is not None else None
+            if self.enable_flow_drag and target_drag is not None and drag_expert is not None and context is not None:
+                td_f = target_drag.to(device=dev, dtype=torch.float32)
+                c_f = context.float()
+                sp_f = cursor_pre_xy.to(device=dev, dtype=torch.float32) if cursor_pre_xy is not None else actual_target_xy
+                if drag_mask is not None:
+                    dm = drag_mask.to(device=dev, dtype=torch.bool).reshape(-1)
+                    if dm.any():
+                        loss_drag = drag_expert.compute_loss(
+                            target_trajectory=td_f[dm],
+                            cond=c_f[dm],
+                            start_pos=sp_f[dm],
+                        ).float()
+                    else:
+                        loss_drag = 0.0 * torch.nan_to_num(c_f, nan=0.0).sum()
+                else:
+                    loss_drag = drag_expert.compute_loss(
+                        target_trajectory=td_f,
+                        cond=c_f,
+                        start_pos=sp_f,
                     ).float()
-                    total_loss = total_loss + self.weight_drag * loss_drag
-                except Exception:
-                    pass
+                total_loss = total_loss + self.weight_drag * loss_drag
+
+            # 5. Discrete HID key code & modifier flags supervision (optional)
+            if self.enable_key_payload:
+                pred_hid = model_out.get("hid_logits") if isinstance(model_out, dict) else getattr(model_out, "hid_logits", None)
+                pred_mod = model_out.get("modifier_logits") if isinstance(model_out, dict) else getattr(model_out, "modifier_logits", None)
+                km_bool = (
+                    key_mask.to(device=dev, dtype=torch.bool).reshape(-1)
+                    if key_mask is not None
+                    else None
+                )
+                if pred_hid is not None and target_hid is not None:
+                    th_l = target_hid.to(device=dev, dtype=torch.long).reshape(-1)
+                    valid_h = th_l >= 0
+                    if km_bool is not None and km_bool.numel() == valid_h.numel():
+                        valid_h = valid_h & km_bool
+                    if valid_h.any():
+                        loss_hid = F.cross_entropy(pred_hid.float()[valid_h], th_l[valid_h])
+                    else:
+                        loss_hid = 0.0 * torch.nan_to_num(pred_hid.float(), nan=0.0).sum()
+                    total_loss = total_loss + self.weight_hid * loss_hid
+                if pred_mod is not None and target_modifiers is not None:
+                    tm_f = target_modifiers.to(device=dev, dtype=torch.float32)
+                    if km_bool is not None and km_bool.numel() == pred_mod.shape[0]:
+                        if km_bool.any():
+                            loss_modifier = F.binary_cross_entropy_with_logits(pred_mod.float()[km_bool], tm_f[km_bool])
+                        else:
+                            loss_modifier = 0.0 * torch.nan_to_num(pred_mod.float(), nan=0.0).sum()
+                    else:
+                        loss_modifier = F.binary_cross_entropy_with_logits(pred_mod.float(), tm_f)
+                    total_loss = total_loss + self.weight_modifier * loss_modifier
 
             return {
                 "loss": total_loss,
@@ -2752,6 +2816,8 @@ class UnifiedMultiTaskLoss(nn.Module):
                 "weighted_patch_ce": weighted_patch_ce,
                 "loss_scroll": loss_scroll,
                 "loss_drag": loss_drag,
+                "loss_hid": loss_hid,
+                "loss_modifier": loss_modifier,
                 "loss_subpixel_gated": loss_subpixel_gated,
                 "subpixel_pos_frac": subpixel_pos_frac,
             }
