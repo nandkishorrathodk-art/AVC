@@ -652,6 +652,11 @@ class MSGUIActorSinglePassVLA(nn.Module):
             self.backbone.multi_patch_pointer_head = _DryVisionHead(backbone_hidden_dim, min(256, query_dim))
             self.dry_img_proj = nn.Linear(3, backbone_hidden_dim)
             self.dry_q_emb = nn.Embedding(4096, backbone_hidden_dim)
+            if not train_pointer_head:
+                for mod_frozen in (self.backbone.multi_patch_pointer_head, self.dry_img_proj, self.dry_q_emb):
+                    for p in mod_frozen.parameters():
+                        p.requires_grad = False
+                self.backbone.multi_patch_pointer_head.eval()
             self.processor = None
         else:
             self.backbone, self.processor = load_ms_gui_actor_backbone(
@@ -808,7 +813,11 @@ class MSGUIActorSinglePassVLA(nn.Module):
                     mod.train(mode)
                     mod.base_layer.eval()
             if hasattr(self.backbone, "multi_patch_pointer_head"):
-                self.backbone.multi_patch_pointer_head.train(mode)
+                ptr_trainable = any(p.requires_grad for p in self.backbone.multi_patch_pointer_head.parameters())
+                self.backbone.multi_patch_pointer_head.train(mode if ptr_trainable else False)
+        elif self.backbone is not None and hasattr(self.backbone, "multi_patch_pointer_head"):
+            ptr_trainable = any(p.requires_grad for p in self.backbone.multi_patch_pointer_head.parameters())
+            self.backbone.multi_patch_pointer_head.train(mode if ptr_trainable else False)
         return self
 
     def get_parameter_summary(self) -> Dict[str, int]:

@@ -221,6 +221,8 @@ def run_phase3_overfit_check(
     class_balanced: bool = True,
     micro_batch_size: Optional[int] = None,
     output_path: Optional[str] = "benchmarks/results/phase3_gate3_overfit.json",
+    export_overlays_dir: Optional[str] = None,
+    export_overlays_count: int = 15,
 ) -> Dict[str, Any]:
     """Runs Phase 3 Gate 3 mini-batch trajectory overfit on Golden LeRobot v3 episodes."""
     train_mod = _load_train_vla_module()
@@ -250,7 +252,7 @@ def run_phase3_overfit_check(
         model = MSGUIActorSinglePassVLA(
             dry_run=use_dry,
             max_pixels=1003520,
-            lora_layers=0 if use_dry else 8,
+            lora_layers=0,
             train_pointer_head=True,
         )
         if checkpoint_path and not use_dry:
@@ -374,6 +376,7 @@ def run_phase3_overfit_check(
     all_preds: List[torch.Tensor] = []
     all_sharp_xy: List[torch.Tensor] = []
     all_sub_xy: List[torch.Tensor] = []
+    all_peak_probs: List[torch.Tensor] = []
     with torch.no_grad():
         for s_idx in range(0, n_samples, mb):
             e_idx = min(n_samples, s_idx + mb)
@@ -389,10 +392,17 @@ def run_phase3_overfit_check(
                 sharp_w = sharp_w.unsqueeze(1)
             all_sharp_xy.append(torch.bmm(sharp_w, pcoords).squeeze(1))
             all_sub_xy.append(eval_out["subpixel_coords"])
+            probs = eval_out.get("attn_probs")
+            if probs is None:
+                probs = torch.softmax(logits.reshape(logits.shape[0], -1), dim=-1)
+            else:
+                probs = probs.reshape(probs.shape[0], -1)
+            all_peak_probs.append(probs.max(dim=-1).values)
 
         action_preds = torch.cat(all_preds, dim=0)
         sharp_xy = torch.cat(all_sharp_xy, dim=0)
         sub_xy = torch.cat(all_sub_xy, dim=0)
+        peak_probs = torch.cat(all_peak_probs, dim=0)
         action_acc = float((action_preds == target_actions).float().mean().item()) * 100.0
 
         SPATIAL_ACTION_IDS = frozenset({0, 1, 2, 3, 4})
@@ -456,6 +466,83 @@ def run_phase3_overfit_check(
         ACTION_VOCAB_10[k]: int(v) for k, v in sorted(sampled_counts.items()) if 0 <= k < len(ACTION_VOCAB_10)
     }
 
+    overlays_saved = 0
+    if export_overlays_dir and int(export_overlays_count) > 0:
+        from PIL import Image, ImageDraw
+        from avcs.control.capability import CapabilityKernel, GroundingEvidence, MUTATING_OPS as KERNEL_MUTATING_OPS
+
+        ov_root = Path(export_overlays_dir)
+        ov_root.mkdir(parents=True, exist_ok=True)
+        kernel = CapabilityKernel(granted_ops=tuple(KERNEL_MUTATING_OPS), min_peak_probability=0.75)
+
+        by_gt: Dict[int, List[int]] = {}
+        for idx in range(n_samples):
+            by_gt.setdefault(int(target_actions[idx].item()), []).append(idx)
+        chosen_indices: List[int] = []
+        cls_order = sorted(by_gt.keys())
+        cursors_ov = {c: 0 for c in cls_order}
+        while len(chosen_indices) < min(int(export_overlays_count), n_samples):
+            added = False
+            for c in cls_order:
+                pool = by_gt[c]
+                if cursors_ov[c] < len(pool):
+                    chosen_indices.append(pool[cursors_ov[c]])
+                    cursors_ov[c] += 1
+                    added = True
+                    if len(chosen_indices) >= min(int(export_overlays_count), n_samples):
+                        break
+            if not added:
+                break
+
+        for rank_i, idx in enumerate(chosen_indices):
+            tgt_cls = int(target_actions[idx].item())
+            pred_cls = int(action_preds[idx].item())
+            gt_name = ACTION_VOCAB_10[tgt_cls] if 0 <= tgt_cls < len(ACTION_VOCAB_10) else str(tgt_cls)
+            pred_name = ACTION_VOCAB_10[pred_cls] if 0 <= pred_cls < len(ACTION_VOCAB_10) else str(pred_cls)
+            pk = float(peak_probs[idx].item())
+            px_norm = float(sub_xy[idx, 0].item())
+            py_norm = float(sub_xy[idx, 1].item())
+
+            rgb_np = (imgs[idx].detach().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+            pil_img = Image.fromarray(rgb_np, mode="RGB")
+            ih, iw = rgb_np.shape[0], rgb_np.shape[1]
+
+            dec = kernel.authorize(
+                op=pred_name,
+                query=queries[idx],
+                evidence=GroundingEvidence(
+                    candidate_point_norm=(px_norm, py_norm),
+                    peak_probability=pk,
+                    target_present=pk >= kernel.min_peak_probability,
+                    authorized=True,
+                    active_query=queries[idx],
+                ),
+                frame=rgb_np,
+            )
+
+            draw = ImageDraw.Draw(pil_img)
+            bx1, by1, bx2, by2 = target_bboxes[idx].tolist()
+            if tgt_cls in SPATIAL_ACTION_IDS:
+                draw.rectangle(
+                    (int(bx1 * iw), int(by1 * ih), int(bx2 * iw), int(by2 * ih)),
+                    outline=(70, 235, 110),
+                    width=2,
+                )
+            cx = max(0, min(iw - 1, int(round(px_norm * iw))))
+            cy = max(0, min(ih - 1, int(round(py_norm * ih))))
+            r = 11
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 50, 50), width=3)
+            draw.line((cx - r - 5, cy, cx + r + 5, cy), fill=(255, 50, 50), width=2)
+            draw.line((cx, cy - r - 5, cx, cy + r + 5), fill=(255, 50, 50), width=2)
+            draw.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), fill=(255, 255, 0))
+
+            badge = "ALLOW" if dec.allowed else "BLOCK"
+            hud = f"pred={pred_name} vs gt={gt_name} | peak={pk:.3f} | {badge}"
+            draw.rectangle((0, 0, iw, 24), fill=(15, 18, 24))
+            draw.text((6, 5), hud, fill=(90, 245, 140) if dec.allowed else (255, 110, 110))
+            pil_img.save(ov_root / f"win_{rank_i:02d}_gt_{gt_name}_pred_{pred_name}.png", format="PNG")
+            overlays_saved += 1
+
     report = {
         "phase": "phase3_gate3_overfit_check",
         "model_backend": model_backend,
@@ -470,6 +557,8 @@ def run_phase3_overfit_check(
         "missing_primitives": coverage["missing_primitives"],
         "overfit_samples": n_samples,
         "spatial_bbox_samples": spatial_samples,
+        "overlays_exported": overlays_saved,
+        "overlays_dir": export_overlays_dir if overlays_saved > 0 else None,
         "steps": int(steps),
         "initial_loss": round(losses[0], 4) if losses else 0.0,
         "final_loss": round(losses[-1], 4) if losses else 0.0,
@@ -519,6 +608,8 @@ def main() -> None:
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--no-class-balanced", action="store_true", help="Disable stratified/class-weighted action loss")
     parser.add_argument("--min-dpi-scale", type=float, default=None)
+    parser.add_argument("--export-overlays-dir", type=str, default=None, help="Optional directory to export annotated PNG overlays")
+    parser.add_argument("--export-overlays-count", type=int, default=15, help="Maximum overlay PNGs to export (default: 15)")
     parser.add_argument("--output", type=str, default="benchmarks/results/phase3_gate3_overfit.json")
     args = parser.parse_args()
 
@@ -534,6 +625,8 @@ def main() -> None:
         class_balanced=not args.no_class_balanced,
         micro_batch_size=args.micro_batch_size,
         output_path=args.output,
+        export_overlays_dir=args.export_overlays_dir,
+        export_overlays_count=args.export_overlays_count,
     )
     status = "PASS" if res["gate3_passed"] else "FAIL"
     print(

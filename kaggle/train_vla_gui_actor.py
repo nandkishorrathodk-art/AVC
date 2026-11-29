@@ -2681,20 +2681,67 @@ def compute_windows_class_weights(
     return weights
 
 
+def _sample_round_robin_windows(
+    by_cls: Dict[int, List[Dict[str, Any]]],
+    target_win: int,
+    priority_order: Sequence[int] = (1, 2, 4, 9, 5, 6, 7, 0, 8, 3),
+) -> List[Dict[str, Any]]:
+    cursors = {k: 0 for k in by_cls}
+    balanced: List[Dict[str, Any]] = []
+    while len(balanced) < target_win:
+        progressed = False
+        for k in priority_order:
+            pool = by_cls.get(k)
+            if not pool:
+                continue
+            balanced.append(pool[cursors[k] % len(pool)])
+            cursors[k] += 1
+            progressed = True
+            if len(balanced) >= target_win:
+                break
+        if not progressed:
+            break
+    return balanced
+
+
 def build_mixed_train_val(
     full_dataset: GroundingDataset,
     *,
     val_ratio: float = 0.10,
     windows_mix_ratio: float = 0.18,
+    windows_samples_per_class: Optional[int] = None,
     seed: int = 42,
 ) -> Tuple[GroundingDataset, GroundingDataset, List[Dict[str, Any]]]:
-    """Partitions grounding train/val while keeping ALL verified Windows episodes in train with class-balanced oversampling."""
+    """Partitions grounding train/val while keeping ALL verified Windows episodes in train with class-balanced sampling."""
     win_samples = [s for s in full_dataset.samples if bool(s.get("is_windows", False))]
     ground_samples = [s for s in full_dataset.samples if not bool(s.get("is_windows", False))]
 
-    if not win_samples or not ground_samples:
+    if not win_samples:
         train_ds, val_ds = full_dataset.split_train_val(val_ratio=val_ratio, seed=seed)
         return train_ds, val_ds, win_samples
+
+    import random
+
+    by_cls: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for s in win_samples:
+        by_cls[int(s.get("action_idx", 0))].append(s)
+
+    if not ground_samples:
+        # Pure LeRobot Windows mode: keep all rare classes in train (do not drop singletons to val)
+        # and build exact per-class round-robin balanced epochs.
+        n_classes = max(1, len(by_cls))
+        per_cls = (
+            int(windows_samples_per_class)
+            if windows_samples_per_class is not None and int(windows_samples_per_class) > 0
+            else max(len(v) for v in by_cls.values())
+        )
+        balanced_win = _sample_round_robin_windows(by_cls, n_classes * per_cls)
+        random.Random(seed).shuffle(balanced_win)
+        train_ds = copy.copy(full_dataset)
+        train_ds.samples = balanced_win
+        val_ds = copy.copy(full_dataset)
+        val_ds.samples = []
+        return train_ds, val_ds, balanced_win
 
     ground_ds = copy.copy(full_dataset)
     ground_ds.samples = ground_samples
@@ -2702,31 +2749,13 @@ def build_mixed_train_val(
     base_ground = list(train_ds.samples)
 
     ratio = min(0.45, max(0.05, float(windows_mix_ratio)))
-    target_win = max(len(win_samples), int(round((ratio / max(0.01, 1.0 - ratio)) * len(base_ground))))
+    target_win = (
+        len(by_cls) * int(windows_samples_per_class)
+        if windows_samples_per_class is not None and int(windows_samples_per_class) > 0
+        else max(len(win_samples), int(round((ratio / max(0.01, 1.0 - ratio)) * len(base_ground))))
+    )
+    balanced_win = _sample_round_robin_windows(by_cls, target_win)
 
-    by_cls: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-    for s in win_samples:
-        by_cls[int(s.get("action_idx", 0))].append(s)
-
-    priority_order = [1, 2, 4, 9, 5, 6, 7, 0, 8, 3]
-    cursors = {k: 0 for k in by_cls}
-    balanced_win: List[Dict[str, Any]] = []
-    while len(balanced_win) < target_win:
-        progressed = False
-        for k in priority_order:
-            pool = by_cls.get(k)
-            if not pool:
-                continue
-            item = pool[cursors[k] % len(pool)]
-            cursors[k] += 1
-            balanced_win.append(item)
-            progressed = True
-            if len(balanced_win) >= target_win:
-                break
-        if not progressed:
-            break
-
-    import random
     rng = random.Random(seed)
     rng.shuffle(base_ground)
     rng.shuffle(balanced_win)
@@ -2782,6 +2811,8 @@ def run_ddp_training(
     backbone_lr: Optional[float] = None,
     head_warmup_steps: int = 0,
     windows_mix_ratio: float = 0.18,
+    windows_samples_per_class: Optional[int] = None,
+    freeze_pointer_head: bool = False,
     epoch_showdown_samples: int = 0,
     showdown_max_pixels: int = 1003520,
 ) -> None:
@@ -2811,6 +2842,7 @@ def run_ddp_training(
         full_dataset,
         val_ratio=0.10,
         windows_mix_ratio=windows_mix_ratio,
+        windows_samples_per_class=windows_samples_per_class,
         seed=42,
     )
     if max_train_samples is not None and len(train_dataset) > max_train_samples:
@@ -2837,14 +2869,15 @@ def run_ddp_training(
     device = torch.device(f"cuda:{local_rank}" if (torch.cuda.is_available() and not dry_run) else "cpu")
 
     # 2. Initialize Model (custom QwenGUIActorModel or 0-generate GUI-Actor-3B + ParallelActionHeads)
+    eff_lora_layers = 0 if freeze_pointer_head else lora_layers
     if model_backend == "gui_actor_3b":
         model: nn.Module = MSGUIActorSinglePassVLA(
             dry_run=dry_run,
             max_pixels=max_pixels,
             backbone_dtype=backbone_dtype,
-            lora_layers=lora_layers,
+            lora_layers=eff_lora_layers,
             lora_r=lora_r,
-            train_pointer_head=True,
+            train_pointer_head=not freeze_pointer_head,
         )
     else:
         model = QwenGUIActorModel(
@@ -2855,7 +2888,7 @@ def run_ddp_training(
             max_pixels=max_pixels,
             use_token_pruning=use_token_pruning,
             use_rolling_kv=use_rolling_kv,
-            lora_layers=lora_layers,
+            lora_layers=eff_lora_layers,
             lora_r=lora_r,
         )
     resumed_epoch = 0
@@ -2997,9 +3030,9 @@ def run_ddp_training(
     action_class_weights = None
     criterion = UnifiedMultiTaskLoss(
         weight_action=(2.5 if has_windows_mix else 0.5),
-        weight_coord_l1=10.0,
-        weight_coord_l2=10.0,
-        weight_patch_ce=5.0,
+        weight_coord_l1=(0.0 if freeze_pointer_head else 10.0),
+        weight_coord_l2=(0.0 if freeze_pointer_head else 10.0),
+        weight_patch_ce=(0.0 if freeze_pointer_head else 5.0),
     )
 
     save_path = Path(save_dir)
@@ -3380,7 +3413,11 @@ def run_ddp_training(
             adapter_state = {
                 k: v
                 for k, v in unwrapped.state_dict().items()
-                if (not k.startswith("backbone.") or ".lora_" in k or "multi_patch_pointer_head." in k)
+                if (
+                    not k.startswith("backbone.")
+                    or ".lora_" in k
+                    or (not freeze_pointer_head and "multi_patch_pointer_head." in k)
+                )
             }
 
             ep_showdown_strict = -1.0
@@ -3458,11 +3495,19 @@ def run_ddp_training(
                 except Exception as exc:
                     logger.warning(f"[GUARD-EVAL] Windows recall eval skipped: {exc}")
 
-            guard_score = ep_showdown_strict if ep_showdown_strict >= 0.0 else (val_strict_acc * 100.0)
+            if ep_showdown_strict >= 0.0:
+                guard_score = ep_showdown_strict
+            elif freeze_pointer_head and ep_win_macro_recall >= 0.0:
+                guard_score = ep_win_macro_recall
+            elif ep_win_action_acc >= 0.0 and freeze_pointer_head:
+                guard_score = ep_win_action_acc
+            else:
+                guard_score = val_strict_acc * 100.0
             ckpt_payload = {
                 "epoch": global_epoch,
                 "resumed_from_epoch": resumed_epoch,
                 "model_backend": model_backend,
+                "pointer_frozen": bool(freeze_pointer_head),
                 "model_state_dict": adapter_state,
                 "lora_config": getattr(unwrapped, "lora_config", None),
                 "stats": stats,
@@ -3569,6 +3614,8 @@ def main():
     parser.add_argument("--backbone-lr", type=float, default=None, help="Conservative LR for pretrained LoRA & multi_patch_pointer_head (default: 0.25 * --lr)")
     parser.add_argument("--head-warmup-steps", type=int, default=0, help="Optimizer steps to warm up new heads before updating pretrained LoRA/pointer weights")
     parser.add_argument("--windows-mix-ratio", type=float, default=0.18, help="Target fraction of mixed training samples from Windows LeRobot demos (default: 0.18)")
+    parser.add_argument("--windows-samples-per-class", type=int, default=None, help="Optional fixed per-class round-robin samples per epoch for Windows demos (e.g. 32 -> 320/epoch)")
+    parser.add_argument("--freeze-pointer-head", action="store_true", help="Freeze Qwen backbone + multi_patch_pointer_head + LoRA completely (train only query_proj + ParallelActionHeads with 0 spatial loss)")
     parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Run N showdown-clicks-dev samples in-memory at epoch end on rank 0 for best-checkpoint selection")
     parser.add_argument("--showdown-max-pixels", type=int, default=1003520, help="Visual max_pixels for epoch-end Showdown guard eval (default: 1003520)")
     args = parser.parse_args()
@@ -3661,6 +3708,8 @@ def main():
         backbone_lr=args.backbone_lr,
         head_warmup_steps=args.head_warmup_steps,
         windows_mix_ratio=args.windows_mix_ratio,
+        windows_samples_per_class=args.windows_samples_per_class,
+        freeze_pointer_head=args.freeze_pointer_head,
         epoch_showdown_samples=args.epoch_showdown_samples,
         showdown_max_pixels=args.showdown_max_pixels,
     )

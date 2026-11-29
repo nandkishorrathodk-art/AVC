@@ -333,3 +333,138 @@ def test_merge_lora_weights_folds_adapters_with_exact_parity():
         after = vla.backbone(probe)
     assert torch.allclose(before, after, atol=1e-6, rtol=1e-5)
 
+
+def test_freeze_pointer_head_preserves_pointer_outputs_bit_for_bit():
+    """Training with train_pointer_head=False updates only query_proj+action_heads; pointer outputs stay atol=0 identical."""
+    import torch
+    from PIL import Image
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import UnifiedMultiTaskLoss
+
+    torch.manual_seed(11)
+    vla = MSGUIActorSinglePassVLA(
+        backbone_hidden_dim=32,
+        query_dim=16,
+        dry_run=True,
+        train_pointer_head=False,
+        lora_layers=0,
+    )
+    assert not any(p.requires_grad for p in vla.backbone.parameters())
+    assert not any(p.requires_grad for p in vla.dry_img_proj.parameters())
+    assert not any(p.requires_grad for p in vla.dry_q_emb.parameters())
+    assert all(p.requires_grad for p in vla.query_proj.parameters())
+    assert all(p.requires_grad for p in vla.action_heads.parameters())
+
+    probe_img = Image.new("RGB", (320, 200), color=(45, 90, 140))
+    probe_query = ["Click File menu"]
+    vla.eval()
+    with torch.no_grad():
+        before = vla([probe_img], queries=probe_query)
+        before_attn = before["attn_logits"].clone()
+        before_sub = before["subpixel_coords"].clone()
+        before_act = before["action_logits"].clone()
+
+    vla.train()
+    trainable = [p for p in vla.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=5e-2)
+    criterion = UnifiedMultiTaskLoss(
+        weight_action=2.5,
+        weight_coord_l1=0.0,
+        weight_coord_l2=0.0,
+        weight_patch_ce=0.0,
+    )
+    target_actions = torch.tensor([2], dtype=torch.long)
+    target_coords = torch.tensor([[0.5, 0.5]], dtype=torch.float32)
+    target_bboxes = torch.tensor([[0.45, 0.45, 0.55, 0.55]], dtype=torch.float32)
+    for _ in range(3):
+        opt.zero_grad()
+        out = vla([probe_img], queries=probe_query)
+        ld = criterion(
+            model_out=out,
+            target_actions=target_actions,
+            target_coords=target_coords,
+            target_bboxes=target_bboxes,
+        )
+        ld["loss"].backward()
+        opt.step()
+
+    vla.eval()
+    with torch.no_grad():
+        after = vla([probe_img], queries=probe_query)
+    assert torch.equal(before_attn, after["attn_logits"])
+    assert torch.equal(before_sub, after["subpixel_coords"])
+    assert not torch.allclose(before_act, after["action_logits"])
+
+
+def test_step3_5a_freeze_pointer_and_per_class_balance_training(tmp_path):
+    """Pure lerobot_v3 + --freeze-pointer-head + windows_samples_per_class trains clean action-only ckpt."""
+    import importlib.util
+    import sys
+    import torch
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
+
+    train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_kaggle_train_vla_gui_actor", train_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    run_ddp_training = mod.run_ddp_training
+
+    t0 = 300_000_000
+    specs = [
+        (0, (0.2, 0.3), "Click File"),
+        (1, (0.4, 0.5), "Right click item"),
+        (2, (0.6, 0.4), "Double click folder"),
+        (6, (0.0, 0.0), "Press Ctrl+S"),
+        (8, (0.0, 0.0), "Wait 1s"),
+    ]
+    steps = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_win_35a",
+            step_index=i,
+            video_frame_index=i,
+            frame_present_ns=t0 + i * 50_000_000,
+            action_event_ns=t0 + i * 50_000_000 + 2_000_000,
+            screen_width=640,
+            screen_height=400,
+            dpi_scale=1.0,
+            task_instruction=instr,
+            action_kind=act,
+            target_xy=xy,
+            pixel_diff_ratio=0.05,
+        )
+        for i, (act, xy, instr) in enumerate(specs)
+    ]
+    rec_dir = tmp_path / "win_35a"
+    save_lerobot_v3_shards([steps], rec_dir)
+    save_dir = tmp_path / "ckpt_35a"
+
+    run_ddp_training(
+        epochs=1,
+        batch_size=1,
+        grad_accum_steps=1,
+        learning_rate=3e-4,
+        backbone_lr=0.0,
+        save_dir=str(save_dir),
+        dry_run=True,
+        max_samples=100,
+        dataset_paths=[str(rec_dir)],
+        stream_hf=False,
+        dataset_source="lerobot_v3",
+        model_backend="gui_actor_3b",
+        preserve_aspect=True,
+        freeze_pointer_head=True,
+        windows_samples_per_class=4,
+        log_interval=2,
+    )
+    best_pt = save_dir / "gui_actor_step6_2_best.pt"
+    assert best_pt.is_file()
+    blob = torch.load(best_pt, map_location="cpu", weights_only=False)
+    assert blob["pointer_frozen"] is True
+    assert blob["lora_config"] is None
+    assert not any("multi_patch_pointer_head." in k for k in blob["model_state_dict"])
+    assert any(k.startswith("query_proj.") for k in blob["model_state_dict"])
+    assert any(k.startswith("action_heads.") for k in blob["model_state_dict"])
+
+

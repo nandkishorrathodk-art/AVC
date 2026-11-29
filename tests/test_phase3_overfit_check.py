@@ -109,16 +109,22 @@ def test_overfit_check_separates_spatial_and_non_spatial_bbox_denominators(tmp_p
     rec_dir = tmp_path / "split_ep"
     save_lerobot_v3_shards([steps], rec_dir)
 
+    ov_dir = tmp_path / "overlays"
     report = run_phase3_overfit_check(
         [rec_dir],
         dry_run=True,
         steps=0,
         max_samples=8,
         canvas_hw=(400, 640),
+        output_path=str(tmp_path / "split_report.json"),
+        export_overlays_dir=str(ov_dir),
+        export_overlays_count=4,
     )
     assert report["overfit_samples"] == 4
     assert report["spatial_bbox_samples"] == 1
     assert report["overall_sharp_bbox_acc_pct"] <= 25.0
     assert report["overall_subpixel_bbox_acc_pct"] <= 25.0
+    assert report["overlays_exported"] == 4
+    assert len(list(ov_dir.glob("*.png"))) == 4
 
 
