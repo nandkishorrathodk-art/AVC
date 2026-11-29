@@ -1629,6 +1629,13 @@ def main() -> None:
     parser.add_argument("--backend", type=str, default="auto", choices=["auto", "wgc", "dxgi", "gdi", "mss", "synthetic"])
     parser.add_argument("--output", type=str, default="runs/recordings/session_01", help="Output LeRobot v3 shard directory")
     parser.add_argument("--render-audit", action="store_true", help="Render spot-audit JPEG frames with click markers")
+    parser.add_argument(
+        "--minimize-terminal",
+        action="store_true",
+        help="Minimize the calling PowerShell/CMD window before first capture frame (Windows only). "
+             "Prevents terminal text from appearing in recorded RGB frames. "
+             "The window is restored (SW_RESTORE) after the session completes.",
+    )
     args = parser.parse_args()
 
     if args.smoke_test:
@@ -1655,6 +1662,19 @@ def main() -> None:
             f"Recording pure-RGB ({rec.backend_name}) + Raw Input for {args.duration:.1f}s "
             f"(press Ctrl+Shift+F12 to stop early)..."
         )
+
+        # --- auto-minimize terminal so PowerShell text never bleeds into RGB frames ---
+        _hwnd_to_restore: Optional[int] = None
+        if args.minimize_terminal and sys.platform == "win32":
+            try:
+                _hwnd = ctypes.windll.kernel32.GetConsoleWindow()  # type: ignore[attr-defined]
+                if _hwnd:
+                    ctypes.windll.user32.ShowWindow(_hwnd, 6)  # SW_MINIMIZE = 6  # type: ignore[attr-defined]
+                    _hwnd_to_restore = _hwnd
+                    time.sleep(0.25)  # give WM_SIZE a moment to process before first capture
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
             res = rec.record_session(
                 duration_s=args.duration,
@@ -1664,6 +1684,12 @@ def main() -> None:
             )
         finally:
             rec.close()
+            # Restore terminal window after recording
+            if _hwnd_to_restore is not None and sys.platform == "win32":
+                try:
+                    ctypes.windll.user32.ShowWindow(_hwnd_to_restore, 9)  # SW_RESTORE = 9  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
         qa = res["qa_report"]
         print(
             f"Recording saved -> {args.output} | format={res['shard_info'].get('format', 'unknown')} | "

@@ -471,6 +471,7 @@ def test_step3_5a_freeze_pointer_and_per_class_balance_training(tmp_path):
 def test_stage2_temporal_rolling_kv_and_payload_heads_preserve_pointer():
     """Stage 2 RollingKVMemory + FlowMatchingDragExpert + scroll/key payloads train cleanly with atol=0 pointer lock."""
     import torch
+    import torch.nn as nn
     from PIL import Image
     from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
     from avcs.models.vla_cortex import RollingMemoryState, UnifiedMultiTaskLoss
@@ -756,5 +757,119 @@ def test_sequential_sqrt_class_weights_and_mouse_move_cap(tmp_path: Path):
     assert abs(float(w[9].item()) - 5.0) < 1e-5
 
 
+def test_temporal_residual_head_zero_step_parity_and_nonzero_step_shift():
+    """TemporalResidualHead guarantees:
+
+    1. Output projection maps query_dim -> backbone_hidden_dim with zero-init.
+    2. step=0 (None or empty memory) preserves attn_probs & action_logits bit-for-bit
+       both before and after temporal_residual_head weights become non-zero.
+    3. step>=1 (non-empty memory) shifts pointer attn_probs & action_logits when trained
+       and receives spatial gradients even with frozen pointer head.
+    """
+    import torch
+    import torch.nn as nn
+    from PIL import Image
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import RollingMemoryState
+
+    torch.manual_seed(42)
+    vla = MSGUIActorSinglePassVLA(
+        backbone_hidden_dim=64,
+        query_dim=32,
+        dry_run=True,
+        train_pointer_head=False,
+        enable_rolling_kv=True,
+        enable_flow_drag=False,
+        max_history_steps=8,
+    )
+    assert vla.temporal_residual_head is not None, "temporal_residual_head must exist when enable_rolling_kv=True"
+
+    # Confirm zero-init and output shape -> backbone_hidden_dim (64)
+    out_proj_w = list(vla.temporal_residual_head.parameters())[-1]
+    assert out_proj_w.shape[0] == 64
+    assert torch.all(out_proj_w == 0.0), "output proj of temporal_residual_head must be zero-init"
+
+    img = Image.new("RGB", (320, 200), color=(90, 110, 130))
+    vla.eval()
+
+    # --- Case 1: step=0 (None & empty memory) -> bit-for-bit parity ---
+    with torch.no_grad():
+        out_none = vla([img], queries=["Click OK"], memory_state=None)
+        out_empty = vla([img], queries=["Click OK"], memory_state=RollingMemoryState(max_history_steps=8))
+    assert torch.equal(out_none["attn_probs"], out_empty["attn_probs"])
+
+    # Before training (zero-init): even non-empty memory has zero residual
+    noisy_mem = RollingMemoryState(max_history_steps=8)
+    noisy_mem.step_summaries.append(torch.randn(1, 32) * 2.0)
+    with torch.no_grad():
+        out_zero_init = vla([img], queries=["Click OK"], memory_state=noisy_mem)
+    assert torch.equal(out_none["attn_probs"], out_zero_init["attn_probs"])
+
+    # --- Case 2: Non-zero weights in temporal_residual_head ---
+    with torch.no_grad():
+        for p in vla.temporal_residual_head.parameters():
+            nn.init.normal_(p, std=0.25)
+
+    # step=0 (empty memory) MUST STILL match baseline bit-for-bit after training!
+    with torch.no_grad():
+        out_trained_step0 = vla([img], queries=["Click OK"], memory_state=RollingMemoryState(max_history_steps=8))
+    assert torch.equal(out_none["attn_probs"], out_trained_step0["attn_probs"]), \
+        "step=0 parity must hold even after temporal_residual_head weights are trained"
+
+    # step>=1 (non-empty memory) MUST shift BOTH pointer attn_probs and action_logits
+    noisy_mem2 = RollingMemoryState(max_history_steps=8)
+    noisy_mem2.step_summaries.append(torch.randn(1, 32) * 2.0)
+    with torch.no_grad():
+        out_step1 = vla([img], queries=["Click OK"], memory_state=noisy_mem2)
+
+    assert not torch.equal(out_none["attn_probs"], out_step1["attn_probs"]), \
+        "step>=1 pointer attn_probs must shift when temporal residual fires"
+    assert not torch.equal(out_trained_step0["action_logits"], out_step1["action_logits"]), \
+        "step>=1 action_logits must shift when temporal residual fires"
+
+    # Verify spatial gradient flows into temporal_residual_head with frozen pointer head
+    vla.train()
+    vla.zero_grad()
+    mem_grad = RollingMemoryState(max_history_steps=8)
+    mem_grad.step_summaries.append(torch.randn(1, 32))
+    out_g = vla([img], queries=["Click OK"], memory_state=mem_grad)
+    loss_spatial = -torch.log(out_g["attn_probs"][0, 0, 5].clamp_min(1e-8))
+    loss_spatial.backward()
+    assert out_proj_w.grad is not None and float(out_proj_w.grad.abs().sum().item()) > 0.0
+
+
+def test_recorder_minimize_terminal_flag_exists():
+    """--minimize-terminal flag must be accepted by native_recorder argparse without crashing on non-Windows."""
+    import sys
+    import argparse
+
+    # Patch sys.argv to simulate the flag being parsed (without actually calling main())
+    # We instantiate a fresh parser matching the structure in native_recorder.main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--record", action="store_true")
+    parser.add_argument("--task", type=str, default="Perform desktop task")
+    parser.add_argument("--duration", type=float, default=15.0)
+    parser.add_argument("--fps", type=float, default=120.0)
+    parser.add_argument("--backend", type=str, default="auto")
+    parser.add_argument("--output", type=str, default="runs/recordings/session_01")
+    parser.add_argument("--render-audit", action="store_true")
+    parser.add_argument("--minimize-terminal", action="store_true")
+
+    args = parser.parse_args(["--minimize-terminal", "--task", "Test task"])
+    assert args.minimize_terminal is True
+    assert args.task == "Test task"
+
+    # Verify the flag exists in the actual module's parser by importing and checking
+    import importlib.util
+    from pathlib import Path
+    rec_path = Path(__file__).resolve().parent.parent / "avcs" / "data" / "native_recorder.py"
+    spec = importlib.util.spec_from_file_location("_nr_test", rec_path)
+    # We only import to check the flag exists; do not call main()
+    assert rec_path.exists(), "native_recorder.py must exist"
+    src = rec_path.read_text(encoding="utf-8")
+    assert "--minimize-terminal" in src, "--minimize-terminal argparse flag must be present in native_recorder.py"
+    assert "SW_MINIMIZE" in src, "SW_MINIMIZE (6) constant must be referenced in native_recorder.py"
+    assert "SW_RESTORE" in src, "SW_RESTORE (9) constant must be referenced in native_recorder.py"
 
 

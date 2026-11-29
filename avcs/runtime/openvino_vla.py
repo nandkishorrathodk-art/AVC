@@ -30,6 +30,7 @@ from avcs.models.gui_actor_singlepass import (
     MS_GUI_ACTOR_SYSTEM_PROMPT,
     MS_POINTER_ASSISTANT_PREFIX,
     _standardize_pil_batch,
+    build_temporal_residual_head,
     ms_region_point_from_attn,
 )
 from avcs.models.vla_cortex import (
@@ -484,6 +485,14 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
             else None
         )
 
+        # Temporal residual head — mirroring MSGUIActorSinglePassVLA (query_dim -> backbone_hidden_dim).
+        # Loaded from checkpoint keys "temporal_residual_head.*" if present; zero-init fallback.
+        self.temporal_residual_head: Optional[nn.Sequential] = (
+            build_temporal_residual_head(self.query_dim, self.backbone_hidden_dim)
+            if self.enable_rolling_kv
+            else None
+        )
+
     @staticmethod
     def _run_ov(compiled_model: Any, feed: Dict[str, np.ndarray]) -> np.ndarray:
         req = compiled_model.create_infer_request()
@@ -666,6 +675,9 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         grid_hw_last = (1, 1)
 
         with torch.no_grad(), torch.amp.autocast(device_type="cpu", enabled=False):
+            temporal_delta = MSGUIActorSinglePassVLA._compute_temporal_pointer_residual(
+                self, memory_state, b, torch.device("cpu")  # type: ignore[arg-type]
+            )
             for i in range(b):
                 vis_idx = torch.nonzero(input_ids[i] == self.image_token_id, as_tuple=False).squeeze(-1)
                 ptr_idx = torch.nonzero(input_ids[i] == self.pointer_pad_token_id, as_tuple=False).squeeze(-1)
@@ -674,6 +686,8 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
 
                 vis_emb_i = inputs_embeds[i][vis_idx].float()
                 ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
+                if temporal_delta is not None:
+                    ptr_hid_i = ptr_hid_i + temporal_delta[i : i + 1].float()
                 ptr_vecs.append(ptr_hid_i.squeeze(0))
 
                 attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_hid_i)

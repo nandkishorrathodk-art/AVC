@@ -600,6 +600,18 @@ def _standardize_pil_batch(images: Any) -> List[Image.Image]:
     return [_pil_from_image_item(images)]
 
 
+def build_temporal_residual_head(query_dim: int, backbone_hidden_dim: int) -> nn.Sequential:
+    """Builds zero-initialized temporal pointer residual MLP (query_dim -> backbone_hidden_dim)."""
+    trh_hidden = max(64, int(query_dim) // 4)
+    out_proj = nn.Linear(trh_hidden, int(backbone_hidden_dim), bias=False)
+    nn.init.zeros_(out_proj.weight)
+    return nn.Sequential(
+        nn.Linear(int(query_dim), trh_hidden),
+        nn.GELU(),
+        out_proj,
+    )
+
+
 class _DryVisionHead(nn.Module):
     """Lightweight mock pointer head matching VisionHead_MultiPatch forward contract."""
 
@@ -737,6 +749,18 @@ class MSGUIActorSinglePassVLA(nn.Module):
             else None
         )
 
+        # Temporal residual head: projects last-N RollingKVMemory step summaries
+        # (query_dim) into pointer query space (backbone_hidden_dim) BEFORE
+        # multi_patch_pointer_head. Zero-init output projection + empty-memory bypass
+        # ensures step=0 residual=0 so 73.00% Showdown parity is preserved bit-for-bit
+        # both before and after Stage 2 training.
+        # Prefix "temporal_residual_head." is outside "backbone." -> saved in Stage 2 adapter_state.
+        self.temporal_residual_head: Optional[nn.Sequential] = (
+            build_temporal_residual_head(self.query_dim, self.backbone_hidden_dim)
+            if self.enable_rolling_kv
+            else None
+        )
+
         if int(lora_layers) > 0 and not dry_run:
             self.enable_lora(lora_layers=int(lora_layers), r=int(lora_r))
 
@@ -864,6 +888,44 @@ class MSGUIActorSinglePassVLA(nn.Module):
             "frozen_params": total_params - trainable_params,
         }
 
+    def _compute_temporal_pointer_residual(
+        self,
+        memory_state: Optional[RollingMemoryState],
+        batch_size: int,
+        device: torch.device,
+        max_recent_steps: int = 4,
+    ) -> Optional[torch.Tensor]:
+        """Projects last-N RollingKVMemory step summaries into pointer query space.
+
+        Returns None when memory_state is None or empty (step=0 / single-frame),
+        preserving 73.00% Showdown parity bit-for-bit before and after training.
+        """
+        trh = getattr(self, "temporal_residual_head", None)
+        if not getattr(self, "enable_rolling_kv", False) or trh is None:
+            return None
+        if memory_state is None or not memory_state.step_summaries:
+            return None
+
+        recent = memory_state.step_summaries[-max(1, int(max_recent_steps)) :]
+        normed: List[torch.Tensor] = []
+        for s in recent:
+            t = s.to(device=device, dtype=torch.float32) if isinstance(s, torch.Tensor) else torch.as_tensor(
+                s, dtype=torch.float32, device=device
+            )
+            if t.dim() == 1:
+                t = t.unsqueeze(0)
+            if t.shape[0] == 1 and batch_size > 1:
+                t = t.expand(batch_size, -1)
+            elif t.shape[0] != batch_size:
+                t = t[:1].expand(batch_size, -1)
+            t = t[..., : self.query_dim]
+            if t.shape[-1] < self.query_dim:
+                t = F.pad(t, (0, self.query_dim - t.shape[-1]))
+            normed.append(t)
+
+        history_vec = torch.stack(normed, dim=0).mean(dim=0)
+        return trh(history_vec)
+
     def _decode_temporal_and_actions(
         self,
         ptr_stack: torch.Tensor,
@@ -971,6 +1033,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         while len(q_vecs) < b:
             q_vecs.append(self.dry_q_emb(torch.tensor([1], device=device)).squeeze(0))
         pointer_hidden = torch.stack(q_vecs, dim=0)
+        temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
+        if temporal_delta is not None:
+            pointer_hidden = pointer_hidden + temporal_delta.to(dtype=pointer_hidden.dtype)
 
         attn_list = []
         sub_list = []
@@ -1120,6 +1185,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         grid_hw_last = (1, 1)
 
         fp32_ctx = torch.amp.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
+        with fp32_ctx:
+            temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
 
         for i in range(b):
             vis_idx = torch.nonzero(input_ids[i] == img_tok_id, as_tuple=False).squeeze(-1)
@@ -1135,6 +1202,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
             if not torch.isfinite(ptr_hid_i).all():
                 overflow = True
                 ptr_hid_i = torch.nan_to_num(ptr_hid_i, nan=0.0, posinf=64.0, neginf=-64.0)
+            if temporal_delta is not None:
+                ptr_hid_i = ptr_hid_i + temporal_delta[i : i + 1].float()
             ptr_vecs.append(ptr_hid_i.squeeze(0))
 
             with fp32_ctx:
@@ -1208,6 +1277,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
 __all__ = [
     "LoRALinear",
     "MSGUIActorSinglePassVLA",
+    "build_temporal_residual_head",
     "install_fp16_overflow_guards",
     "load_ms_gui_actor_backbone",
     "ms_region_point_from_attn",
