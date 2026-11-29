@@ -95,6 +95,7 @@ def _extract_training_samples(
     canvas_hw: Tuple[int, int] = (400, 640),
     balance_classes: bool = True,
     preserve_aspect: bool = False,
+    sequential_order: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts stratified pure-RGB training samples across all present primitives."""
     import io
@@ -102,6 +103,15 @@ def _extract_training_samples(
     from avcs.models.gui_actor_singlepass import preserve_aspect_resize
 
     h_tgt, w_tgt = int(canvas_hw[0]), int(canvas_hw[1])
+
+    def _resample_drag(traj_xy: Sequence[Tuple[float, float]], start_xy: Tuple[float, float], end_xy: Tuple[float, float]) -> List[List[float]]:
+        if traj_xy and len(traj_xy) >= 2:
+            pts = [[min(1.0, max(0.0, float(p[0]))), min(1.0, max(0.0, float(p[1])))] for p in traj_xy]
+            idxs = [min(len(pts) - 1, int(round(i * (len(pts) - 1) / 15.0))) for i in range(16)]
+            return [pts[i] for i in idxs]
+        sx, sy = min(1.0, max(0.0, float(start_xy[0]))), min(1.0, max(0.0, float(start_xy[1])))
+        ex, ey = min(1.0, max(0.0, float(end_xy[0]))), min(1.0, max(0.0, float(end_xy[1])))
+        return [[sx + (ex - sx) * (i / 15.0), sy + (ey - sy) * (i / 15.0)] for i in range(16)]
 
     def _pack_step(s: LeRobotV3TrajectoryEpisode, prev_act: int) -> Dict[str, Any]:
         if s.image_bytes:
@@ -120,6 +130,8 @@ def _extract_training_samples(
 
         tx = min(1.0, max(0.0, float(s.target_xy[0])))
         ty = min(1.0, max(0.0, float(s.target_xy[1])))
+        cpx = min(1.0, max(0.0, float(s.cursor_pre_xy[0])))
+        cpy = min(1.0, max(0.0, float(s.cursor_pre_xy[1])))
         hw = float(bbox_half_width)
         bbox = [max(0.0, tx - hw), max(0.0, ty - hw), min(1.0, tx + hw), min(1.0, ty + hw)]
 
@@ -131,6 +143,19 @@ def _extract_training_samples(
         else:
             instr = base_instr
 
+        sd = getattr(s, "scroll_delta", (0.0, 0.0)) or (0.0, 0.0)
+        scroll_tgt = [max(-1.0, min(1.0, float(sd[0]) / 10.0)), max(-1.0, min(1.0, float(sd[1]) / 10.0))]
+        drag_tgt = _resample_drag(getattr(s, "drag_trajectory_xy", ()), (cpx, cpy), (tx, ty))
+        txt_l = (s.typed_text or "").lower()
+        mod_tgt = [
+            1.0 if "shift" in txt_l else 0.0,
+            1.0 if "ctrl" in txt_l else 0.0,
+            1.0 if "alt" in txt_l else 0.0,
+            1.0 if ("cmd" in txt_l or "win" in txt_l or "meta" in txt_l) else 0.0,
+        ]
+        raw_hids = getattr(s, "hotkey_ids", ())
+        hid_tgt = int(raw_hids[0]) if (int(s.action_kind) == 6 and raw_hids and 0 <= int(raw_hids[0]) < 128) else -1
+
         return {
             "episode_id": s.episode_id,
             "step_index": s.step_index,
@@ -138,7 +163,11 @@ def _extract_training_samples(
             "instruction": instr,
             "action_idx": int(s.action_kind),
             "prev_action_idx": int(prev_act),
-            "cursor_pre_xy": [float(s.cursor_pre_xy[0]), float(s.cursor_pre_xy[1])],
+            "cursor_pre_xy": [cpx, cpy],
+            "scroll_target": scroll_tgt,
+            "drag_target": drag_tgt,
+            "hid_target": hid_tgt,
+            "modifier_target": mod_tgt,
             "target_xy": [tx, ty],
             "target_bbox": bbox,
         }
@@ -211,6 +240,9 @@ def _extract_training_samples(
         if not progressed:
             break
 
+    if sequential_order:
+        selected.sort(key=lambda pair: (str(pair[0].episode_id), int(pair[0].step_index)))
+
     return [_pack_step(s, prev_act) for s, prev_act in selected]
 
 
@@ -260,17 +292,6 @@ def run_phase3_overfit_check(
         raise RuntimeError(f"Fail-closed Gate 3: No valid LeRobot v3 episodes found in {list(dataset_paths)}")
 
     use_preserve_aspect = (model_backend == "gui_actor_3b") if preserve_aspect is None else bool(preserve_aspect)
-    samples = _extract_training_samples(
-        episodes,
-        max_samples=max_samples,
-        bbox_half_width=bbox_half_width,
-        canvas_hw=canvas_hw,
-        balance_classes=class_balanced,
-        preserve_aspect=use_preserve_aspect,
-    )
-    if not samples:
-        raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
-
     use_dry = bool(dry_run or not torch.cuda.is_available())
     device = torch.device("cuda" if (torch.cuda.is_available() and not use_dry) else "cpu")
 
@@ -291,6 +312,18 @@ def run_phase3_overfit_check(
                 )
         except Exception:
             pass
+
+    samples = _extract_training_samples(
+        episodes,
+        max_samples=max_samples,
+        bbox_half_width=bbox_half_width,
+        canvas_hw=canvas_hw,
+        balance_classes=class_balanced,
+        preserve_aspect=use_preserve_aspect,
+        sequential_order=ckpt_rolling_kv,
+    )
+    if not samples:
+        raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
 
     if model_backend == "gui_actor_3b":
         model = MSGUIActorSinglePassVLA(
@@ -434,6 +467,10 @@ def run_phase3_overfit_check(
     all_sharp_xy: List[torch.Tensor] = []
     all_sub_xy: List[torch.Tensor] = []
     all_peak_probs: List[torch.Tensor] = []
+    all_scroll_preds: List[torch.Tensor] = []
+    all_drag_preds: List[Optional[torch.Tensor]] = []
+    all_hid_preds: List[Optional[torch.Tensor]] = []
+    all_mod_preds: List[Optional[torch.Tensor]] = []
     eval_ep_memories: Dict[str, RollingMemoryState] = {}
     with torch.no_grad():
         for s_idx in range(0, n_samples, mb):
@@ -452,6 +489,25 @@ def run_phase3_overfit_check(
             else:
                 eval_out = model(_slice_imgs(s_idx, e_idx), queries=queries[s_idx:e_idx])
             all_preds.append(eval_out["action_logits"].argmax(dim=-1))
+            if "scroll_delta" in eval_out and torch.is_tensor(eval_out["scroll_delta"]):
+                all_scroll_preds.append(eval_out["scroll_delta"].detach().cpu().float())
+            else:
+                all_scroll_preds.append(torch.zeros((e_idx - s_idx, 2), dtype=torch.float32))
+            dt_pred = eval_out.get("drag_trajectory")
+            if torch.is_tensor(dt_pred):
+                all_drag_preds.extend([dt_pred[j].detach().cpu().float() for j in range(e_idx - s_idx)])
+            else:
+                all_drag_preds.extend([None] * (e_idx - s_idx))
+            hk_pred = eval_out.get("hid_logits")
+            if torch.is_tensor(hk_pred):
+                all_hid_preds.extend([hk_pred[j].argmax(dim=-1).detach().cpu() for j in range(e_idx - s_idx)])
+            else:
+                all_hid_preds.extend([None] * (e_idx - s_idx))
+            md_pred = eval_out.get("modifier_probs")
+            if torch.is_tensor(md_pred):
+                all_mod_preds.extend([(md_pred[j] > 0.5).float().detach().cpu() for j in range(e_idx - s_idx)])
+            else:
+                all_mod_preds.extend([None] * (e_idx - s_idx))
 
             logits = eval_out["attn_logits"]
             pcoords = eval_out["patch_coords"]
@@ -613,12 +669,53 @@ def run_phase3_overfit_check(
             pil_img.save(ov_root / f"win_{rank_i:02d}_gt_{gt_name}_pred_{pred_name}.png", format="PNG")
             overlays_saved += 1
 
+    scroll_preds_all = torch.cat(all_scroll_preds, dim=0) if all_scroll_preds else torch.zeros((n_samples, 2))
+    scroll_l1_vals: List[float] = []
+    drag_wp_l1_vals: List[float] = []
+    drag_ep_l1_vals: List[float] = []
+    hid_hits = 0
+    mod_hits = 0
+    key_eval_samples = 0
+    for i, s_item in enumerate(samples):
+        tgt_cls = int(s_item["action_idx"])
+        if tgt_cls == 5:
+            tgt_s = torch.tensor(s_item.get("scroll_target", [0.0, 0.0]), dtype=torch.float32)
+            scroll_l1_vals.append(float(torch.abs(scroll_preds_all[i] - tgt_s).mean().item()))
+        elif tgt_cls == 4 and all_drag_preds[i] is not None:
+            tgt_d = torch.tensor(s_item.get("drag_target"), dtype=torch.float32)
+            pred_d = all_drag_preds[i]
+            assert pred_d is not None
+            drag_wp_l1_vals.append(float(torch.abs(pred_d - tgt_d).mean().item()))
+            drag_ep_l1_vals.append(float(torch.abs(pred_d[-1] - tgt_d[-1]).mean().item()))
+        elif tgt_cls == 6 and int(s_item.get("hid_target", -1)) >= 0:
+            key_eval_samples += 1
+            if all_hid_preds[i] is not None and int(all_hid_preds[i].item()) == int(s_item["hid_target"]):
+                hid_hits += 1
+            if all_mod_preds[i] is not None:
+                tgt_m = torch.tensor(s_item.get("modifier_target", [0.0, 0.0, 0.0, 0.0]), dtype=torch.float32)
+                if torch.equal(all_mod_preds[i], tgt_m):
+                    mod_hits += 1
+
+    payload_metrics = {
+        "scroll_eval_samples": len(scroll_l1_vals),
+        "scroll_delta_l1": round(sum(scroll_l1_vals) / max(1, len(scroll_l1_vals)), 4) if scroll_l1_vals else None,
+        "drag_eval_samples": len(drag_wp_l1_vals),
+        "drag_waypoint_l1": round(sum(drag_wp_l1_vals) / max(1, len(drag_wp_l1_vals)), 4) if drag_wp_l1_vals else None,
+        "drag_endpoint_l1": round(sum(drag_ep_l1_vals) / max(1, len(drag_ep_l1_vals)), 4) if drag_ep_l1_vals else None,
+        "key_eval_samples": key_eval_samples,
+        "hid_acc_pct": round((hid_hits / max(1, key_eval_samples)) * 100.0, 2) if key_eval_samples else None,
+        "modifier_acc_pct": round((mod_hits / max(1, key_eval_samples)) * 100.0, 2) if key_eval_samples else None,
+    }
+
     report = {
         "phase": "phase3_gate3_overfit_check",
         "model_backend": model_backend,
         "dry_run": use_dry,
         "checkpoint": checkpoint_path,
         "class_balanced": bool(class_balanced),
+        "preserve_aspect": bool(use_preserve_aspect),
+        "rolling_kv_enabled": bool(ckpt_rolling_kv),
+        "flow_drag_enabled": bool(ckpt_flow_drag),
         "micro_batch_size": mb,
         "episode_count": coverage["episode_count"],
         "qa_passed_episodes": coverage["qa_passed_episodes"],
@@ -635,6 +732,7 @@ def run_phase3_overfit_check(
         "action_type_acc_pct": round(action_acc, 2),
         "macro_action_recall_pct": round(macro_recall, 2),
         "per_primitive_recall": per_primitive_recall,
+        "payload_metrics": payload_metrics,
         "sharp_bbox_acc_pct": round(sharp_acc, 2),
         "subpixel_bbox_acc_pct": round(sub_acc, 2),
         "overall_sharp_bbox_acc_pct": round(overall_sharp_acc, 2),
@@ -707,6 +805,13 @@ def main() -> None:
     )
     for name, info in res.get("per_primitive_recall", {}).items():
         print(f"  - {name:12s}: {info['correct']}/{info['total']} ({info['recall_pct']:.1f}%)")
+    pm = res.get("payload_metrics") or {}
+    if any(pm.get(k) is not None for k in ("scroll_delta_l1", "drag_waypoint_l1", "hid_acc_pct")):
+        print(
+            f"  Payloads -> scroll_l1={pm.get('scroll_delta_l1')} (n={pm.get('scroll_eval_samples')}), "
+            f"drag_wp_l1={pm.get('drag_waypoint_l1')} / ep_l1={pm.get('drag_endpoint_l1')} (n={pm.get('drag_eval_samples')}), "
+            f"hid_acc={pm.get('hid_acc_pct')}% / mod_acc={pm.get('modifier_acc_pct')}% (n={pm.get('key_eval_samples')})"
+        )
 
 
 if __name__ == "__main__":

@@ -126,5 +126,96 @@ def test_overfit_check_separates_spatial_and_non_spatial_bbox_denominators(tmp_p
     assert report["overall_subpixel_bbox_acc_pct"] <= 25.0
     assert report["overlays_exported"] == 4
     assert len(list(ov_dir.glob("*.png"))) == 4
+    assert report["preserve_aspect"] is False
+
+
+def test_overfit_check_native_aspect_and_stage2_payload_metrics(tmp_path):
+    """preserve_aspect=True for gui_actor_3b avoids 640x400 squish and logs scroll/drag/key payload metrics."""
+    t0 = 300_000_000
+    steps = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_s2_payload",
+            step_index=0,
+            video_frame_index=0,
+            frame_present_ns=t0,
+            action_event_ns=t0 + 2_000_000,
+            screen_width=1920,
+            screen_height=1080,
+            dpi_scale=1.0,
+            task_instruction="Drag slider across window",
+            action_kind=4,
+            cursor_pre_xy=(0.2, 0.3),
+            target_xy=(0.7, 0.3),
+            drag_trajectory_xy=[(0.2, 0.3), (0.45, 0.3), (0.7, 0.3)],
+            pixel_diff_ratio=0.05,
+            image_bytes=_make_distinct_ui_jpeg(1920, 1080, 0.7, 0.3, (220, 70, 70)),
+        ),
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_s2_payload",
+            step_index=1,
+            video_frame_index=1,
+            frame_present_ns=t0 + 50_000_000,
+            action_event_ns=t0 + 52_000_000,
+            screen_width=1920,
+            screen_height=1080,
+            dpi_scale=1.0,
+            task_instruction="Scroll down page",
+            action_kind=5,
+            cursor_pre_xy=(0.5, 0.5),
+            target_xy=(0.5, 0.5),
+            scroll_delta=(0.0, -5.0),
+            pixel_diff_ratio=0.05,
+            image_bytes=_make_distinct_ui_jpeg(1920, 1080, 0.5, 0.5, (70, 200, 90)),
+        ),
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_s2_payload",
+            step_index=2,
+            video_frame_index=2,
+            frame_present_ns=t0 + 100_000_000,
+            action_event_ns=t0 + 102_000_000,
+            screen_width=1920,
+            screen_height=1080,
+            dpi_scale=1.0,
+            task_instruction="Press Ctrl+C",
+            action_kind=6,
+            cursor_pre_xy=(0.5, 0.5),
+            target_xy=(0.5, 0.5),
+            hotkey_ids=[67],
+            typed_text="ctrl+c",
+            pixel_diff_ratio=0.05,
+            image_bytes=_make_distinct_ui_jpeg(1920, 1080, 0.5, 0.5, (70, 110, 220)),
+        ),
+    ]
+    rec_dir = tmp_path / "s2_payload_ep"
+    save_lerobot_v3_shards([steps], rec_dir)
+
+    import torch
+    meta_ckpt = tmp_path / "stage2_meta.pt"
+    torch.save({"rolling_kv_enabled": True, "flow_drag_trained": True, "model_state_dict": {}}, meta_ckpt)
+    ov_dir = tmp_path / "overlays_s2"
+    report = run_phase3_overfit_check(
+        [rec_dir],
+        checkpoint_path=str(meta_ckpt),
+        model_backend="gui_actor_3b",
+        dry_run=True,
+        steps=0,
+        max_samples=8,
+        output_path=str(tmp_path / "s2_report.json"),
+        export_overlays_dir=str(ov_dir),
+        export_overlays_count=3,
+    )
+    assert report["preserve_aspect"] is True
+    assert report["rolling_kv_enabled"] is True
+    assert report["flow_drag_enabled"] is True
+    assert report["overlays_exported"] == 3
+    pm = report["payload_metrics"]
+    assert pm["scroll_eval_samples"] == 1
+    assert pm["scroll_delta_l1"] is not None
+    assert pm["drag_eval_samples"] == 1
+    assert pm["drag_waypoint_l1"] is not None
+    assert pm["drag_endpoint_l1"] is not None
+    assert pm["key_eval_samples"] == 1
+    assert pm["hid_acc_pct"] is not None
+    assert pm["modifier_acc_pct"] is not None
 
 
