@@ -1077,6 +1077,7 @@ class GroundingDataset(Dataset):
         dataset_source: str = "hf_showui",
         cache_dir: Optional[str] = None,
         preserve_aspect: bool = False,
+        mouse_move_cap_per_ep: int = 12,
     ) -> None:
         self.target_size = target_size
         self.allow_synthetic_fallback = allow_synthetic_fallback
@@ -1084,6 +1085,7 @@ class GroundingDataset(Dataset):
         self.dataset_source = dataset_source
         self.cache_dir = cache_dir or os.path.join(repo_root, "data", "cache")
         self.preserve_aspect = bool(preserve_aspect)
+        self.mouse_move_cap_per_ep = max(1, int(mouse_move_cap_per_ep))
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
 
@@ -1415,7 +1417,7 @@ class GroundingDataset(Dataset):
                 # Preserve chronological step order across kept steps so sequential
                 # episodes keep exact `prev_action_idx` transitions for RollingKVMemory.
                 kept_ids = {id(s) for s in interactive}
-                for seq_item in _evenly_cap(moves, 12):
+                for seq_item in _evenly_cap(moves, self.mouse_move_cap_per_ep):
                     kept_ids.add(id(seq_item))
                 for seq_item in _evenly_cap(waits, 8):
                     kept_ids.add(id(seq_item))
@@ -2748,14 +2750,26 @@ def load_checkpoint_into_model(
 def compute_windows_class_weights(
     win_samples: Sequence[Dict[str, Any]],
     device: torch.device,
+    *,
+    sqrt_smoothed: bool = False,
+    min_weight: float = 1.0,
+    max_weight: float = 5.0,
 ) -> Optional[torch.Tensor]:
-    """Computes stabilized inverse-frequency class weights across Windows OS primitives."""
+    """Computes stabilized inverse-frequency or sqrt-smoothed capped class weights across Windows OS primitives."""
     if not win_samples:
         return None
     counts: Counter[int] = Counter(int(s.get("action_idx", 0)) for s in win_samples)
     if len(counts) <= 1:
         return None
     weights = torch.ones(len(ACTION_VOCAB_10), dtype=torch.float32, device=device)
+    if sqrt_smoothed:
+        max_n = float(max(counts.values()))
+        for cls_idx, cnt in counts.items():
+            if 0 <= cls_idx < len(ACTION_VOCAB_10):
+                raw_w = math.sqrt(max_n / float(max(1, cnt)))
+                weights[cls_idx] = min(float(max_weight), max(float(min_weight), raw_w))
+        return weights
+
     total_n = float(len(win_samples))
     n_present = float(len(counts))
     for cls_idx, cnt in counts.items():
@@ -2939,6 +2953,7 @@ def run_ddp_training(
         logger.warning("preserve_aspect requires batch_size=1 for PyTorch default collation; falling back to uniform target_size.")
         use_preserve_aspect = False
 
+    sequential_mode = bool(use_rolling_kv and dataset_source == "lerobot_v3")
     # 1. Ingest & cache dataset BEFORE initializing NCCL / DDP so long HF streams never hit NCCL timeouts
     full_dataset = GroundingDataset(
         dataset_paths=dataset_paths,
@@ -2951,8 +2966,9 @@ def run_ddp_training(
         dataset_source=dataset_source,
         cache_dir=cache_dir,
         preserve_aspect=use_preserve_aspect,
+        mouse_move_cap_per_ep=(3 if sequential_mode else 12),
     )
-    sequential_mode = bool(use_rolling_kv and dataset_source == "lerobot_v3")
+    has_ground_samples = any(not bool(s.get("is_windows", False)) for s in full_dataset.samples)
     train_dataset, val_dataset, sampled_win_items = build_mixed_train_val(
         full_dataset,
         val_ratio=0.10,
@@ -3147,9 +3163,19 @@ def run_ddp_training(
     optimizer = torch.optim.AdamW(param_groups, lr=learning_rate, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambdas)
     has_windows_mix = bool(sampled_win_items)
-    # Stratified round-robin sampling in `build_mixed_train_val` already balances all 10 Windows
-    # classes uniformly (~1.0); use uniform CE weights so no class is double-adjusted.
-    action_class_weights = None
+    # Sequential mode preserves chronological step order instead of round-robin class balancing,
+    # so apply sqrt-smoothed capped CE weights [1.0, 5.0] to prevent mouse_move from collapsing clicks.
+    action_class_weights = (
+        compute_windows_class_weights(
+            train_dataset.samples,
+            device,
+            sqrt_smoothed=True,
+            min_weight=1.0,
+            max_weight=5.0,
+        )
+        if (sequential_mode and not has_ground_samples)
+        else None
+    )
     criterion = UnifiedMultiTaskLoss(
         weight_action=(2.5 if has_windows_mix else 0.5),
         weight_coord_l1=(0.0 if freeze_pointer_head else 10.0),
@@ -3629,7 +3655,7 @@ def run_ddp_training(
                     win_eval_items = _extract_training_samples(
                         cov["episodes"],
                         max_samples=min(64, max(32, cov["total_steps"])),
-                        balance_classes=not sequential_mode,
+                        balance_classes=True,
                         preserve_aspect=use_preserve_aspect,
                     )
                     if win_eval_items:

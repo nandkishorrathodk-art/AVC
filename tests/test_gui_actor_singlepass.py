@@ -689,4 +689,72 @@ def test_stage2_end_to_end_sequential_training_and_engine_runtime(tmp_path):
     assert "end_coordinate" in r1 and "keys" in r2
 
 
+def test_sequential_sqrt_class_weights_and_mouse_move_cap(tmp_path: Path):
+    """Verifies sqrt-smoothed [1.0, 5.0] CE weights and mouse_move cap=3 under sequential_mode."""
+    import importlib.util
+    import io
+    import math
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
+
+    def _mk_png(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 40), rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    train_script = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_train_vla_weights", train_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def _mk_step(idx: int, action_kind: int, rgb: tuple[int, int, int]) -> LeRobotV3TrajectoryEpisode:
+        t0 = 100_000_000 + idx * 10_000_000
+        return LeRobotV3TrajectoryEpisode(
+            episode_id="ep_cap",
+            step_index=idx,
+            video_frame_index=idx,
+            frame_present_ns=t0,
+            action_event_ns=t0 + 1_000_000,
+            image_bytes=_mk_png(rgb),
+            screen_width=640,
+            screen_height=400,
+            dpi_scale=1.0,
+            task_instruction="Move then click",
+            action_kind=action_kind,
+            cursor_pre_xy=(0.2, 0.2),
+            target_xy=(0.5, 0.5),
+            pixel_diff_ratio=0.02,
+        )
+
+    # 10 mouse_move steps + 1 left_click + 1 stop -> cap=3 must keep <=3 mouse_move
+    steps = [_mk_step(idx, 3, (40 + idx * 10, 60, 80)) for idx in range(10)]
+    steps.append(_mk_step(10, 0, (200, 100, 50)))
+    steps.append(_mk_step(11, 9, (220, 120, 60)))
+    rec_dir = tmp_path / "cap_rec"
+    save_lerobot_v3_shards([steps], rec_dir)
+
+    ds = mod.GroundingDataset(
+        dataset_paths=[str(rec_dir)],
+        dataset_source="lerobot_v3",
+        stream_hf=False,
+        preserve_aspect=True,
+        mouse_move_cap_per_ep=3,
+    )
+    move_cnt = sum(1 for s in ds.samples if int(s["action_idx"]) == 3)
+    assert move_cnt == 3
+
+    w = mod.compute_windows_class_weights(
+        [{"action_idx": 3}] * 100 + [{"action_idx": 0}] * 25 + [{"action_idx": 9}] * 1,
+        torch.device("cpu"),
+        sqrt_smoothed=True,
+        min_weight=1.0,
+        max_weight=5.0,
+    )
+    assert w is not None
+    assert abs(float(w[3].item()) - 1.0) < 1e-5
+    assert abs(float(w[0].item()) - math.sqrt(100.0 / 25.0)) < 1e-5
+    assert abs(float(w[9].item()) - 5.0) < 1e-5
+
+
+
 

@@ -86,6 +86,8 @@ class FastVLAInferenceEngine:
         scroll_head_trained: bool = False,
         flow_drag_trained: bool = False,
         key_payload_trained: bool = False,
+        openvino_dir: Optional[str] = None,
+        ov_device: str = "CPU",
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -101,6 +103,8 @@ class FastVLAInferenceEngine:
         self.checkpoint_loaded = False
         self.max_pixels = int(max_pixels)
         self.model_backend = (model_backend or "auto").strip().lower()
+        self.openvino_dir = str(openvino_dir) if openvino_dir else None
+        self.ov_device = (ov_device or "CPU").strip().upper()
         self.scroll_head_trained = bool(scroll_head_trained)
         self.flow_drag_trained = bool(flow_drag_trained)
         self.key_payload_trained = bool(key_payload_trained)
@@ -126,16 +130,23 @@ class FastVLAInferenceEngine:
                 max_pixels=self.max_pixels,
                 checkpoint_path=checkpoint_path,
                 model_backend=self.model_backend,
+                openvino_dir=self.openvino_dir,
+                ov_device=self.ov_device,
             )
 
         is_qwen_actor = hasattr(self.model, "extract_features") and hasattr(self.model, "patch_proj")
         is_singlepass = hasattr(self.model, "generate_calls") and hasattr(self.model, "query_proj")
-        if is_singlepass and self.model_backend == "auto":
+        is_openvino = hasattr(self.model, "ov_ir_dir")
+        if is_openvino:
+            self.model_backend = "openvino_3b"
+        elif is_singlepass and self.model_backend == "auto":
             self.model_backend = "gui_actor_3b"
         if coord_strategy is not None:
             self.coord_strategy = coord_strategy.strip().lower()
         else:
-            self.coord_strategy = "subpixel" if (is_singlepass or self.model_backend == "gui_actor_3b") else "sharpened"
+            self.coord_strategy = (
+                "subpixel" if (is_singlepass or self.model_backend in ("gui_actor_3b", "openvino_3b")) else "sharpened"
+            )
 
         preserves_fp32_heads = is_qwen_actor or is_singlepass
         if getattr(self.model, "load_in_4bit", False):
@@ -198,6 +209,8 @@ class FastVLAInferenceEngine:
         fail_closed_wait: bool = True,
         model_backend: str = "auto",
         scroll_head_trained: bool = False,
+        openvino_dir: Optional[str] = None,
+        ov_device: str = "CPU",
     ) -> "FastVLAInferenceEngine":
         """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
@@ -215,6 +228,8 @@ class FastVLAInferenceEngine:
             fail_closed_wait=fail_closed_wait,
             model_backend=model_backend,
             scroll_head_trained=scroll_head_trained,
+            openvino_dir=openvino_dir,
+            ov_device=ov_device,
         )
 
     def _build_default_model(
@@ -224,8 +239,10 @@ class FastVLAInferenceEngine:
         max_pixels: int = 560 * 896,
         checkpoint_path: Optional[str] = None,
         model_backend: str = "auto",
+        openvino_dir: Optional[str] = None,
+        ov_device: str = "CPU",
     ) -> nn.Module:
-        """Constructs single-pass GUI-Actor model (gui_actor_3b or custom) and restores any checkpoint."""
+        """Constructs single-pass GUI-Actor model (openvino_3b, gui_actor_3b, or custom) and restores checkpoint."""
         import importlib.util
 
         ckpt_blob: Optional[Dict[str, Any]] = None
@@ -247,36 +264,63 @@ class FastVLAInferenceEngine:
             if ckpt_blob.get("key_payload_trained"):
                 self.key_payload_trained = True
 
+        if openvino_dir and resolved_backend in ("auto", "gui_actor_3b", "openvino_3b"):
+            resolved_backend = "openvino_3b"
         self.model_backend = resolved_backend
+
+        def _extract_singlepass_meta(blob: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[int], Optional[int], bool, bool]:
+            if blob is None:
+                return None, None, None, False, False
+            raw_state = blob.get("model_state_dict", blob)
+            if not isinstance(raw_state, dict) or len(raw_state) == 0:
+                raise ValueError(f"Empty model_state_dict in checkpoint {checkpoint_path}")
+            state_clean = {
+                (k[len("module."):] if k.startswith("module.") else k): v
+                for k, v in raw_state.items()
+            }
+            qd, hd = None, None
+            q_proj_w = state_clean.get("query_proj.0.weight")
+            if torch.is_tensor(q_proj_w) and q_proj_w.dim() == 2:
+                qd = int(q_proj_w.shape[0])
+                hd = int(q_proj_w.shape[1])
+            has_rkv = bool(
+                blob.get("rolling_kv_enabled")
+                or any(k.startswith("rolling_memory.") for k in state_clean)
+            )
+            has_drag = bool(
+                blob.get("flow_drag_trained")
+                or any(k.startswith("drag_expert.") for k in state_clean)
+            )
+            return state_clean, qd, hd, has_rkv, has_drag
+
+        if resolved_backend == "openvino_3b":
+            if not openvino_dir:
+                raise ValueError("model_backend='openvino_3b' requires openvino_dir pointing to the OpenVINO IR directory.")
+            from avcs.runtime.openvino_vla import OpenVINOGUIActorSinglePassVLA
+
+            cleaned_state, qd, hd, ckpt_rolling_kv, ckpt_flow_drag = _extract_singlepass_meta(ckpt_blob)
+            model = OpenVINOGUIActorSinglePassVLA(
+                ov_ir_dir=openvino_dir,
+                ov_device=ov_device,
+                max_pixels=int(max_pixels),
+                query_dim=qd,
+                backbone_hidden_dim=hd,
+                enable_rolling_kv=ckpt_rolling_kv,
+                enable_flow_drag=ckpt_flow_drag,
+                max_history_steps=self.max_history_steps,
+            )
+            if cleaned_state is not None:
+                model.load_state_dict(cleaned_state, strict=False)
+                self.checkpoint_loaded = True
+            self.device = torch.device("cpu")
+            return model
 
         if resolved_backend == "gui_actor_3b":
             from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
 
-            qdim = 512
-            hdim = 2048
-            ckpt_rolling_kv = False
-            ckpt_flow_drag = False
-            cleaned_state: Optional[Dict[str, Any]] = None
-            if ckpt_blob is not None:
-                raw_state = ckpt_blob.get("model_state_dict", ckpt_blob)
-                if not isinstance(raw_state, dict) or len(raw_state) == 0:
-                    raise ValueError(f"Empty model_state_dict in checkpoint {checkpoint_path}")
-                cleaned_state = {
-                    (k[len("module."):] if k.startswith("module.") else k): v
-                    for k, v in raw_state.items()
-                }
-                q_proj_w = cleaned_state.get("query_proj.0.weight")
-                if torch.is_tensor(q_proj_w) and q_proj_w.dim() == 2:
-                    qdim = int(q_proj_w.shape[0])
-                    hdim = int(q_proj_w.shape[1])
-                ckpt_rolling_kv = bool(
-                    ckpt_blob.get("rolling_kv_enabled")
-                    or any(k.startswith("rolling_memory.") for k in cleaned_state)
-                )
-                ckpt_flow_drag = bool(
-                    ckpt_blob.get("flow_drag_trained")
-                    or any(k.startswith("drag_expert.") for k in cleaned_state)
-                )
+            cleaned_state, qd, hd, ckpt_rolling_kv, ckpt_flow_drag = _extract_singlepass_meta(ckpt_blob)
+            qdim = qd if qd is not None else 512
+            hdim = hd if hd is not None else 2048
 
             model = MSGUIActorSinglePassVLA(
                 max_pixels=int(max_pixels),
@@ -622,7 +666,7 @@ class FastVLAInferenceEngine:
             else (gh * gw)
         )
 
-        return {
+        res = {
             "action": act_name,
             "coordinate": coord,
             "end_coordinate": end_coordinate_val,
@@ -643,6 +687,10 @@ class FastVLAInferenceEngine:
             "precision": self.precision,
             "cuda_graph": self._cuda_graph_active,
         }
+        if isinstance(out, dict) and "compiled_devices" in out:
+            res["ov_device"] = out.get("ov_device", self.ov_device)
+            res["compiled_devices"] = out["compiled_devices"]
+        return res
 
     def clear_session(self, session_id: str) -> None:
         """Clears rolling KV cache for a given session."""

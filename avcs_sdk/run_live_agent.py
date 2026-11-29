@@ -274,6 +274,8 @@ def run_agent(
     coord_strategy: Optional[str] = None,
     overlay_dir: str = "runs/live_dry_run_overlays",
     fixture_image: Optional[str] = None,
+    openvino_dir: Optional[str] = None,
+    ov_device: str = "CPU",
 ) -> None:
     dpi_mode = ensure_windows_dpi_awareness()
     print("\n[AVCS Agent] Initializing Autonomous Live Agent...")
@@ -300,10 +302,10 @@ def run_agent(
 
     vla_engine = None
     backend_norm = (model_backend or "auto").strip().lower()
-    if checkpoint_path or backend_norm == "gui_actor_3b":
+    if checkpoint_path or openvino_dir or backend_norm in ("gui_actor_3b", "openvino_3b"):
         from avcs.runtime.vla_engine import FastVLAInferenceEngine
 
-        use_mock_weights = dry_run and not checkpoint_path
+        use_mock_weights = dry_run and not checkpoint_path and not openvino_dir
         if checkpoint_path:
             vla_engine = FastVLAInferenceEngine.from_checkpoint(
                 checkpoint_path,
@@ -313,6 +315,8 @@ def run_agent(
                 min_peak_probability=0.75,
                 fail_closed_wait=False,
                 model_backend=backend_norm,
+                openvino_dir=openvino_dir,
+                ov_device=ov_device,
             )
         else:
             vla_engine = FastVLAInferenceEngine(
@@ -322,10 +326,13 @@ def run_agent(
                 min_peak_probability=0.75,
                 fail_closed_wait=False,
                 model_backend=backend_norm,
+                openvino_dir=openvino_dir,
+                ov_device=ov_device,
             )
+        ov_note = f" | ov_device={vla_engine.ov_device}" if vla_engine.openvino_dir else ""
         print(
             f"[Single-Pass VLA] backend={vla_engine.model_backend} | coord={vla_engine.coord_strategy} "
-            f"| max_pixels={vla_engine.max_pixels} | ckpt_loaded={vla_engine.checkpoint_loaded}"
+            f"| max_pixels={vla_engine.max_pixels} | ckpt_loaded={vla_engine.checkpoint_loaded}{ov_note}"
         )
 
     eye = EyeStream()
@@ -867,7 +874,9 @@ def main() -> None:
     parser.add_argument("--api-key", type=str, default=None, help="Authentication key for encrypted .avcs model vault")
     parser.add_argument("--base-url", type=str, default=None, help="Custom LLM API Base URL")
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained single-pass VLA checkpoint (.pt)")
-    parser.add_argument("--model-backend", type=str, default="auto", choices=["auto", "gui_actor_3b", "custom"], help="Local VLA model backend")
+    parser.add_argument("--model-backend", type=str, default="auto", choices=["auto", "gui_actor_3b", "openvino_3b", "custom"], help="Local VLA model backend")
+    parser.add_argument("--openvino-dir", type=str, default=None, help="Path to exported OpenVINO IR directory (embed_tokens/visual/language_model)")
+    parser.add_argument("--ov-device", type=str, default="CPU", choices=["CPU", "GPU", "NPU", "AUTO"], help="OpenVINO target execution device")
     parser.add_argument("--max-pixels", type=int, default=560 * 896, help="Max visual pixels for single-pass Qwen processor (e.g. 501760 or 1003520)")
     parser.add_argument("--coord-strategy", type=str, default=None, choices=["subpixel", "sharpened", "soft"], help="Coordinate decoding head (default: subpixel for gui_actor_3b)")
     parser.add_argument("--max-turns", type=int, default=10, help="Maximum agent perception-action turns")
@@ -897,6 +906,8 @@ def main() -> None:
             coord_strategy=args.coord_strategy,
             overlay_dir=args.overlay_dir,
             fixture_image=args.fixture_image,
+            openvino_dir=args.openvino_dir,
+            ov_device=args.ov_device,
         )
 
 
