@@ -219,13 +219,18 @@ class LLMBridge:
         timeout: float = 30.0,
         vision_enabled: bool = False,
         vla_engine: Optional[Any] = None,
+        in_process_only: bool = False,
     ) -> None:
         self.api_key = ""
         raw_url = (
-            base_url
-            or os.environ.get("AVCS_VLA_SERVER_URL")
-            or os.environ.get("AVCS_LOCAL_VAM_ENDPOINT")
-            or DEFAULT_BASE_URL
+            "http://127.0.0.1"
+            if in_process_only
+            else (
+                base_url
+                or os.environ.get("AVCS_VLA_SERVER_URL")
+                or os.environ.get("AVCS_LOCAL_VAM_ENDPOINT")
+                or DEFAULT_BASE_URL
+            )
         ).rstrip("/")
         if not _is_local_url(raw_url):
             raise ValueError(
@@ -278,9 +283,11 @@ class LLMBridge:
     def _call_local_vla(
         self,
         user_goal: str,
-        commentary: LiveCommentary,
+        commentary: Optional[LiveCommentary],
         fovea_patches: Optional[List[np.ndarray]] = None,
         frame: Optional[np.ndarray] = None,
+        *,
+        allow_fallback: bool = True,
     ) -> Optional[LLMCommand]:
         """Run local single-brain VLA inference without any external cloud calls."""
         # Encode frame or representative patch for in-process VLA runtime
@@ -292,7 +299,7 @@ class LLMBridge:
                     break
 
         image_bytes = b""
-        if img_array is not None:
+        if allow_fallback and img_array is not None:
             buf = io.BytesIO()
             if img_array.ndim == 2:
                 Image.fromarray(img_array.astype(np.uint8), mode="L").convert("RGB").save(buf, format="JPEG")
@@ -301,7 +308,9 @@ class LLMBridge:
             image_bytes = buf.getvalue()
 
         # 1. FastVLAInferenceEngine (injected or lazily initialized)
-        engine = self._get_local_vla_engine()
+        # This is the active sovereign path: never lazily create another model
+        # or route to an embedded/heuristic planner when no engine was supplied.
+        engine = self._vla_engine
         if engine is not None and img_array is not None:
             try:
                 if hasattr(engine, "act") and callable(engine.act):
@@ -332,7 +341,8 @@ class LLMBridge:
                     end_coord = _coerce_coord(res.get("end_coordinate"))
                     keys = _coerce_keys(res.get("keys"))
                     scroll_delta = _coerce_scroll_delta(res.get("scroll_delta"))
-                    text_val = str(res["text"]) if res.get("text") is not None else None
+                    raw_text = res.get("type_text_payload", res.get("text"))
+                    text_val = str(raw_text) if raw_text is not None else None
                     target_val = (
                         str(res["target"])
                         if res.get("target") is not None
@@ -360,7 +370,7 @@ class LLMBridge:
                 pass
 
         # 2. In-process EmbeddedVAMRuntime (zero-network local CPU neural weights)
-        runtime = self._get_embedded_runtime()
+        runtime = self._get_embedded_runtime() if allow_fallback else None
         if runtime is not None and image_bytes:
             try:
                 act_obj, _lat = runtime.predict(image_bytes, user_goal, step_index=len(self.conversation_history) // 2 + 1)
@@ -383,6 +393,35 @@ class LLMBridge:
                 pass
 
         return None
+
+    def act_from_rgb(self, user_goal: str, frame: np.ndarray) -> LLMCommand:
+        """Run the sovereign single-pass model directly on one RGB frame.
+
+        This active VLA path skips commentary, foveal summaries, embedded-model
+        fallback, and heuristic planning. Inference errors return a local WAIT.
+        """
+        engine = self._vla_engine
+        if engine is None or not bool(getattr(engine, "checkpoint_loaded", False)):
+            return LLMCommand(
+                action="wait",
+                reason="No trained local VLA checkpoint is loaded; failing closed.",
+                source="local_vla",
+                confidence=0.0,
+            )
+        command = self._call_local_vla(
+            user_goal,
+            commentary=None,
+            frame=frame,
+            allow_fallback=False,
+        )
+        if command is not None:
+            return command
+        return LLMCommand(
+            action="wait",
+            reason="Local single-pass VLA unavailable or inference failed; failing closed.",
+            source="local_vla",
+            confidence=0.0,
+        )
 
     @staticmethod
     def _parse_command(content: str, goal: str) -> LLMCommand:

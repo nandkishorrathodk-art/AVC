@@ -21,6 +21,18 @@ def test_eye_stream_does_not_accept_api_key():
     assert "api_key" not in params
 
 
+def test_capture_only_eye_stream_skips_legacy_cortex_modules():
+    stream = EyeStream(source="synthetic", capture_only=True)
+    try:
+        assert len(stream._modules) == 0
+        frame = stream.step()
+        assert frame.raw_frame.ndim == 3
+        assert frame.raw_frame.shape[-1] == 3
+        assert frame.hotspots == []
+    finally:
+        stream.close()
+
+
 def test_entrypoint_never_passes_api_key_to_the_eye():
     src = inspect.getsource(run_live_agent)
     assert "EyeStream(api_key" not in src
@@ -112,17 +124,13 @@ def test_run_live_agent_dry_run_overlay_and_fail_closed_payload_guards(tmp_path,
         LLMCommand(action="type", target="Type text", text=None, source="local_vla", confidence=0.88),
         LLMCommand(action="left_click_drag", target="Drag slider", coordinate=(100, 100), end_coordinate=None, source="local_vla", confidence=0.88),
     ])
-    monkeypatch.setattr(LLMBridge, "plan_next_step", lambda self, *a, **kw: next(cmds))
-    orig_narrate = run_live_agent.LiveNarrator.narrate
-    last_comm = {"v": None}
-
-    def _narrate_or_last(self, *a, **kw):
-        res = orig_narrate(self, *a, **kw)
-        if res is not None:
-            last_comm["v"] = res
-        return res or last_comm["v"]
-
-    monkeypatch.setattr(run_live_agent.LiveNarrator, "narrate", _narrate_or_last)
+    monkeypatch.setattr(LLMBridge, "act_from_rgb", lambda self, *a, **kw: next(cmds))
+    for legacy_name in ("FoveaReader", "LiveNarrator", "CognitivePlanner", "WorkflowCoordinator", "ObstacleRecoveryManager"):
+        monkeypatch.setattr(
+            run_live_agent,
+            legacy_name,
+            lambda *a, _name=legacy_name, **kw: pytest.fail(f"single-brain path constructed {_name}"),
+        )
 
     run_live_agent.run_agent(
         "Test fail-closed dry run",

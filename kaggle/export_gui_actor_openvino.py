@@ -254,6 +254,13 @@ def export_split_openvino_ir(
             "language_model": actual_lm_mode,
             "group_size": int(group_size),
         },
+        # Current bundle supports pointer-only inference. Text bursts need a
+        # local autoregressive export with an lm_head and KV-cache interface.
+        "type_text_burst": {
+            "available": False,
+            "decoder": "local_autoregressive",
+            "required_artifacts": ["lm_head.xml", "language_model_kv.xml", "tokenizer files"],
+        },
         "processor_mode": "synthetic" if synthetic_mode else "qwen2_5_vl",
         "synthetic_grid_hw": list(example_grid_hw),
         "synthetic_patch_dim": int(example_patch_dim),

@@ -16,7 +16,7 @@ import math
 import threading
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -39,11 +39,20 @@ from avcs.models.vla_cortex import (
     ParallelActionHeads,
     RollingKVMemory,
     RollingMemoryState,
+    ShowUITokenPruner,
 )
+from avcs.models.stage2_wiring import ConditionalTypeTextBurst, compress_visual_sequence
 
 logger = logging.getLogger("avcs.runtime.openvino_vla")
 
 SUPPORTED_OV_DEVICES = ("CPU", "GPU", "NPU", "AUTO")
+
+
+def _make_normalized_grid_coords(height: int, width: int) -> torch.Tensor:
+    xs = (torch.arange(width, dtype=torch.float32) + 0.5) / max(width, 1)
+    ys = (torch.arange(height, dtype=torch.float32) + 0.5) / max(height, 1)
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    return torch.stack([xx.flatten(), yy.flatten()], dim=-1)
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -362,6 +371,10 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         enable_rolling_kv: bool = False,
         enable_flow_drag: bool = False,
         max_history_steps: int = 16,
+        enable_token_pruning: bool = False,
+        target_token_budget: int = 400,
+        min_token_budget: int = 64,
+        type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
     ) -> None:
         super().__init__()
         import openvino as ov
@@ -384,6 +397,21 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         self.enable_flow_drag = bool(enable_flow_drag)
         self.max_history_steps = int(max_history_steps)
         self.generate_calls = 0
+        self.enable_token_pruning = bool(enable_token_pruning)
+        self.target_token_budget = max(1, int(target_token_budget))
+        self.min_token_budget = max(1, int(min_token_budget))
+        self.token_pruner = (
+            ShowUITokenPruner(
+                in_dim=int(backbone_hidden_dim or self.manifest.get("hidden_size", 2048)),
+                target_budget=self.target_token_budget,
+                min_budget=self.min_token_budget,
+            )
+            if self.enable_token_pruning
+            else None
+        )
+        self.type_text_burst = ConditionalTypeTextBurst(type_text_burst_decoder)
+        self.type_text_burst_export = self.manifest.get("type_text_burst", {"available": False})
+        self.token_pruner_weights_loaded = False
 
         self.backbone_hidden_dim = int(backbone_hidden_dim or self.manifest.get("hidden_size", 2048))
         self.query_dim = int(query_dim or min(512, self.backbone_hidden_dim))
@@ -652,6 +680,52 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                 spatial_merge_size=self.spatial_merge_size,
                 tokens_per_second=self.tokens_per_second,
             )
+
+            # Prune selected visual tokens from the actual LM input sequence. The
+            # original multimodal RoPE ids are computed first and retained, while
+            # all ordinary text tokens stay in order. This is disabled by default;
+            # inference construction rejects it unless trained pruner weights load.
+            pruned_visual_coords: Optional[List[torch.Tensor]] = None
+            original_visual_token_count = int((input_ids == self.image_token_id).sum(dim=1).max().item())
+            if self.enable_token_pruning and not self.token_pruner_weights_loaded:
+                raise RuntimeError("ShowUI sequence pruning is disabled until trained token_pruner weights are loaded")
+            if self.token_pruner is not None and pixel_values is not None and image_grid_thw is not None:
+                keep_indices: List[torch.Tensor] = []
+                pruned_visual_coords = []
+                for i in range(b):
+                    vis_idx = torch.nonzero(input_ids[i] == self.image_token_id, as_tuple=False).flatten()
+                    thw = image_grid_thw[0] if image_grid_thw.dim() == 1 else image_grid_thw[i]
+                    gh = max(1, int(thw[1].item()) // self.spatial_merge_size)
+                    gw = max(1, int(thw[2].item()) // self.spatial_merge_size)
+                    if vis_idx.numel() != gh * gw:
+                        raise RuntimeError(
+                            f"ShowUI sequence pruning expected {gh * gw} visual tokens, found {vis_idx.numel()}"
+                        )
+                    cursor_i = None
+                    if cursor_pre_xy is not None:
+                        cursor_i = cursor_pre_xy[i : i + 1] if cursor_pre_xy.ndim > 1 else cursor_pre_xy.unsqueeze(0)
+                    pruned = self.token_pruner(
+                        inputs_embeds[i, vis_idx].unsqueeze(0),
+                        cursor_xy=cursor_i,
+                        target_budget=self.target_token_budget,
+                        grid_hw=(gh, gw),
+                    )
+                    keep_indices.append(pruned.indices[0])
+                    pruned_visual_coords.append(pruned.coords[0].float())
+
+                compressed = compress_visual_sequence(
+                    input_ids,
+                    inputs_embeds,
+                    attention_mask,
+                    pos_ids,
+                    image_token_id=self.image_token_id,
+                    keep_indices=keep_indices,
+                )
+                input_ids = compressed.input_ids
+                inputs_embeds = compressed.inputs_embeds
+                attention_mask = compressed.attention_mask
+                pos_ids = compressed.position_ids
+
             lm_np = self._run_ov(
                 self._ov_lm,
                 {
@@ -705,10 +779,11 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                     gw = max(1, vis_emb_i.shape[0] // gh)
                 grid_hw_last = (gh, gw)
 
-                xs = (torch.arange(gw, dtype=torch.float32) + 0.5) / gw
-                ys = (torch.arange(gh, dtype=torch.float32) + 0.5) / gh
-                my, mx = torch.meshgrid(ys, xs, indexing="ij")
-                coords_i = torch.stack([mx.flatten(), my.flatten()], dim=-1)
+                coords_i = (
+                    pruned_visual_coords[i]
+                    if pruned_visual_coords is not None
+                    else _make_normalized_grid_coords(gh, gw)
+                )
                 if coords_i.shape[0] != attn_f.shape[-1]:
                     k_len = attn_f.shape[-1]
                     coords_i = (
@@ -720,7 +795,19 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                 coords_list.append(coords_i)
                 attn_list.append(attn_f)
                 soft_list.append(torch.matmul(attn_f, coords_i).squeeze(0))
-                rx, ry = ms_region_point_from_attn(attn_f, gw, gh)
+                if pruned_visual_coords is not None:
+                    dense_attn = torch.zeros((gh * gw,), dtype=attn_f.dtype)
+                    keep = torch.nonzero(
+                        (input_ids[i] == self.image_token_id), as_tuple=False
+                    ).flatten()
+                    # The retained image-token order is raster order because the
+                    # pruner returns sorted indices; scatter sparse probabilities
+                    # into their original grid before connected-region decoding.
+                    orig_indices = keep_indices[i].detach().cpu().long()
+                    dense_attn[orig_indices] = attn_f.reshape(-1).detach().cpu()
+                    rx, ry = ms_region_point_from_attn(dense_attn, gw, gh)
+                else:
+                    rx, ry = ms_region_point_from_attn(attn_f, gw, gh)
                 sub_list.append(torch.tensor([rx, ry], dtype=torch.float32))
 
         if b == 1 or all(a.shape[-1] == attn_list[0].shape[-1] for a in attn_list):
@@ -752,6 +839,19 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         )
         out["ov_device"] = self.ov_device
         out["compiled_devices"] = dict(self.compiled_devices)
+        out["visual_token_count"] = int(attn_probs.shape[-1])
+        out["original_visual_token_count"] = original_visual_token_count
+        out["prefill_sequence_length"] = int(attention_mask.shape[-1])
+        out["type_text_payload"] = None
+        out["type_text_status"] = "not_requested"
+        if out.get("action_names") and out["action_names"][0] == "type_text":
+            type_ctx = ptr_stack[0].detach().float()
+            burst = self.type_text_burst.decode_if_needed(
+                "type_text", type_ctx, batch_queries[0] if batch_queries else ""
+            )
+            out["type_text_payload"] = burst.text
+            out["type_text_status"] = burst.status
+            out["type_text_decoder_calls"] = self.type_text_burst.calls
         return out
 
 

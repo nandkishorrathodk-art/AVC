@@ -1088,6 +1088,7 @@ class GroundingDataset(Dataset):
         self.mouse_move_cap_per_ep = max(1, int(mouse_move_cap_per_ep))
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
+        self.sync_filtered_episode_count = 0
 
         default_local_paths = [
             "/kaggle/input/os-atlas-desktop/train.jsonl",
@@ -1230,7 +1231,8 @@ class GroundingDataset(Dataset):
 
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
-            f"[LEAKAGE GATE] Verified {self.leakage_filtered_count} held-out showdown-clicks-dev records filtered out."
+            f"[LEAKAGE GATE] {self.leakage_filtered_count} held-out records filtered; "
+            f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the 5ms sync/validity gate."
         )
 
     def _is_held_out_leakage(self, identifier: str) -> bool:
@@ -1372,7 +1374,7 @@ class GroundingDataset(Dataset):
 
     def _ingest_lerobot_v3_root(self, root_dir: Path, max_samples: int) -> None:
         """Ingests recorded LeRobot v3.0 (.parquet + .mp4 / .jsonl) episodes into GroundingDataset."""
-        from avcs.data.lerobot_v3 import load_lerobot_v3_shards
+        from avcs.data.lerobot_v3 import QADoctor, load_lerobot_v3_shards
 
         if not root_dir.exists() or not root_dir.is_dir():
             return
@@ -1401,6 +1403,15 @@ class GroundingDataset(Dataset):
                 if len(self.samples) >= max_samples:
                     break
                 if not ep:
+                    continue
+                sync_qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=5.0)
+                if not sync_qa["valid"]:
+                    self.sync_filtered_episode_count += 1
+                    logger.warning(
+                        f"[LEROBOT-V3][QA] Quarantined episode {ep[0].episode_id} before training: "
+                        f"P95 sync={sync_qa['p95_sync_error_ms']:.3f}ms, "
+                        f"issues={sync_qa['issues'][:2]}"
+                    )
                     continue
                 # Keep all active OS actions (click, double/right click, drag, scroll, hotkey, type, stop)
                 # plus evenly sampled mouse_move (action 3) and wait (action 8) frames so all 10 primitives learn cleanly.

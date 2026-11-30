@@ -88,6 +88,7 @@ class FastVLAInferenceEngine:
         key_payload_trained: bool = False,
         openvino_dir: Optional[str] = None,
         ov_device: str = "CPU",
+        type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -148,6 +149,17 @@ class FastVLAInferenceEngine:
                 "subpixel" if (is_singlepass or self.model_backend in ("gui_actor_3b", "openvino_3b")) else "sharpened"
             )
 
+        if self.enable_token_pruning and (is_singlepass or is_openvino):
+            if getattr(self.model, "token_pruner", None) is None or not getattr(
+                self.model, "token_pruner_weights_loaded", False
+            ):
+                raise ValueError(
+                    "Sequence-level ShowUI pruning requires trained token_pruner weights; "
+                    "refusing to run with random weights."
+                )
+        if type_text_burst_decoder is not None and hasattr(self.model, "type_text_burst"):
+            self.model.type_text_burst.decoder = type_text_burst_decoder
+
         preserves_fp32_heads = is_qwen_actor or is_singlepass
         if getattr(self.model, "load_in_4bit", False):
             for m_name, child in self.model.named_children():
@@ -170,7 +182,7 @@ class FastVLAInferenceEngine:
         # Initialize helper modules if not integrated inside model
         self.pruner = (
             ShowUITokenPruner(in_dim=512, target_budget=target_token_budget, min_budget=64).to(self.device)
-            if enable_token_pruning
+            if enable_token_pruning and not (is_singlepass or is_openvino)
             else None
         )
         self.memory = (
@@ -211,6 +223,7 @@ class FastVLAInferenceEngine:
         scroll_head_trained: bool = False,
         openvino_dir: Optional[str] = None,
         ov_device: str = "CPU",
+        type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
     ) -> "FastVLAInferenceEngine":
         """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
@@ -230,6 +243,7 @@ class FastVLAInferenceEngine:
             scroll_head_trained=scroll_head_trained,
             openvino_dir=openvino_dir,
             ov_device=ov_device,
+            type_text_burst_decoder=type_text_burst_decoder,
         )
 
     def _build_default_model(
@@ -299,6 +313,13 @@ class FastVLAInferenceEngine:
             from avcs.runtime.openvino_vla import OpenVINOGUIActorSinglePassVLA
 
             cleaned_state, qd, hd, ckpt_rolling_kv, ckpt_flow_drag = _extract_singlepass_meta(ckpt_blob)
+            if self.enable_token_pruning and not any(
+                key.startswith("token_pruner.") for key in (cleaned_state or {})
+            ):
+                raise ValueError(
+                    "Checkpoint has no sequence-level token_pruner weights; "
+                    "keep ShowUI pruning disabled until trained weights are available."
+                )
             model = OpenVINOGUIActorSinglePassVLA(
                 ov_ir_dir=openvino_dir,
                 ov_device=ov_device,
@@ -308,9 +329,20 @@ class FastVLAInferenceEngine:
                 enable_rolling_kv=ckpt_rolling_kv,
                 enable_flow_drag=ckpt_flow_drag,
                 max_history_steps=self.max_history_steps,
+                enable_token_pruning=self.enable_token_pruning,
+                target_token_budget=self.target_token_budget,
             )
             if cleaned_state is not None:
-                model.load_state_dict(cleaned_state, strict=False)
+                incompatible = model.load_state_dict(cleaned_state, strict=False)
+                pruner_keys = [k for k in model.state_dict() if k.startswith("token_pruner.")]
+                model.token_pruner_weights_loaded = bool(pruner_keys) and not any(
+                    key in incompatible.missing_keys for key in pruner_keys
+                )
+                if self.enable_token_pruning and not model.token_pruner_weights_loaded:
+                    raise ValueError(
+                        "Checkpoint has no complete trained sequence-level token_pruner. "
+                        "Keep ShowUI pruning disabled until weights are trained and validated."
+                    )
                 self.checkpoint_loaded = True
             self.device = torch.device("cpu")
             return model
@@ -321,6 +353,13 @@ class FastVLAInferenceEngine:
             cleaned_state, qd, hd, ckpt_rolling_kv, ckpt_flow_drag = _extract_singlepass_meta(ckpt_blob)
             qdim = qd if qd is not None else 512
             hdim = hd if hd is not None else 2048
+            if self.enable_token_pruning and not any(
+                key.startswith("token_pruner.") for key in (cleaned_state or {})
+            ):
+                raise ValueError(
+                    "Checkpoint has no sequence-level token_pruner weights; "
+                    "keep ShowUI pruning disabled until trained weights are available."
+                )
 
             model = MSGUIActorSinglePassVLA(
                 max_pixels=int(max_pixels),
@@ -332,6 +371,8 @@ class FastVLAInferenceEngine:
                 enable_flow_drag=ckpt_flow_drag,
                 max_history_steps=self.max_history_steps,
                 dry_run=bool(dry_run),
+                enable_token_pruning=self.enable_token_pruning,
+                target_token_budget=self.target_token_budget,
             )
             if ckpt_blob is not None and cleaned_state is not None:
                 ckpt_lora = ckpt_blob.get("lora_config")
@@ -343,7 +384,16 @@ class FastVLAInferenceEngine:
                             lora_alpha=float(ckpt_lora.get("lora_alpha", 32.0)),
                             lora_dropout=float(ckpt_lora.get("lora_dropout", 0.05)),
                         )
-                model.load_state_dict(cleaned_state, strict=False)
+                incompatible = model.load_state_dict(cleaned_state, strict=False)
+                pruner_keys = [k for k in model.state_dict() if k.startswith("token_pruner.")]
+                model.token_pruner_weights_loaded = bool(pruner_keys) and not any(
+                    key in incompatible.missing_keys for key in pruner_keys
+                )
+                if self.enable_token_pruning and not model.token_pruner_weights_loaded:
+                    raise ValueError(
+                        "Checkpoint has no complete trained sequence-level token_pruner. "
+                        "Keep ShowUI pruning disabled until weights are trained and validated."
+                    )
                 if not dry_run and hasattr(model, "merge_lora_weights"):
                     merged_cnt = model.merge_lora_weights()
                     if merged_cnt > 0:
@@ -660,11 +710,12 @@ class FastVLAInferenceEngine:
 
         raw_response = f'{{"action": "{act_name}", "coordinate": [{coord[0]}, {coord[1]}]}}'
         grid_hw_out = out.get("grid_hw") if isinstance(out, dict) else (gh, gw)
-        tok_cnt = (
-            (int(grid_hw_out[0]) * int(grid_hw_out[1]))
-            if isinstance(grid_hw_out, (tuple, list)) and len(grid_hw_out) == 2
-            else (gh * gw)
-        )
+        if isinstance(out, dict) and out.get("visual_token_count") is not None:
+            tok_cnt = int(out["visual_token_count"])
+        elif isinstance(grid_hw_out, (tuple, list)) and len(grid_hw_out) == 2:
+            tok_cnt = int(grid_hw_out[0]) * int(grid_hw_out[1])
+        else:
+            tok_cnt = int(self.target_token_budget if self.enable_token_pruning else gh * gw)
 
         res = {
             "action": act_name,
@@ -679,10 +730,13 @@ class FastVLAInferenceEngine:
             "model_backend": self.model_backend,
             "max_pixels": self.max_pixels,
             "generate_calls": int(out.get("generate_calls", 0)) if isinstance(out, dict) else 0,
+            "text_payload": out.get("type_text_payload") if isinstance(out, dict) else None,
+            "type_text_status": out.get("type_text_status") if isinstance(out, dict) else "unavailable",
+            "type_text_decoder_calls": out.get("type_text_decoder_calls", 0) if isinstance(out, dict) else 0,
             "scroll_delta": scroll_delta_val,
             "raw_response": raw_response,
             "latency_ms": round(dt_ms, 2),
-            "token_count": self.target_token_budget if self.enable_token_pruning else tok_cnt,
+            "token_count": tok_cnt,
             "engine": "FastVLA-Production",
             "precision": self.precision,
             "cuda_graph": self._cuda_graph_active,

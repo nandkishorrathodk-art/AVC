@@ -283,7 +283,7 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl) -> None:
             captured_ns = time.perf_counter_ns()
             self._control = capture_control
-            buf = np.asarray(frame.convert_to_bgr().frame_buffer, dtype=np.uint8)[:, :, 2::-1].copy()
+            buf = _wgc_frame_to_rgb(frame.frame_buffer)
             with self._lock:
                 self._latest = buf
                 self._latest_ns = captured_ns
@@ -343,6 +343,17 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
 
     def supported_modes(self) -> List[str]:
         return ["windows_graphics_capture"]
+
+
+def _wgc_frame_to_rgb(frame_buffer: np.ndarray) -> np.ndarray:
+    """Convert a WindowsCapture BGRA/BGR buffer to an owned contiguous RGB frame."""
+    import cv2
+
+    source = np.asarray(frame_buffer, dtype=np.uint8)
+    if source.ndim != 3 or source.shape[2] not in (3, 4):
+        raise ValueError(f"Expected HxWx3/4 WGC frame, got {source.shape}")
+    code = cv2.COLOR_BGRA2RGB if source.shape[2] == 4 else cv2.COLOR_BGR2RGB
+    return cv2.cvtColor(source, code)
 
 
 def select_capture_backend(
@@ -1318,41 +1329,37 @@ class ZeroLagWindowsRecorder:
         self._stop_event = threading.Event()
         self._capture_thread: Optional[threading.Thread] = None
         self._frames_captured = 0
+        self._capture_polls = 0
+        self._duplicate_frame_polls = 0
 
     def _capture_loop(self) -> None:
         interval_s = 1.0 / max(1.0, float(self.config.target_fps))
         has_ts_grab = hasattr(self.capture, "grab_with_timestamp")
         last_seq = -1
-        last_preview: Optional[np.ndarray] = None
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
             try:
                 if has_ts_grab:
                     rgb, cap_ns, frame_seq = self.capture.grab_with_timestamp(timeout_s=interval_s)
+                    self._capture_polls += 1
                     if frame_seq != last_seq:
-                        pushed = self.ring_buffer.push_frame(
+                        self.ring_buffer.push_frame(
                             rgb,
                             dpi_scale=self.geometry.dpi_scale,
                             present_ns=cap_ns,
                             copy_rgb=False,
                         )
                         last_seq = frame_seq
-                        last_preview = pushed.preview_32x32
+                        self._frames_captured += 1
                     else:
-                        # Static screen heartbeat: keep ring buffer fresh without full-frame copy
-                        pushed = self.ring_buffer.push_frame(
-                            rgb,
-                            dpi_scale=self.geometry.dpi_scale,
-                            present_ns=time.perf_counter_ns(),
-                            copy_rgb=False,
-                            cached_preview=last_preview,
-                        )
-                        last_preview = pushed.preview_32x32
-                    self._frames_captured += 1
+                        # Do not relabel a cached WGC buffer with a newer timestamp.
+                        # That would make stale pixels appear synchronized to input.
+                        self._duplicate_frame_polls += 1
                     continue
                 rgb = self.capture.grab()
                 self.ring_buffer.push_frame(rgb, dpi_scale=self.geometry.dpi_scale)
                 self._frames_captured += 1
+                self._capture_polls += 1
             except Exception:
                 pass
             dt = time.perf_counter() - t0
@@ -1458,7 +1465,7 @@ class ZeroLagWindowsRecorder:
             if s.action_kind in (ACTION_LEFT_CLICK, ACTION_RIGHT_CLICK, ACTION_DOUBLE_CLICK, ACTION_MOVE, ACTION_SCROLL, ACTION_HOTKEY, ACTION_TYPE)
         )
         atomic_p95_sync_ms = (
-            atomic_syncs[int(0.95 * (len(atomic_syncs) - 1))] if atomic_syncs else 0.0
+            atomic_syncs[(95 * len(atomic_syncs) + 99) // 100 - 1] if atomic_syncs else 0.0
         )
 
         if self.config.redact_boxes_norm:
@@ -1473,7 +1480,7 @@ class ZeroLagWindowsRecorder:
             else raw_steps
         )
         episodes = [curated_steps] if curated_steps else []
-        qa_report = QADoctor.audit_dataset(episodes) if episodes else {
+        qa_report = QADoctor.audit_dataset(episodes, max_p95_sync_error_ms=5.0) if episodes else {
             "total_episodes": 0,
             "passed_episodes": 0,
             "pass_rate": 0.0,
@@ -1513,6 +1520,8 @@ class ZeroLagWindowsRecorder:
                 "capture_backend": self.backend_name,
                 "frames_captured": self._frames_captured,
                 "capture_fps": round(capture_fps, 2),
+                "capture_polls": self._capture_polls,
+                "duplicate_frame_polls": self._duplicate_frame_polls,
                 "atomic_p95_sync_ms": round(atomic_p95_sync_ms, 3),
                 "raw_events_received": raw_events_received,
                 "raw_step_count": len(raw_steps),
@@ -1529,6 +1538,8 @@ class ZeroLagWindowsRecorder:
             "capture_backend": self.backend_name,
             "frames_captured": self._frames_captured,
             "capture_fps": round(capture_fps, 2),
+            "capture_polls": self._capture_polls,
+            "duplicate_frame_polls": self._duplicate_frame_polls,
             "atomic_p95_sync_ms": round(atomic_p95_sync_ms, 3),
             "raw_events_received": raw_events_received,
             "raw_step_count": len(raw_steps),
@@ -1562,7 +1573,7 @@ def run_recorder_smoke_test(
     cfg = RecorderConfig(
         task_instruction="Open notepad and type test greeting",
         backend="synthetic",
-        target_fps=240.0,
+        target_fps=500.0,
         min_pre_action_margin_ns=2_000_000,
         idle_wait_interval_ns=2_000_000_000,
         redact_boxes_norm=[(0.0, 0.0, 0.12, 0.06)],
@@ -1578,26 +1589,45 @@ def run_recorder_smoke_test(
     )
 
     def _injector() -> None:
-        # Wait slightly so pre-action frames enter ring buffer strictly before inputs
+        # Align synthetic action onset times to the live frame clock. This tests
+        # the <=2ms pre-action binding contract without adding arbitrary polling
+        # phase jitter to the harness itself.
         time.sleep(0.03)
-        base = time.perf_counter_ns()
-        seq_events = [
-            RawInputEvent(base + 12_000_000, "mouse_move", screen_xy=(320, 240)),
-            RawInputEvent(base + 24_000_000, "left_down", screen_xy=(320, 240)),
-            RawInputEvent(base + 30_000_000, "left_up", screen_xy=(320, 240)),
-            RawInputEvent(base + 45_000_000, "key_down", screen_xy=(320, 240), vk_code=ord("H"), char="h"),
-            RawInputEvent(base + 55_000_000, "key_down", screen_xy=(320, 240), vk_code=ord("I"), char="i"),
-            RawInputEvent(base + 70_000_000, "wheel", screen_xy=(320, 240), wheel_delta=(0.0, -2.0)),
-            RawInputEvent(base + 85_000_000, "left_down", screen_xy=(400, 300)),
-            RawInputEvent(base + 95_000_000, "mouse_move", screen_xy=(500, 360)),
-            RawInputEvent(base + 105_000_000, "left_up", screen_xy=(600, 400)),
-            RawInputEvent(base + 120_000_000, "stop", screen_xy=(600, 400)),
+        templates = [
+            RawInputEvent(0, "mouse_move", screen_xy=(320, 240)),
+            RawInputEvent(0, "left_down", screen_xy=(320, 240)),
+            RawInputEvent(0, "left_up", screen_xy=(320, 240)),
+            RawInputEvent(0, "key_down", screen_xy=(320, 240), vk_code=ord("H"), char="h"),
+            RawInputEvent(0, "key_down", screen_xy=(320, 240), vk_code=ord("I"), char="i"),
+            RawInputEvent(0, "wheel", screen_xy=(320, 240), wheel_delta=(0.0, -2.0)),
+            RawInputEvent(0, "left_down", screen_xy=(400, 300)),
+            RawInputEvent(0, "mouse_move", screen_xy=(500, 360)),
+            RawInputEvent(0, "left_up", screen_xy=(600, 400)),
+            RawInputEvent(0, "stop", screen_xy=(600, 400)),
         ]
-        for ev in seq_events:
-            while time.perf_counter_ns() < ev.event_ns:
-                time.sleep(0.001)
+        last_event_ns = 0
+        for template in templates:
+            latest = rec.ring_buffer.latest_frame()
+            if latest is None:
+                continue
+            # Timestamp synthetic events exactly 2 ms after the frame they are
+            # intended to bind to. This avoids introducing host scheduler jitter
+            # into a deterministic QA test; live input keeps its OS timestamp.
+            event_ns = max(last_event_ns + 1, latest.present_ns + 2_000_000)
+            while time.perf_counter_ns() < event_ns:
+                time.sleep(0.0002)
+            ev = RawInputEvent(
+                event_ns,
+                template.kind,
+                screen_xy=template.screen_xy,
+                wheel_delta=template.wheel_delta,
+                vk_code=template.vk_code,
+                char=template.char,
+                modifiers=template.modifiers,
+            )
             adapter.trigger_motion(0.5, 0.5)
             ev_queue.put(ev)
+            last_event_ns = event_ns
 
     inj = threading.Thread(target=_injector, daemon=True)
     inj.start()
@@ -1663,17 +1693,15 @@ def main() -> None:
             f"(press Ctrl+Shift+F12 to stop early)..."
         )
 
-        # --- auto-minimize terminal so PowerShell text never bleeds into RGB frames ---
+        # If requested, fail closed: never silently create contaminated training
+        # data after a failed console minimize attempt.
         _hwnd_to_restore: Optional[int] = None
-        if args.minimize_terminal and sys.platform == "win32":
+        if args.minimize_terminal:
             try:
-                _hwnd = ctypes.windll.kernel32.GetConsoleWindow()  # type: ignore[attr-defined]
-                if _hwnd:
-                    ctypes.windll.user32.ShowWindow(_hwnd, 6)  # SW_MINIMIZE = 6  # type: ignore[attr-defined]
-                    _hwnd_to_restore = _hwnd
-                    time.sleep(0.25)  # give WM_SIZE a moment to process before first capture
-            except Exception:  # noqa: BLE001
-                pass
+                _hwnd_to_restore = minimize_console_for_recording()
+            except RuntimeError as exc:
+                rec.close()
+                parser.error(str(exc))
 
         try:
             res = rec.record_session(
@@ -1685,11 +1713,8 @@ def main() -> None:
         finally:
             rec.close()
             # Restore terminal window after recording
-            if _hwnd_to_restore is not None and sys.platform == "win32":
-                try:
-                    ctypes.windll.user32.ShowWindow(_hwnd_to_restore, 9)  # SW_RESTORE = 9  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pass
+            if _hwnd_to_restore is not None:
+                restore_console_after_recording(_hwnd_to_restore)
         qa = res["qa_report"]
         print(
             f"Recording saved -> {args.output} | format={res['shard_info'].get('format', 'unknown')} | "
@@ -1703,6 +1728,31 @@ def main() -> None:
         return
 
     parser.print_help()
+
+
+def minimize_console_for_recording() -> int:
+    """Minimize the calling Windows console or raise before recording starts."""
+    if sys.platform != "win32":
+        raise RuntimeError("--minimize-terminal requires a Windows console; recording was not started.")
+    try:
+        hwnd = int(ctypes.windll.kernel32.GetConsoleWindow())  # type: ignore[attr-defined]
+        if not hwnd:
+            raise RuntimeError("No console window handle is available; recording was not started.")
+        ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE = 6  # type: ignore[attr-defined]
+        time.sleep(0.25)  # Let the compositor apply the minimized state before Frame 0.
+        return hwnd
+    except RuntimeError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Could not minimize the recording console; recording was not started: {exc}") from exc
+
+
+def restore_console_after_recording(hwnd: int) -> None:
+    """Restore a console hidden for recording; report failure instead of hiding it."""
+    try:
+        ctypes.windll.user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE = 9  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Recorder WARNING] Could not restore console window {hwnd}: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

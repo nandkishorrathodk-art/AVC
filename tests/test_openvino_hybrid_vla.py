@@ -82,6 +82,16 @@ def test_openvino_fast_engine_step3_5b_checkpoint_and_live_agent_dry_run(tmp_pat
         ckpt_path,
     )
 
+    # The existing checkpoint has no trained sequence-level pruner. Reject the
+    # opt-in before constructing/compiling the OpenVINO graph.
+    with pytest.raises(ValueError, match="no sequence-level token_pruner"):
+        FastVLAInferenceEngine.from_checkpoint(
+            str(ckpt_path),
+            openvino_dir=str(ir_dir),
+            ov_device="CPU",
+            enable_token_pruning=True,
+        )
+
     eng = FastVLAInferenceEngine.from_checkpoint(
         str(ckpt_path),
         openvino_dir=str(ir_dir),
@@ -129,7 +139,7 @@ def test_openvino_fast_engine_step3_5b_checkpoint_and_live_agent_dry_run(tmp_pat
     assert "DRY-RUN active" in captured
     assert "backend=openvino_3b" in captured
     assert "ov_device=CPU" in captured
-    assert "(planner=local_vla)" in captured
+    assert "[Single-Brain VLA] Action=" in captured
 
 
 def test_openvino_hybrid_invalid_device_and_auto(tmp_path: Path):

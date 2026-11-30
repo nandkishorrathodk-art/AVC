@@ -121,7 +121,12 @@ UI_CATEGORIES = frozenset(UI_CLASS_MAP.values())
 
 
 class EyeStream(StreamingVisualCortexV2):
-    """100 FPS Live Eye Stream with integrated StreamingVisualCortexV2 (400,765 parameters)."""
+    """Desktop RGB capture with optional legacy cortex perception.
+
+    ``capture_only=True`` is the VLA path: it initializes only capture state and
+    returns the raw frame without constructing or running StreamingVisualCortexV2.
+    The default preserves the legacy perception behavior for existing callers.
+    """
 
     def __init__(
         self,
@@ -130,10 +135,18 @@ class EyeStream(StreamingVisualCortexV2):
         device: str = "cpu",
         source: str = "screen",
         load_weights: bool = True,
+        capture_only: bool = False,
     ) -> None:
-        super().__init__()
+        self.capture_only = bool(capture_only)
+        if self.capture_only:
+            # Preserve the public subclass/API contract without allocating the
+            # legacy ConvGRU modules on the raw-RGB VLA capture path.
+            nn.Module.__init__(self)
+        else:
+            super().__init__()
         self.device = torch.device(device)
-        self.to(self.device)
+        if not self.capture_only:
+            self.to(self.device)
         self.geometry = self._query_geometry()
         self._sct = None
         self._source = source
@@ -144,16 +157,17 @@ class EyeStream(StreamingVisualCortexV2):
         if not self._use_synthetic:
             self._init_capture()
 
-        self.preprocessor = EdgeLuminancePreprocessor().to(self.device)
+        self.preprocessor = None if self.capture_only else EdgeLuminancePreprocessor().to(self.device)
         self.temporal_state: Optional[CortexTemporalState] = None
 
         # Honest weight provenance: a checkpoint is only "loaded" if keys match.
         self.weights_loaded: bool = False
         self.weights_status: str = "random_initialised"
-        if load_weights and weights_path:
+        if not self.capture_only and load_weights and weights_path:
             self.load_weights(weights_path)
 
-        self.eval()
+        if not self.capture_only:
+            self.eval()
 
     def load_weights(self, weights_path: str, api_key: Optional[str] = None) -> bool:
         """Loads cortex weights if the checkpoint matches this architecture.
@@ -340,9 +354,18 @@ class EyeStream(StreamingVisualCortexV2):
 
     @torch.no_grad()
     def step(self) -> EyeFrame:
-        """Captures frame and runs cortex forward pass in under 10ms total."""
+        """Capture one RGB frame; run cortex only when not in capture-only mode."""
         t0 = time.perf_counter()
         raw_frame = self.grab_screen()
+        if self.capture_only:
+            return EyeFrame(
+                raw_frame=raw_frame,
+                surprise_score=0.0,
+                is_stable=False,
+                has_popup=False,
+                hotspots=[],
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
         now = time.time()
 
         # Handle raw frame shape and conversion to (1, 3, 128, 128) in [0, 1]

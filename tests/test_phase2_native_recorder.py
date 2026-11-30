@@ -27,8 +27,44 @@ from avcs.data.native_recorder import (
     ZeroLagWindowsRecorder,
     run_recorder_smoke_test,
     select_capture_backend,
+    minimize_console_for_recording,
+    restore_console_after_recording,
 )
+import avcs.data.native_recorder as native_recorder
 from avcs.runtime.capture_adapter import DisplayGeometry, InteractiveSyntheticCaptureAdapter
+
+
+def test_minimize_terminal_completes_before_recording_frame_delay(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    fake_windll = SimpleNamespace(
+        kernel32=SimpleNamespace(GetConsoleWindow=lambda: 1234),
+        user32=SimpleNamespace(ShowWindow=lambda hwnd, command: calls.append(("show", hwnd, command))),
+    )
+    monkeypatch.setattr(native_recorder.sys, "platform", "win32")
+    monkeypatch.setattr(native_recorder.ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(native_recorder.time, "sleep", lambda delay: calls.append(("settle", delay)))
+
+    hwnd = minimize_console_for_recording()
+    assert hwnd == 1234
+    assert calls == [("show", 1234, 6), ("settle", 0.25)]
+
+    restore_console_after_recording(hwnd)
+    assert calls[-1] == ("show", 1234, 9)
+
+
+def test_minimize_terminal_fails_closed_if_console_handle_missing(monkeypatch):
+    from types import SimpleNamespace
+
+    fake_windll = SimpleNamespace(
+        kernel32=SimpleNamespace(GetConsoleWindow=lambda: 0),
+        user32=SimpleNamespace(ShowWindow=lambda *_: pytest.fail("must not attempt to minimize a null window")),
+    )
+    monkeypatch.setattr(native_recorder.sys, "platform", "win32")
+    monkeypatch.setattr(native_recorder.ctypes, "windll", fake_windll, raising=False)
+    with pytest.raises(RuntimeError, match="recording was not started"):
+        minimize_console_for_recording()
 
 
 def test_ring_buffer_binds_strictly_pre_action_frame_and_monotonic_ns():
@@ -118,7 +154,9 @@ def test_smoke_recorder_exports_clean_lerobot_v3_shards_and_manifest(tmp_path):
     assert manifest["qa_report"]["pass_rate"] == 1.0
 
     reloaded = load_lerobot_v3_shards(out_dir)
-    assert QADoctor.audit_dataset(reloaded)["pass_rate"] == 1.0
+    strict_audit = QADoctor.audit_dataset(reloaded, max_p95_sync_error_ms=5.0)
+    assert strict_audit["pass_rate"] == 1.0
+    assert strict_audit["sync_within_5ms"] is True
 
 
 def test_native_recorder_linux_import_safety_and_backend_fallback(monkeypatch):
@@ -163,10 +201,17 @@ def test_win_key_mapping_and_non_overwriting_shards(tmp_path):
 
 def test_grounding_dataset_ingests_lerobot_v3_mp4_shards(tmp_path):
     """Verifies kaggle.train_vla_gui_actor.GroundingDataset ingests LeRobot v3 parquet+mp4 recordings."""
+    import copy
     import importlib.util
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
 
     rec_dir = tmp_path / "recordings" / "session_a"
-    run_recorder_smoke_test(output_dir=rec_dir, episode_id="ep_train_vla")
+    smoke = run_recorder_smoke_test(output_dir=rec_dir, episode_id="ep_train_vla")
+    bad_episode = copy.deepcopy(smoke["steps"])
+    for step in bad_episode:
+        step.episode_id = "ep_bad_sync"
+        step.frame_present_ns -= 20_000_000
+    save_lerobot_v3_shards([bad_episode], rec_dir, start_file_index=1)
 
     train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
     spec = importlib.util.spec_from_file_location("train_vla_gui_actor", train_path)
@@ -181,6 +226,7 @@ def test_grounding_dataset_ingests_lerobot_v3_mp4_shards(tmp_path):
         allow_synthetic_fallback=False,
     )
     assert len(ds) >= 3
+    assert ds.sync_filtered_episode_count == 1
     sample0 = ds[0]
     assert sample0["image"].shape[0] == 3
     assert "target_action" in sample0 and "target_coord" in sample0
@@ -236,6 +282,89 @@ def test_click_hold_and_typing_burst_preserve_pre_action_onset_sync():
     qa_enforced = QADoctor.validate_episode(stale_asm.steps, max_p95_sync_error_ms=5.0)
     assert qa_enforced["valid"] is False
     assert any("exceeds 5.00ms budget" in msg for msg in qa_enforced["issues"])
+
+
+def test_sync_p95_uses_conservative_nearest_rank_for_short_episodes():
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode
+
+    delays_ms = [2, 2, 3, 3, 4, 8]
+    steps = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="short-tail",
+            step_index=i,
+            video_frame_index=i,
+            frame_present_ns=i * 20_000_000,
+            action_event_ns=i * 20_000_000 + delay * 1_000_000,
+            screen_width=1920,
+            screen_height=1080,
+            action_kind=ACTION_LEFT_CLICK,
+        )
+        for i, delay in enumerate(delays_ms)
+    ]
+
+    report = QADoctor.validate_episode(steps, max_p95_sync_error_ms=5.0)
+    assert report["p95_sync_error_ms"] == 8.0
+    assert report["valid"] is False
+    assert report["sync_within_5ms"] is False
+
+    dataset_report = QADoctor.audit_dataset([steps], max_p95_sync_error_ms=5.0)
+    assert dataset_report["p95_sync_error_ms"] == 8.0
+    assert dataset_report["pass_rate"] == 0.0
+
+
+def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
+    class RepeatingTimestampCapture:
+        def __init__(self):
+            self.calls = 0
+            self.stop_event = None
+            self.rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+
+        def open(self):
+            return self
+
+        def get_geometry(self):
+            return DisplayGeometry(0, 0, 16, 16, 1.0, True)
+
+        def grab_with_timestamp(self, timeout_s=0.0):
+            self.calls += 1
+            if self.calls == 6:
+                self.stop_event.set()
+            seq = 1 if self.calls <= 3 else 2
+            return self.rgb, self.calls * 1_000_000, seq
+
+        def close(self):
+            pass
+
+    capture = RepeatingTimestampCapture()
+    recorder = ZeroLagWindowsRecorder(
+        RecorderConfig(backend="synthetic", target_fps=1000.0),
+        capture_adapter=capture,
+        backend_name="test_wgc",
+        use_os_raw_input=False,
+    )
+    capture.stop_event = recorder._stop_event
+    thread = __import__("threading").Thread(target=recorder._capture_loop)
+    thread.start()
+    thread.join(timeout=1.0)
+
+    assert not thread.is_alive()
+    assert recorder._capture_polls == 6
+    assert recorder._frames_captured == 2
+    assert recorder._duplicate_frame_polls == 4
+    assert recorder.ring_buffer.latest_frame().seq == 2
+
+
+def test_wgc_bgra_conversion_matches_rgb_channel_order():
+    pytest.importorskip("cv2")
+    from avcs.data.native_recorder import _wgc_frame_to_rgb
+
+    rng = np.random.default_rng(19)
+    bgra = rng.integers(0, 256, size=(37, 53, 4), dtype=np.uint8)
+    expected = bgra[:, :, :3][:, :, 2::-1].copy()
+    actual = _wgc_frame_to_rgb(bgra)
+
+    assert np.array_equal(actual, expected)
+    assert actual.flags.c_contiguous
 
 
 

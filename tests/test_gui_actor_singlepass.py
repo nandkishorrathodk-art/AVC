@@ -208,6 +208,8 @@ def test_unified_loss_action_and_spatial_masks_isolate_gradients():
 
 def test_step3_mixed_dry_run_differential_lr_and_masks(tmp_path: Path):
     import importlib.util
+    import io
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
 
     train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
     spec = importlib.util.spec_from_file_location("avcs_kaggle_train_vla_gui_actor", train_path)
@@ -215,11 +217,36 @@ def test_step3_mixed_dry_run_differential_lr_and_masks(tmp_path: Path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    # Verify dataset_source="mixed" ingests verified demos and tags grounding with action_loss_mask=0
-    rec_paths = [
-        str(Path(__file__).resolve().parent.parent / "runs" / "recordings" / d)
-        for d in ("demo_10", "demo_16", "demo_19")
-    ]
+    # Create valid <5ms sync (2.5ms >= 2ms margin) LeRobot v3 Windows demos so strict QA admits them
+    def _mk_png(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 40), rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _mk_ep(ep_id: str, act: int, rgb: tuple[int, int, int]) -> list[LeRobotV3TrajectoryEpisode]:
+        t0 = 100_000_000
+        return [
+            LeRobotV3TrajectoryEpisode(
+                episode_id=ep_id,
+                step_index=0,
+                video_frame_index=0,
+                frame_present_ns=t0,
+                action_event_ns=t0 + 2_500_000,
+                image_bytes=_mk_png(rgb),
+                screen_width=640,
+                screen_height=400,
+                dpi_scale=1.0,
+                task_instruction="Click Save button" if act == 0 else "Press Ctrl+S",
+                action_kind=act,
+                cursor_pre_xy=(0.2, 0.2),
+                target_xy=(0.5, 0.5),
+                pixel_diff_ratio=0.05,
+            )
+        ]
+
+    valid_rec_dir = tmp_path / "valid_mixed_recs"
+    save_lerobot_v3_shards([_mk_ep("ep_m0", 0, (40, 80, 120)), _mk_ep("ep_m1", 6, (80, 40, 120))], valid_rec_dir)
+    rec_paths = [str(valid_rec_dir)]
     ds = mod.GroundingDataset(
         dataset_paths=rec_paths,
         max_samples=200,
@@ -715,7 +742,7 @@ def test_sequential_sqrt_class_weights_and_mouse_move_cap(tmp_path: Path):
             step_index=idx,
             video_frame_index=idx,
             frame_present_ns=t0,
-            action_event_ns=t0 + 1_000_000,
+            action_event_ns=t0 + 2_500_000,  # >=2ms pre-action margin & <=5ms QA budget
             image_bytes=_mk_png(rgb),
             screen_width=640,
             screen_height=400,

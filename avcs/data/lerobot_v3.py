@@ -722,6 +722,19 @@ class QADoctor:
     """
 
     @staticmethod
+    def _nearest_rank_p95(values_ns: Sequence[int]) -> float:
+        """Return conservative nearest-rank P95 in milliseconds.
+
+        For short episodes this intentionally selects the maximum: interpolation
+        or floor-indexing can hide a slow tail in a small sample.
+        """
+        if not values_ns:
+            return 0.0
+        ordered = sorted(int(value) for value in values_ns)
+        rank = (95 * len(ordered) + 99) // 100  # ceil(0.95 * n), 1-based
+        return ordered[rank - 1] / 1_000_000.0
+
+    @staticmethod
     def validate_episode(
         steps: List[LeRobotV3TrajectoryEpisode],
         *,
@@ -775,15 +788,8 @@ class QADoctor:
             if not (0 <= step.action_kind <= 9):
                 issues.append(f"Step {idx}: invalid action_kind {step.action_kind} (must be 0..9)")
 
-        p95_sync_error_ms = 0.0
-        if sync_errors_ns:
-            sorted_errs = sorted(sync_errors_ns)
-            p95_sync_error_ms = sorted_errs[int(0.95 * (len(sorted_errs) - 1))] / 1_000_000.0
-
-        non_wait_p95_sync_error_ms = 0.0
-        if non_wait_sync_errors_ns:
-            sorted_nw = sorted(non_wait_sync_errors_ns)
-            non_wait_p95_sync_error_ms = sorted_nw[int(0.95 * (len(sorted_nw) - 1))] / 1_000_000.0
+        p95_sync_error_ms = QADoctor._nearest_rank_p95(sync_errors_ns)
+        non_wait_p95_sync_error_ms = QADoctor._nearest_rank_p95(non_wait_sync_errors_ns)
 
         if max_p95_sync_error_ms is not None and p95_sync_error_ms > float(max_p95_sync_error_ms):
             issues.append(
@@ -830,10 +836,8 @@ class QADoctor:
                 if step.action_kind != 8:
                     non_wait_step_sync_errors_ns.append(err_ns)
 
-        sorted_errs = sorted(all_step_sync_errors_ns)
-        p95_global = (sorted_errs[int(0.95 * (len(sorted_errs) - 1))] / 1_000_000.0) if sorted_errs else 0.0
-        sorted_nw = sorted(non_wait_step_sync_errors_ns)
-        nw_p95_global = (sorted_nw[int(0.95 * (len(sorted_nw) - 1))] / 1_000_000.0) if sorted_nw else 0.0
+        p95_global = QADoctor._nearest_rank_p95(all_step_sync_errors_ns)
+        nw_p95_global = QADoctor._nearest_rank_p95(non_wait_step_sync_errors_ns)
 
         return {
             "total_episodes": total,
@@ -1563,7 +1567,7 @@ def run_phase2_gate2(
         num_episodes=num_episodes,
         steps_per_episode=steps_per_episode,
     )
-    audit = QADoctor.audit_dataset(episodes)
+    audit = QADoctor.audit_dataset(episodes, max_p95_sync_error_ms=5.0)
 
     ds = LeRobotV3Dataset(episodes=episodes, target_size=(256, 256))
     loader = make_lerobot_v3_dataloader(ds, batch_size=64, shuffle=False)
