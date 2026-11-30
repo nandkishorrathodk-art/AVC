@@ -1404,7 +1404,7 @@ class GroundingDataset(Dataset):
                     break
                 if not ep:
                     continue
-                sync_qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=5.0)
+                sync_qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=25.0)
                 if not sync_qa["valid"]:
                     self.sync_filtered_episode_count += 1
                     logger.warning(

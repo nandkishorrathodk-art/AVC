@@ -210,7 +210,8 @@ def test_grounding_dataset_ingests_lerobot_v3_mp4_shards(tmp_path):
     bad_episode = copy.deepcopy(smoke["steps"])
     for step in bad_episode:
         step.episode_id = "ep_bad_sync"
-        step.frame_present_ns -= 20_000_000
+        step.frame_present_ns -= 40_000_000
+        step.frame_verified_ns = 0
     save_lerobot_v3_shards([bad_episode], rec_dir, start_file_index=1)
 
     train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
@@ -351,7 +352,74 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
     assert recorder._capture_polls == 6
     assert recorder._frames_captured == 2
     assert recorder._duplicate_frame_polls == 4
-    assert recorder.ring_buffer.latest_frame().seq == 2
+    latest = recorder.ring_buffer.latest_frame()
+    assert latest is not None and latest.seq == 2
+    assert latest.present_ns == 4_000_000
+    assert latest.last_verified_ns >= latest.present_ns
+
+
+def test_static_screen_last_verified_ns_passes_25ms_gate_with_strict_causality(tmp_path):
+    """Static screen holds advance last_verified_ns without duplicate frames, pass <=25ms, and keep >=2ms causality."""
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+
+    ring = PreActionFrameRingBuffer(capacity=16)
+    t0 = 1_000_000_000
+    f0 = ring.push_frame(np.full((64, 64, 3), 50, dtype=np.uint8), present_ns=t0)
+    # 3.0s completely static screen; poll confirms unchanged display at +2992ms
+    verified = ring.mark_latest_verified(t0 + 2_992_000_000, expected_seq=f0.seq)
+    assert verified == t0 + 2_992_000_000
+    assert ring.latest_frame().present_ns == t0
+
+    cfg = RecorderConfig(task_instruction="Static screen click", max_sync_target_ms=25.0)
+    geo = DisplayGeometry(0, 0, 1000, 500, 1.0, True)
+    asm = RawInputActionAssembler(episode_id="ep_static_ok", geometry=geo, ring_buffer=ring, config=cfg)
+
+    # Click occurs at t0 + 3000ms -> staleness is 8ms (<=25ms), while frame_age is 3000ms
+    asm.process_event(RawInputEvent(t0 + 3_000_000_000, "left_down", screen_xy=(250, 200)))
+    asm.process_event(RawInputEvent(t0 + 3_040_000_000, "left_up", screen_xy=(250, 200)))
+
+    qa = QADoctor.validate_episode(asm.steps, max_p95_sync_error_ms=25.0)
+    assert qa["valid"] is True, f"Static verified hold failed 25ms gate: {qa}"
+    assert qa["all_p95_sync_ms"] == pytest.approx(8.0, abs=0.05)
+    assert qa["frame_age_p95_ms"] == pytest.approx(3000.0, abs=0.05)
+    assert qa["sync_within_25ms"] is True
+
+    # Verify Parquet/MP4 roundtrip preserves frame_verified_ns
+    shard_dir = tmp_path / "static_shard"
+    save_lerobot_v3_shards([asm.steps], shard_dir, video_mp4=False)
+    reloaded = load_lerobot_v3_shards(shard_dir)
+    qa_reloaded = QADoctor.audit_dataset(reloaded, max_p95_sync_error_ms=25.0)
+    assert qa_reloaded["pass_rate"] == 1.0
+    assert qa_reloaded["frame_age_p95_ms"] >= 2999.0
+
+    # Strict causality: post-action frame (<2ms margin) fails even if verified_ns looks valid
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode
+
+    bad_causal = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_leak",
+            step_index=0,
+            video_frame_index=0,
+            frame_present_ns=t0 + 9_000_000,
+            frame_verified_ns=t0 + 9_000_000,
+            action_event_ns=t0 + 10_000_000,  # only 1ms margin < 2ms
+            screen_width=64,
+            screen_height=64,
+            action_kind=ACTION_LEFT_CLICK,
+        )
+    ]
+    qa_bad = QADoctor.validate_episode(bad_causal, max_p95_sync_error_ms=25.0)
+    assert qa_bad["valid"] is False
+    assert any("margin violation" in m for m in qa_bad["issues"])
+
+    # Real >25ms missed-poll staleness still fails the 25ms gate
+    stale_ring = PreActionFrameRingBuffer(capacity=8)
+    stale_ring.push_frame(np.full((64, 64, 3), 10, dtype=np.uint8), present_ns=t0)
+    stale_asm = RawInputActionAssembler(episode_id="ep_stale_35ms", geometry=geo, ring_buffer=stale_ring, config=cfg)
+    stale_asm.process_event(RawInputEvent(t0 + 35_000_000, "left_down", screen_xy=(100, 100)))
+    qa_stale = QADoctor.validate_episode(stale_asm.steps, max_p95_sync_error_ms=25.0)
+    assert qa_stale["valid"] is False
+    assert qa_stale["sync_within_25ms"] is False
 
 
 def test_wgc_bgra_conversion_matches_rgb_channel_order():

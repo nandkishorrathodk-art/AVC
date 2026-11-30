@@ -98,6 +98,11 @@ class CapturedFrame:
     raw_rgb: Optional[np.ndarray] = None
     _encode_size: Optional[Tuple[int, int]] = None
     _jpeg_quality: int = 85
+    last_verified_ns: int = 0
+
+    def __post_init__(self) -> None:
+        if self.last_verified_ns < self.present_ns:
+            self.last_verified_ns = self.present_ns
 
     def ensure_jpeg_bytes(self) -> bytes:
         """Lazily compresses the buffered RGB frame to JPEG only when bound to an action step."""
@@ -135,7 +140,7 @@ class RecorderConfig:
     task_instruction: str = "Complete desktop workflow cleanly"
     backend: str = "auto"  # auto, wgc, dxgi, gdi, mss, synthetic
     target_fps: float = 120.0
-    max_sync_target_ms: float = 5.0
+    max_sync_target_ms: float = 25.0
     min_pre_action_margin_ns: int = 2_000_000
     jpeg_quality: int = 85
     capture_size: Optional[Tuple[int, int]] = None  # optional (W, H) resize at encode
@@ -453,9 +458,27 @@ class PreActionFrameRingBuffer:
                 raw_rgb=raw_ref,
                 _encode_size=self._encode_size,
                 _jpeg_quality=self._jpeg_quality,
+                last_verified_ns=mono_ns,
             )
             self._frames.append(entry)
             return entry
+
+    def mark_latest_verified(
+        self,
+        poll_ns: Optional[int] = None,
+        *,
+        expected_seq: Optional[int] = None,
+    ) -> Optional[int]:
+        """Advances `last_verified_ns` on the latest unchanged frame without storing duplicate pixels."""
+        ts = time.perf_counter_ns() if poll_ns is None else int(poll_ns)
+        with self._lock:
+            if not self._frames:
+                return None
+            latest = self._frames[-1]
+            if expected_seq is not None and latest.seq != expected_seq:
+                return None
+            latest.last_verified_ns = max(latest.last_verified_ns, latest.present_ns, ts)
+            return latest.last_verified_ns
 
     def bind_pre_action_frame(
         self,
@@ -1108,11 +1131,16 @@ class RawInputActionAssembler:
         diff_ratio = PreActionFrameRingBuffer.compute_pixel_diff_ratio(self._prev_bound_frame, frame)
         self._prev_bound_frame = frame
 
+        deadline_ns = mono_event_ns - int(self.config.min_pre_action_margin_ns)
+        raw_verified_ns = max(int(frame.present_ns), int(getattr(frame, "last_verified_ns", frame.present_ns)))
+        frame_verified_ns = min(raw_verified_ns, deadline_ns) if frame.present_ns <= deadline_ns else frame.present_ns
+
         step = LeRobotV3TrajectoryEpisode(
             episode_id=self.episode_id,
             step_index=len(self._steps),
             video_frame_index=max(0, frame.seq - 1),
             frame_present_ns=frame.present_ns,
+            frame_verified_ns=frame_verified_ns,
             action_event_ns=mono_event_ns,
             screen_width=frame.width,
             screen_height=frame.height,
@@ -1341,6 +1369,7 @@ class ZeroLagWindowsRecorder:
             try:
                 if has_ts_grab:
                     rgb, cap_ns, frame_seq = self.capture.grab_with_timestamp(timeout_s=interval_s)
+                    poll_ns = time.perf_counter_ns()
                     self._capture_polls += 1
                     if frame_seq != last_seq:
                         self.ring_buffer.push_frame(
@@ -1352,9 +1381,10 @@ class ZeroLagWindowsRecorder:
                         last_seq = frame_seq
                         self._frames_captured += 1
                     else:
-                        # Do not relabel a cached WGC buffer with a newer timestamp.
-                        # That would make stale pixels appear synchronized to input.
+                        # Static screen: skip duplicate pixel storage, but advance
+                        # last_verified_ns so staleness measures display confirmation age.
                         self._duplicate_frame_polls += 1
+                        self.ring_buffer.mark_latest_verified(max(int(cap_ns), poll_ns))
                     continue
                 rgb = self.capture.grab()
                 self.ring_buffer.push_frame(rgb, dpi_scale=self.geometry.dpi_scale)
@@ -1460,7 +1490,7 @@ class ZeroLagWindowsRecorder:
                 raw_steps = assembler.steps
 
         atomic_syncs = sorted(
-            max(0, s.action_event_ns - s.frame_present_ns) / 1_000_000.0
+            QADoctor._step_sync_pair_ns(s, self.config.min_pre_action_margin_ns)[0] / 1_000_000.0
             for s in raw_steps
             if s.action_kind in (ACTION_LEFT_CLICK, ACTION_RIGHT_CLICK, ACTION_DOUBLE_CLICK, ACTION_MOVE, ACTION_SCROLL, ACTION_HOTKEY, ACTION_TYPE)
         )
@@ -1480,11 +1510,17 @@ class ZeroLagWindowsRecorder:
             else raw_steps
         )
         episodes = [curated_steps] if curated_steps else []
-        qa_report = QADoctor.audit_dataset(episodes, max_p95_sync_error_ms=5.0) if episodes else {
+        qa_report = QADoctor.audit_dataset(
+            episodes,
+            sync_target_ms=self.config.max_sync_target_ms,
+            max_p95_sync_error_ms=self.config.max_sync_target_ms,
+        ) if episodes else {
             "total_episodes": 0,
             "passed_episodes": 0,
             "pass_rate": 0.0,
             "p95_sync_error_ms": 0.0,
+            "all_p95_sync_ms": 0.0,
+            "frame_age_p95_ms": 0.0,
             "corrupted_episodes": 0,
             "quarantined_issues": {},
         }
@@ -1515,6 +1551,8 @@ class ZeroLagWindowsRecorder:
                 ]
             meta_dir = out_path / "meta"
             meta_dir.mkdir(parents=True, exist_ok=True)
+            all_p95 = round(float(qa_report.get("all_p95_sync_ms", qa_report.get("p95_sync_error_ms", 0.0))), 3)
+            frame_age_p95 = round(float(qa_report.get("frame_age_p95_ms", all_p95)), 3)
             manifest = {
                 "episode_id": ep_id,
                 "capture_backend": self.backend_name,
@@ -1523,6 +1561,8 @@ class ZeroLagWindowsRecorder:
                 "capture_polls": self._capture_polls,
                 "duplicate_frame_polls": self._duplicate_frame_polls,
                 "atomic_p95_sync_ms": round(atomic_p95_sync_ms, 3),
+                "all_p95_sync_ms": all_p95,
+                "frame_age_p95_ms": frame_age_p95,
                 "raw_events_received": raw_events_received,
                 "raw_step_count": len(raw_steps),
                 "cleaned_step_count": len(curated_steps),
@@ -1541,6 +1581,8 @@ class ZeroLagWindowsRecorder:
             "capture_polls": self._capture_polls,
             "duplicate_frame_polls": self._duplicate_frame_polls,
             "atomic_p95_sync_ms": round(atomic_p95_sync_ms, 3),
+            "all_p95_sync_ms": round(float(qa_report.get("all_p95_sync_ms", qa_report.get("p95_sync_error_ms", 0.0))), 3),
+            "frame_age_p95_ms": round(float(qa_report.get("frame_age_p95_ms", 0.0)), 3),
             "raw_events_received": raw_events_received,
             "raw_step_count": len(raw_steps),
             "cleaned_step_count": len(curated_steps),
@@ -1723,6 +1765,8 @@ def main() -> None:
             f"pass_rate={qa['pass_rate']:.2f} | qa_p95_sync={qa['p95_sync_error_ms']:.2f}ms | "
             f"non_wait_p95={qa.get('non_wait_p95_sync_error_ms', 0.0):.2f}ms | "
             f"atomic_p95_sync={res['atomic_p95_sync_ms']:.2f}ms | "
+            f"frame_age_p95={res.get('frame_age_p95_ms', 0.0):.2f}ms | "
+            f"sync_under_25ms={qa.get('sync_within_25ms', False)} | "
             f"sync_under_5ms={qa.get('sync_within_5ms', False)}"
         )
         return

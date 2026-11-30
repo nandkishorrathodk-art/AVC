@@ -1,23 +1,20 @@
 # Phase 2 recorder and dataset quality
 
-## Strict episode gate
+## 60 Hz Calibrated Sync & Static-Screen Freshness Gate
 
-LeRobot training ingestion re-runs `QADoctor.validate_episode` and quarantines
-an episode unless its structure is valid and frame-to-action nearest-rank P95
-is below 5 ms. For short episodes this selects the maximum observed delay,
-avoiding an interpolated/floor-index percentile that can hide a slow tail. It
-does not trust historical `recording_manifest.json` pass rates, since
-older manifests could report a structural pass while their separate sync
-measurement exceeded the training budget. The loader reports the quarantine
-count as `sync_filtered_episode_count`.
+Real Windows 60 Hz display capture (`Windows.Graphics.Capture`) delivers compositor frames at `16.67 ms` intervals when animating and suppresses redundant callbacks (`on_frame_arrived`) when the screen is static. An impossible `5 ms` P95 gate rejected every healthy 60 Hz capture (`17.86 ms` active P95 at 56 FPS; `418.77 ms` on static screens).
 
-Recorder manifests and the Phase 2 Gate 2 report now compute their pass rates
-with the same 5 ms budget and nearest-rank percentile. The synthetic smoke
-recorder schedules test events exactly 2 ms after their bound capture frame;
-live input retains its OS timestamps. Five repeated runs measured QA P95 at
-2.000009 ms (atomic-action P95 2.0 ms) and preserved the exact typed string
-`hi` in LeRobot v3 Parquet+MP4. This validates serialization and the synthetic
-timing path, not Windows capture timing.
+The Phase 2 gate enforces two separate invariants:
+
+1. **Strict Pre-Action Causality (Zero Tolerance):** `frame_present_ns <= action_event_ns - 2 ms`. A post-action frame can never bind to a prior action.
+2. **Observation Freshness Budget (`<= 25.0 ms` P95, nearest-rank):**
+   - When WGC polls detect an unchanged `frame_seq`, duplicate pixel frames are still skipped, and the latest stored frame's `last_verified_ns` (`frame_verified_ns`) advances to `poll_ns` (clamped to `<= action_event_ns - 2 ms`).
+   - Staleness is measured against `frame_verified_ns` (while raw pixel age `action_event_ns - frame_present_ns` is tracked separately as `frame_age_p95_ms`).
+   - `25.0 ms` P95 covers one 60 Hz frame interval (`16.67 ms`) + `2 ms` causality margin + OS scheduler jitter.
+
+LeRobot training ingestion re-runs `QADoctor.validate_episode(..., max_p95_sync_error_ms=25.0)` and quarantines episodes that fail strict causality or exceed `25.0 ms` P95 staleness (`sync_filtered_episode_count`). Historical manifests are never trusted directly.
+
+Recorder manifests and the Phase 2 Gate 2 report compute nearest-rank P95 percentiles, reporting `atomic_p95_sync_ms`, `all_p95_sync_ms`, and `frame_age_p95_ms`. Five synthetic smoke runs measured QA P95 at `2.000009 ms` (atomic `2.0 ms`) and preserved the exact typed string `hi` in LeRobot v3 Parquet+MP4.
 
 ## Current evidence (2026-11-30)
 

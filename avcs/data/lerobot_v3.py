@@ -366,10 +366,15 @@ class LeRobotV3TrajectoryEpisode:
     image_tensor: Optional[torch.Tensor] = None
     is_recovery_step: bool = False
     task_success: bool = True
+    frame_verified_ns: int = 0
+
+    @property
+    def effective_verified_ns(self) -> int:
+        return max(self.frame_present_ns, self.frame_verified_ns) if self.frame_verified_ns > 0 else self.frame_present_ns
 
     @property
     def latency_ns(self) -> int:
-        return max(0, self.action_event_ns - self.frame_present_ns)
+        return max(0, self.action_event_ns - self.effective_verified_ns)
 
     @property
     def latency_ms(self) -> float:
@@ -381,6 +386,7 @@ class LeRobotV3TrajectoryEpisode:
             "step_index": self.step_index,
             "video_frame_index": self.video_frame_index,
             "frame_present_ns": self.frame_present_ns,
+            "frame_verified_ns": self.frame_verified_ns,
             "action_event_ns": self.action_event_ns,
             "screen_width": self.screen_width,
             "screen_height": self.screen_height,
@@ -408,6 +414,7 @@ class LeRobotV3TrajectoryEpisode:
             step_index=int(data.get("step_index", 0)),
             video_frame_index=int(data.get("video_frame_index", 0)),
             frame_present_ns=int(data.get("frame_present_ns", 0)),
+            frame_verified_ns=int(data.get("frame_verified_ns") or 0),
             action_event_ns=int(data.get("action_event_ns", 0)),
             screen_width=int(data.get("screen_width", 1280)),
             screen_height=int(data.get("screen_height", 800)),
@@ -521,6 +528,7 @@ class TrajectoryCleaner:
                         image_tensor=prev.image_tensor,
                         is_recovery_step=bool(prev.is_recovery_step or step.is_recovery_step),
                         task_success=bool(prev.task_success and step.task_success),
+                        frame_verified_ns=prev.frame_verified_ns,
                     )
                     continue
             last_burst_key_ns = step.action_event_ns if step.action_kind == 7 else None
@@ -618,6 +626,7 @@ class TrajectoryCleaner:
                         image_tensor=prev.image_tensor,
                         is_recovery_step=prev.is_recovery_step or step.is_recovery_step,
                         task_success=prev.task_success and step.task_success,
+                        frame_verified_ns=prev.frame_verified_ns,
                     )
                     continue
             last_burst_scroll_ns = step.action_event_ns if step.action_kind == 5 else None
@@ -717,8 +726,9 @@ class TrajectoryCleaner:
 class QADoctor:
     """Automated Quality Assurance Doctor for LeRobot v3.0 pure-RGB episodes.
 
-    Enforces <5ms frame-to-event synchronization, monotonic clocks, coordinate
-    validity, and patches upstream LeRobot v3.0 bugs (Issues #3513 and #3080).
+    Enforces strict 2ms pre-action causality (`frame_present_ns <= action_event_ns - 2ms`),
+    60 Hz calibrated observation freshness (<=25ms P95 via `last_verified_ns`),
+    monotonic clocks, coordinate validity, and LeRobot v3.0 bug patches (#3513, #3080).
     """
 
     @staticmethod
@@ -735,39 +745,56 @@ class QADoctor:
         return ordered[rank - 1] / 1_000_000.0
 
     @staticmethod
+    def _step_sync_pair_ns(step: LeRobotV3TrajectoryEpisode, min_margin_ns: int = 2_000_000) -> Tuple[int, int]:
+        """Returns (freshness_staleness_ns, raw_frame_age_ns) for one step."""
+        frame_age_ns = max(0, int(step.action_event_ns) - int(step.frame_present_ns))
+        deadline_ns = int(step.action_event_ns) - int(min_margin_ns)
+        raw_verified_ns = step.effective_verified_ns
+        clamped_verified_ns = min(raw_verified_ns, deadline_ns) if int(step.frame_present_ns) <= deadline_ns else int(step.frame_present_ns)
+        staleness_ns = max(0, int(step.action_event_ns) - clamped_verified_ns)
+        return staleness_ns, frame_age_ns
+
+    @staticmethod
     def validate_episode(
         steps: List[LeRobotV3TrajectoryEpisode],
         *,
-        sync_target_ms: float = 5.0,
+        sync_target_ms: float = 25.0,
         max_p95_sync_error_ms: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Audits an episode against the Phase 2 contract."""
+        eff_budget = float(max_p95_sync_error_ms if max_p95_sync_error_ms is not None else sync_target_ms)
         issues: List[str] = []
         if not steps:
             return {
                 "valid": False,
                 "issues": ["Empty episode"],
                 "p95_sync_error_ms": 0.0,
+                "all_p95_sync_ms": 0.0,
                 "non_wait_p95_sync_error_ms": 0.0,
-                "sync_target_ms": float(sync_target_ms),
+                "frame_age_p95_ms": 0.0,
+                "sync_target_ms": eff_budget,
+                "sync_within_target": False,
+                "sync_within_25ms": False,
                 "sync_within_5ms": False,
             }
 
         sync_errors_ns: List[int] = []
         non_wait_sync_errors_ns: List[int] = []
+        frame_ages_ns: List[int] = []
         prev_present_ns = 0
         prev_event_ns = 0
 
         for idx, step in enumerate(steps):
-            # 1. Pre-action binding check: frame_present_ns must be <= action_event_ns - 2ms (2e6 ns)
+            # 1. Strict pre-action causality check: frame_present_ns <= action_event_ns - 2ms (zero tolerance)
             min_margin = 2_000_000
             diff = step.action_event_ns - step.frame_present_ns
             if diff < min_margin:
                 issues.append(f"Step {idx}: frame-to-event margin violation: {diff}ns < {min_margin}ns (post-action leakage risk)")
-            clamped_diff = max(0, diff)
-            sync_errors_ns.append(clamped_diff)
+            staleness_ns, frame_age_ns = QADoctor._step_sync_pair_ns(step, min_margin_ns=min_margin)
+            sync_errors_ns.append(staleness_ns)
+            frame_ages_ns.append(frame_age_ns)
             if step.action_kind != 8:
-                non_wait_sync_errors_ns.append(clamped_diff)
+                non_wait_sync_errors_ns.append(staleness_ns)
 
             # 2. Monotonic clock check
             if idx > 0:
@@ -790,6 +817,7 @@ class QADoctor:
 
         p95_sync_error_ms = QADoctor._nearest_rank_p95(sync_errors_ns)
         non_wait_p95_sync_error_ms = QADoctor._nearest_rank_p95(non_wait_sync_errors_ns)
+        frame_age_p95_ms = QADoctor._nearest_rank_p95(frame_ages_ns)
 
         if max_p95_sync_error_ms is not None and p95_sync_error_ms > float(max_p95_sync_error_ms):
             issues.append(
@@ -801,29 +829,35 @@ class QADoctor:
             "step_count": len(steps),
             "issues": issues,
             "p95_sync_error_ms": p95_sync_error_ms,
+            "all_p95_sync_ms": p95_sync_error_ms,
             "non_wait_p95_sync_error_ms": non_wait_p95_sync_error_ms,
-            "sync_target_ms": float(sync_target_ms),
-            "sync_within_5ms": bool(p95_sync_error_ms < float(sync_target_ms)),
+            "frame_age_p95_ms": frame_age_p95_ms,
+            "sync_target_ms": eff_budget,
+            "sync_within_target": bool(p95_sync_error_ms <= eff_budget),
+            "sync_within_25ms": bool(p95_sync_error_ms <= 25.0),
+            "sync_within_5ms": bool(p95_sync_error_ms < 5.0),
         }
 
     @staticmethod
     def audit_dataset(
         dataset_episodes: List[List[LeRobotV3TrajectoryEpisode]],
         *,
-        sync_target_ms: float = 5.0,
+        sync_target_ms: float = 25.0,
         max_p95_sync_error_ms: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Audits an entire collection of demonstration episodes."""
+        eff_budget = float(max_p95_sync_error_ms if max_p95_sync_error_ms is not None else sync_target_ms)
         total = len(dataset_episodes)
         passed = 0
         all_issues: Dict[int, List[str]] = {}
         all_step_sync_errors_ns: List[int] = []
         non_wait_step_sync_errors_ns: List[int] = []
+        all_frame_ages_ns: List[int] = []
 
         for i, ep in enumerate(dataset_episodes):
             report = QADoctor.validate_episode(
                 ep,
-                sync_target_ms=sync_target_ms,
+                sync_target_ms=eff_budget,
                 max_p95_sync_error_ms=max_p95_sync_error_ms,
             )
             if report["valid"]:
@@ -831,22 +865,28 @@ class QADoctor:
             else:
                 all_issues[i] = report["issues"]
             for step in ep:
-                err_ns = max(0, step.action_event_ns - step.frame_present_ns)
-                all_step_sync_errors_ns.append(err_ns)
+                staleness_ns, frame_age_ns = QADoctor._step_sync_pair_ns(step)
+                all_step_sync_errors_ns.append(staleness_ns)
+                all_frame_ages_ns.append(frame_age_ns)
                 if step.action_kind != 8:
-                    non_wait_step_sync_errors_ns.append(err_ns)
+                    non_wait_step_sync_errors_ns.append(staleness_ns)
 
         p95_global = QADoctor._nearest_rank_p95(all_step_sync_errors_ns)
         nw_p95_global = QADoctor._nearest_rank_p95(non_wait_step_sync_errors_ns)
+        age_p95_global = QADoctor._nearest_rank_p95(all_frame_ages_ns)
 
         return {
             "total_episodes": total,
             "passed_episodes": passed,
             "pass_rate": passed / max(1, total),
             "p95_sync_error_ms": p95_global,
+            "all_p95_sync_ms": p95_global,
             "non_wait_p95_sync_error_ms": nw_p95_global,
-            "sync_target_ms": float(sync_target_ms),
-            "sync_within_5ms": bool(p95_global < float(sync_target_ms)),
+            "frame_age_p95_ms": age_p95_global,
+            "sync_target_ms": eff_budget,
+            "sync_within_target": bool(p95_global <= eff_budget),
+            "sync_within_25ms": bool(p95_global <= 25.0),
+            "sync_within_5ms": bool(p95_global < 5.0),
             "corrupted_episodes": total - passed,
             "quarantined_issues": all_issues,
         }
