@@ -190,7 +190,7 @@ class LocalVLAPerception:
         eye: Optional[object] = None,
         source: str = "screen",
         peak_floor: float = 0.75,
-        default_confidence: float = 0.85,
+        default_confidence: float = 0.0,
         session_id: str = "voice-vla",
     ) -> None:
         self._frame_source = frame_source

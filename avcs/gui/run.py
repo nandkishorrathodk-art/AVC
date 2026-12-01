@@ -35,7 +35,7 @@ def _validate_llm_endpoint(endpoint: str | None) -> str | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="avcs.gui.run")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=12000)
     ap.add_argument("--source", default="demo",
                     choices=["demo", "desktop", "synthetic", "screen"],

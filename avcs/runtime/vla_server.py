@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -96,14 +97,23 @@ class ActRequest(BaseModel):
 
 
 class ActResponse(BaseModel):
-    action: str = Field("left_click", description="Predicted action kind")
+    action: str = Field("wait", description="Predicted action kind")
     coordinate: Optional[List[int]] = Field(None, description="Predicted (x, y) screen coordinates")
+    end_coordinate: Optional[List[int]] = Field(None, description="Predicted drag end coordinates")
+    keys: Optional[List[str]] = Field(None, description="Predicted hotkey/key sequence")
+    text_payload: Optional[str] = Field(None, description="Predicted text payload for type_text")
+    scroll_delta: Optional[List[int]] = Field(None, description="Predicted continuous scroll delta")
+    peak_probability: Optional[float] = Field(None, description="Calibrated spatial peak confidence")
+    authorized: Optional[bool] = Field(None, description="Whether prediction met confidence floor")
     raw_response: str = Field("", description="Raw model generation or assistant prefill output")
     latency_ms: float = Field(..., description="Server model execution latency in milliseconds")
     decode_ms: float = Field(0.0, description="Image decompression latency in milliseconds")
     queue_ms: float = Field(0.0, description="Pipeline queuing latency in milliseconds")
     total_server_ms: float = Field(0.0, description="Total server-side processing latency")
     seq: Optional[Union[int, str]] = Field(None, description="Echoed sequence or correlation ID")
+
+
+_cuda_graph_lock = threading.Lock()
 
 
 def set_inference_handler(handler: Optional[Callable[..., Dict[str, Any]]]) -> None:
@@ -243,21 +253,32 @@ def run_inference_with_prefill(
                 arr = arr[:, :, :3]
             # Expect (H, W, 3) uint8 -> (1, 3, H, W) float32 in [0, 1]
             img_t = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-            static_img = getattr(_cuda_graph_runner, "static_image", None)
-            if isinstance(static_img, torch.Tensor):
-                if img_t.shape[-2:] != static_img.shape[-2:]:
-                    img_t = F.interpolate(img_t, size=static_img.shape[-2:], mode="bilinear", align_corners=False)
-                img_t = img_t.to(device=static_img.device, dtype=static_img.dtype)
-            if callable(_cuda_graph_runner):
-                out = _cuda_graph_runner(image=img_t, goals=[instruction])
-            else:
-                out = _cuda_graph_runner.replay(image_tensor=img_t)
+            with _cuda_graph_lock:
+                static_img = getattr(_cuda_graph_runner, "static_image", None)
+                if isinstance(static_img, torch.Tensor):
+                    if img_t.shape[-2:] != static_img.shape[-2:]:
+                        img_t = F.interpolate(img_t, size=static_img.shape[-2:], mode="bilinear", align_corners=False)
+                    img_t = img_t.to(device=static_img.device, dtype=static_img.dtype)
+                if callable(_cuda_graph_runner):
+                    out = _cuda_graph_runner(image=img_t, goals=[instruction])
+                else:
+                    out = _cuda_graph_runner.replay(image_tensor=img_t)
             latency_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Extract predicted coordinates and action
+            # Extract predicted coordinates and action with NaN/Inf guard + edge clamp (C-015)
             coords_norm = out.subpixel_coords[0].detach().cpu().numpy()
-            pred_x = int(round(float(coords_norm[0]) * canvas_w))
-            pred_y = int(round(float(coords_norm[1]) * canvas_h))
+            if not (math.isfinite(float(coords_norm[0])) and math.isfinite(float(coords_norm[1]))):
+                return {
+                    "action": "wait",
+                    "coordinate": None,
+                    "authorized": False,
+                    "raw_response": '{"action": "wait", "coordinate": null}',
+                    "latency_ms": round(latency_ms, 2),
+                }
+            nx_g = max(0.0, min(1.0, float(coords_norm[0])))
+            ny_g = max(0.0, min(1.0, float(coords_norm[1])))
+            pred_x = min(int(round(nx_g * canvas_w)), max(0, canvas_w - 1))
+            pred_y = min(int(round(ny_g * canvas_h)), max(0, canvas_h - 1))
             pred_action = (
                 out.action_name[0]
                 if getattr(out, "action_name", None)
@@ -352,18 +373,14 @@ def run_inference_with_prefill(
         except Exception as exc:
             logger.error(f"Model generation error: {exc}")
 
-    # 4. Deterministic Fallback if model weights not present on disk
+    # 4. Fail closed to WAIT if no model weights or inference handler succeeded (C-022)
     latency_ms = max(0.01, (time.perf_counter() - t0) * 1000.0)
-    fallback_coord = [canvas_w // 2, canvas_h // 2]
-    # Check if instruction has specific cues (e.g. taskbar, bottom search)
-    if "taskbar" in instruction.lower() or "bottom" in instruction.lower() or "search" in instruction.lower():
-        fallback_coord = [int(canvas_w * 0.27), int(canvas_h * 0.98)]
-
-    raw_response = f'{prefill}{fallback_coord[0]}, {fallback_coord[1]}]}}'
     return {
-        "action": action_type,
-        "coordinate": fallback_coord,
-        "raw_response": raw_response,
+        "action": "wait",
+        "coordinate": None,
+        "authorized": False,
+        "peak_probability": 0.0,
+        "raw_response": '{"action": "wait", "coordinate": null}',
         "latency_ms": round(latency_ms, 2),
     }
 
@@ -455,8 +472,14 @@ async def http_act(req: ActRequest) -> ActResponse:
     total_ms = (time.perf_counter() - t0) * 1000.0
 
     return ActResponse(
-        action=res.get("action", "left_click"),
+        action=res.get("action", "wait"),
         coordinate=res.get("coordinate"),
+        end_coordinate=res.get("end_coordinate"),
+        keys=res.get("keys"),
+        text_payload=res.get("text_payload", res.get("type_text_payload", res.get("text"))),
+        scroll_delta=res.get("scroll_delta"),
+        peak_probability=res.get("peak_probability"),
+        authorized=res.get("authorized"),
         raw_response=res.get("raw_response", ""),
         latency_ms=inference_ms,
         decode_ms=round(decode_ms, 2),
@@ -675,4 +698,4 @@ async def websocket_act(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("avcs.runtime.vla_server:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("avcs.runtime.vla_server:app", host="127.0.0.1", port=8000, reload=False)

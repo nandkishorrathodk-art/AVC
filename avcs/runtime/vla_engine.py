@@ -81,7 +81,7 @@ class FastVLAInferenceEngine:
         coord_strategy: Optional[str] = None,
         temperature: float = 0.05,
         min_peak_probability: float = 0.75,
-        fail_closed_wait: bool = False,
+        fail_closed_wait: bool = True,
         model_backend: str = "auto",
         scroll_head_trained: bool = False,
         flow_drag_trained: bool = False,
@@ -265,7 +265,12 @@ class FastVLAInferenceEngine:
             ckpt_file = Path(checkpoint_path)
             if not ckpt_file.is_file():
                 raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-            loaded_raw = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+            try:
+                loaded_raw = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+            except Exception as safe_exc:
+                raise RuntimeError(
+                    f"Checkpoint {ckpt_file} rejected by safe weights_only=True loader: {safe_exc}"
+                ) from safe_exc
             if not isinstance(loaded_raw, dict):
                 raise ValueError(f"Invalid checkpoint payload in {ckpt_file}: expected dict, got {type(loaded_raw).__name__}")
             ckpt_blob = loaded_raw
@@ -659,17 +664,20 @@ class FastVLAInferenceEngine:
         eff_w = int(canvas_w) if canvas_w is not None else (int(in_w) if is_singlepass else 1280)
         eff_h = int(canvas_h) if canvas_h is not None else (int(in_h) if is_singlepass else 800)
 
-        # Coordinates normalized [0, 1] mapped to canvas pixels
+        # Coordinates normalized [0, 1] mapped to canvas pixels; never fabricate a center click when missing (C-022)
         if target_coords is not None:
             norm_xy = target_coords[0].detach().cpu().float().numpy().tolist()
             nx = float(np.clip(norm_xy[0], 0.0, 1.0)) if math.isfinite(norm_xy[0]) else 0.5
             ny = float(np.clip(norm_xy[1], 0.0, 1.0)) if math.isfinite(norm_xy[1]) else 0.5
             pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
             pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
-            coord = [pixel_x, pixel_y]
+            coord: Optional[List[int]] = [pixel_x, pixel_y]
         else:
             nx, ny = 0.5, 0.5
-            coord = [eff_w // 2, eff_h // 2]
+            coord = None
+            if act_name in point_ops:
+                act_name = "wait"
+                authorized = False
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         raw_sd = out.get("scroll_delta") if isinstance(out, dict) else getattr(out, "scroll_delta", None)
@@ -708,7 +716,11 @@ class FastVLAInferenceEngine:
             with self._memory_lock:
                 self._session_cursors[session_id] = (act_idx_cur, (nx, ny))
 
-        raw_response = f'{{"action": "{act_name}", "coordinate": [{coord[0]}, {coord[1]}]}}'
+        raw_response = (
+            f'{{"action": "{act_name}", "coordinate": [{coord[0]}, {coord[1]}]}}'
+            if coord is not None
+            else f'{{"action": "{act_name}", "coordinate": null}}'
+        )
         grid_hw_out = out.get("grid_hw") if isinstance(out, dict) else (gh, gw)
         if isinstance(out, dict) and out.get("visual_token_count") is not None:
             tok_cnt = int(out["visual_token_count"])
@@ -717,6 +729,7 @@ class FastVLAInferenceEngine:
         else:
             tok_cnt = int(self.target_token_budget if self.enable_token_pruning else gh * gw)
 
+        text_payload_val = out.get("type_text_payload") if isinstance(out, dict) else None
         res = {
             "action": act_name,
             "coordinate": coord,
@@ -730,7 +743,9 @@ class FastVLAInferenceEngine:
             "model_backend": self.model_backend,
             "max_pixels": self.max_pixels,
             "generate_calls": int(out.get("generate_calls", 0)) if isinstance(out, dict) else 0,
-            "text_payload": out.get("type_text_payload") if isinstance(out, dict) else None,
+            "text_payload": text_payload_val,
+            "type_text_payload": text_payload_val,
+            "text": text_payload_val,
             "type_text_status": out.get("type_text_status") if isinstance(out, dict) else "unavailable",
             "type_text_decoder_calls": out.get("type_text_decoder_calls", 0) if isinstance(out, dict) else 0,
             "scroll_delta": scroll_delta_val,
@@ -753,19 +768,22 @@ class FastVLAInferenceEngine:
             self._session_cursors.pop(session_id, None)
 
 
-# Global singleton instance
+# Global singleton instance + creation lock (C-023)
 _GLOBAL_FAST_ENGINE: Optional[FastVLAInferenceEngine] = None
+_GLOBAL_FAST_ENGINE_LOCK = threading.Lock()
 
 
 def get_default_fast_engine() -> FastVLAInferenceEngine:
     """Returns or lazily initializes the global fast VLA inference engine."""
     global _GLOBAL_FAST_ENGINE
-    if _GLOBAL_FAST_ENGINE is None:
-        _GLOBAL_FAST_ENGINE = FastVLAInferenceEngine()
-    return _GLOBAL_FAST_ENGINE
+    with _GLOBAL_FAST_ENGINE_LOCK:
+        if _GLOBAL_FAST_ENGINE is None:
+            _GLOBAL_FAST_ENGINE = FastVLAInferenceEngine()
+        return _GLOBAL_FAST_ENGINE
 
 
 def set_default_fast_engine(engine: Optional[FastVLAInferenceEngine]) -> None:
     """Sets the global fast VLA inference engine."""
     global _GLOBAL_FAST_ENGINE
-    _GLOBAL_FAST_ENGINE = engine
+    with _GLOBAL_FAST_ENGINE_LOCK:
+        _GLOBAL_FAST_ENGINE = engine

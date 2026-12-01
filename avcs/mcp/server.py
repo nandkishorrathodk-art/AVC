@@ -26,7 +26,7 @@ class AVCSMCPServer:
         eye: Optional[ScreenEye] = None,
         stdin: Optional[TextIO] = None,
         stdout: Optional[TextIO] = None,
-        force_virtual_motor: bool = False,
+        force_virtual_motor: bool = True,
     ) -> None:
         self.eye = eye
         self.stdin = stdin or sys.stdin

@@ -145,7 +145,7 @@ class TestVLAServerWebSocketPipeline(unittest.TestCase):
             self.assertLess(data["total_server_ms"], 350.0)
 
     def test_ws_act_framed_binary_packet_with_seq(self):
-        """Tests framed binary packet: [4-byte header_len] [JSON header] [raw JPEG bytes]."""
+        """Tests framed binary packet fails closed to WAIT when unconfigured and passes coords with a handler (C-022)."""
         raw_arr = np.zeros((400, 640, 3), dtype=np.uint8)
         jpeg_bytes = encode_turbo_jpeg(raw_arr, quality=75)
 
@@ -158,14 +158,23 @@ class TestVLAServerWebSocketPipeline(unittest.TestCase):
         header_bytes = json.dumps(header_dict).encode("utf-8")
         packet = len(header_bytes).to_bytes(4, byteorder="big") + header_bytes + jpeg_bytes
 
+        # Unconfigured server must fail closed to WAIT (no fabricated center/taskbar click)
         with self.client.websocket_connect("/ws/act") as ws:
             ws.send_bytes(packet)
             data = ws.receive_json()
-
             self.assertEqual(data["seq"], 42)
-            self.assertIn("action", data)
-            self.assertIsInstance(data["coordinate"], list)
-            self.assertEqual(len(data["coordinate"]), 2)
+            self.assertEqual(data["action"], "wait")
+            self.assertIsNone(data["coordinate"])
+            self.assertFalse(data["authorized"])
+
+        # With explicit handler registered, coordinates & seq pass cleanly
+        set_inference_handler(lambda img, inst, w, h: {"action": "left_click", "coordinate": [120, 220], "authorized": True})
+        with self.client.websocket_connect("/ws/act") as ws:
+            ws.send_bytes(packet)
+            data = ws.receive_json()
+            self.assertEqual(data["seq"], 42)
+            self.assertEqual(data["action"], "left_click")
+            self.assertEqual(data["coordinate"], [120, 220])
             self.assertLess(data["total_server_ms"], 350.0)
 
     def test_ws_act_with_fast_engine(self):
@@ -187,25 +196,43 @@ class TestVLAServerWebSocketPipeline(unittest.TestCase):
             self.assertLess(data["latency_ms"], 350.0)
 
     def test_http_act_endpoint(self):
-        """Verifies HTTP POST /act backward compatibility."""
+        """Verifies HTTP POST /act returns typed payloads + fails closed when unconfigured (C-022 / D-002)."""
         raw_arr = np.zeros((100, 100, 3), dtype=np.uint8)
         jpeg_bytes = encode_turbo_jpeg(raw_arr)
-        b64 = Image.fromarray(raw_arr)
 
         import base64
         b64_str = base64.b64encode(jpeg_bytes).decode("utf-8")
 
         payload = {
-            "instruction": "Right click settings icon",
+            "instruction": "Type hello world",
             "image_base64": b64_str,
             "width": 100,
             "height": 100,
             "seq": 7,
         }
+        resp_unconf = self.client.post("/act", json=payload)
+        self.assertEqual(resp_unconf.status_code, 200)
+        u_data = resp_unconf.json()
+        self.assertEqual(u_data["action"], "wait")
+        self.assertIsNone(u_data["coordinate"])
+        self.assertFalse(u_data["authorized"])
+
+        set_inference_handler(
+            lambda img, inst, w, h: {
+                "action": "type_text",
+                "coordinate": [50, 50],
+                "text_payload": "hello",
+                "peak_probability": 0.91,
+                "authorized": True,
+            }
+        )
         resp = self.client.post("/act", json=payload)
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
-        self.assertEqual(data["action"], "right_click")
+        self.assertEqual(data["action"], "type_text")
+        self.assertEqual(data["text_payload"], "hello")
+        self.assertEqual(data["peak_probability"], 0.91)
+        self.assertTrue(data["authorized"])
         self.assertEqual(data["seq"], 7)
         self.assertLess(data["total_server_ms"], 350.0)
 

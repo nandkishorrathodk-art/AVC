@@ -1032,7 +1032,7 @@ class AceRunner:
         goal: str,
         max_steps: int = 30,
         image_format: str = "jpeg",
-        dry_run: bool = False,
+        dry_run: bool = True,
         current_anchor: Optional[UIStateAnchor] = None,
         user_confirmed: bool = False,
         expected_window: Optional[str] = None,
@@ -1926,7 +1926,8 @@ def main() -> None:
     parser.add_argument("--format", type=str, default="jpeg", choices=["webp", "jpeg", "png"], help="Screen capture compression format.")
     parser.add_argument("--protocol", type=str, default="local", choices=["local", "auto"], help="Local VLA wire protocol.")
     parser.add_argument("--timeout", type=float, default=None, help="HTTP request timeout in seconds.")
-    parser.add_argument("--dry-run", action="store_true", help="Observe and plan without dispatching hardware mouse/keyboard events.")
+    parser.add_argument("--dry-run", action="store_true", help="Observe and plan without dispatching hardware mouse/keyboard events (default).")
+    parser.add_argument("--live", action="store_true", help="Explicitly authorize live hardware mouse/keyboard actuation.")
     parser.add_argument("--no-voice", action="store_true", help="Disable natural voice speech feedback.")
     parser.add_argument("--no-hud", action="store_true", help="Disable on-screen HUD transparent overlay.")
     parser.add_argument("--no-minimize", action="store_true", help="Do not minimize calling console/terminal window.")
@@ -2002,11 +2003,12 @@ def main() -> None:
         setattr(runner, "capture_hud", True)
 
     try:
+        eff_dry_run = bool(args.dry_run or not args.live)
         runner.run(
             goal=args.goal,
             max_steps=args.max_steps,
             image_format=args.format,
-            dry_run=args.dry_run,
+            dry_run=eff_dry_run,
         )
     except SafetyBreakoutError as e:
         logger.warning(f"EMERGENCY BREAKOUT: {e}")

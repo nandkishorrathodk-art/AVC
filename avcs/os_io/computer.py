@@ -533,6 +533,8 @@ class WindowsComputer:
         self._cached_dims = (0, 0)
 
         # High-Speed CPU Threaded Capture Backend (sub-5ms)
+        self._last_capture_mode: str = "letterbox_active"
+        self._last_stretched_bounds: Optional[Tuple[int, int, int, int]] = None
         self._threaded_capture = None
         try:
             from forge.vision.capture import Win32FastCapture, ThreadedScreenCapture
@@ -750,13 +752,21 @@ class WindowsComputer:
                 fmt_out = "jpeg"
                 t1 = time.time()
                 t_present_ns = time.monotonic_ns()
+                # Record exact virtual-screen source geometry stretched into CANONICAL_WIDTH x CANONICAL_HEIGHT (C-014)
+                inner_cap = getattr(self._threaded_capture, "capture", self._threaded_capture)
+                vx = int(getattr(inner_cap, "_src_x", left))
+                vy = int(getattr(inner_cap, "_src_y", top))
+                vw = max(1, int(getattr(inner_cap, "_src_w", width)))
+                vh = max(1, int(getattr(inner_cap, "_src_h", height)))
+                self._last_capture_mode = "stretched_virtual"
+                self._last_stretched_bounds = (vx, vy, vw, vh)
                 return Observation(
                     image_bytes=encoded_bytes,
                     format=fmt_out,
                     width=self.CANONICAL_WIDTH,
                     height=self.CANONICAL_HEIGHT,
-                    native_width=self.native_width,
-                    native_height=self.native_height,
+                    native_width=vw,
+                    native_height=vh,
                     capture_time_ms=(t1 - t0) * 1000.0,
                     raw_numpy=raw_np,
                     frame_present_ns=t_present_ns,
@@ -764,6 +774,9 @@ class WindowsComputer:
                 )
             except Exception:
                 pass
+
+        self._last_capture_mode = "letterbox_active"
+        self._last_stretched_bounds = None
 
         # 2. Cached GDI DIBSection fallback path
 
@@ -877,10 +890,18 @@ class WindowsComputer:
         )
 
     def _canonical_to_native(self, x: int, y: int) -> Tuple[int, int]:
-        """Maps coordinate from canonical 1280x800 to native hardware display pixels on active display.
-        
-        Uses isotropic letterbox un-padding and center sampling to eliminate the -0.5px odd-coordinate bias.
-        """
+        """Maps coordinate from canonical 1280x800 to native hardware display pixels matching capture transform."""
+        if (
+            getattr(self, "_last_capture_mode", "letterbox_active") == "stretched_virtual"
+            and getattr(self, "_last_stretched_bounds", None) is not None
+        ):
+            vleft, vtop, vwidth, vheight = self._last_stretched_bounds  # type: ignore[misc]
+            nx = vleft + int(round((float(x) / float(max(1, self.CANONICAL_WIDTH))) * float(max(1, vwidth))))
+            ny = vtop + int(round((float(y) / float(max(1, self.CANONICAL_HEIGHT))) * float(max(1, vheight))))
+            nx = max(vleft, min(vleft + max(1, vwidth) - 1, nx))
+            ny = max(vtop, min(vtop + max(1, vheight) - 1, ny))
+            return nx, ny
+
         left, top, width, height, _ = self.get_active_bounds()
         scale = min(self.CANONICAL_WIDTH / max(1, width), self.CANONICAL_HEIGHT / max(1, height))
         scaled_w = max(1, min(self.CANONICAL_WIDTH, int(round(width * scale))))

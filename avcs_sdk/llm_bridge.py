@@ -341,7 +341,7 @@ class LLMBridge:
                     end_coord = _coerce_coord(res.get("end_coordinate"))
                     keys = _coerce_keys(res.get("keys"))
                     scroll_delta = _coerce_scroll_delta(res.get("scroll_delta"))
-                    raw_text = res.get("type_text_payload", res.get("text"))
+                    raw_text = res.get("text_payload", res.get("type_text_payload", res.get("text")))
                     text_val = str(raw_text) if raw_text is not None else None
                     target_val = (
                         str(res["target"])

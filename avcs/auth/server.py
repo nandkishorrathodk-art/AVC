@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional
 
@@ -188,7 +189,12 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
             # Cloud backend proxy forwarding is disabled in 100% self-contained local VLA mode.
             # Route strictly locally (loopback-only if configured) without outbound cloud API calls.
             target_url = os.environ.get("AVCS_LOCAL_VAM_ENDPOINT", "").strip()
-            if target_url and any(h in target_url for h in ("127.0.0.1", "localhost", "::1")):
+            parsed_target = urllib.parse.urlparse(target_url) if target_url else None
+            if (
+                parsed_target is not None
+                and parsed_target.scheme in ("http", "https")
+                and (parsed_target.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+            ):
                 try:
                     body_copy = dict(body)
                     body_copy["model"] = os.environ.get("AVCS_LOCAL_VAM_MODEL", "Qwen2.5-VL-3B-Instruct")
@@ -238,7 +244,7 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"Endpoint not found: {path}"})
 
 
-def run_gateway_server(port: Optional[int] = None, host: str = "0.0.0.0") -> None:
+def run_gateway_server(port: Optional[int] = None, host: str = "127.0.0.1") -> None:
     """Launch the live HTTP API Gateway server."""
     if port is None:
         port = int(os.environ.get("PORT", 8000))

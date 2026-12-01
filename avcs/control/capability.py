@@ -236,7 +236,7 @@ class CapabilityKernel:
                 margin=1.0,
             )
 
-        if clean_op not in MUTATING_OPS and clean_op not in self.granted_ops:
+        if clean_op not in MUTATING_OPS:
             return CapabilityDecision(
                 allowed=False,
                 reason=f"unknown op '{clean_op}' denied (fail-closed)",
@@ -456,6 +456,36 @@ class CapabilityKernel:
             return self._arg_refused(
                 op, f"path '{real}' escapes the allowed roots {list(self.path_roots)}", arguments
             )
+
+        if op in ("type", "type_text") and ("text" in arguments or "text_input" in arguments):
+            txt = arguments.get("text", arguments.get("text_input"))
+            if not isinstance(txt, str) or not txt:
+                return self._arg_refused(op, "empty/non-string text payload", arguments)
+            if "\x00" in txt or len(txt) > 1024:
+                return self._arg_refused(op, "unsafe or overlong text payload", arguments)
+            return None
+
+        if op in ("hotkey", "press_hotkey", "press_key", "key") and "keys" in arguments:
+            raw_keys = arguments.get("keys")
+            if not isinstance(raw_keys, (list, tuple)) or not raw_keys:
+                return self._arg_refused(op, "empty keys payload", arguments)
+            norm_keys = "+".join(str(k).strip().lower() for k in raw_keys if str(k).strip())
+            if not norm_keys:
+                return self._arg_refused(op, "empty normalized keys payload", arguments)
+            if norm_keys in ("win+r", "windows+r", "ctrl+alt+delete", "ctrl+alt+del"):
+                return self._arg_refused(op, f"blocked privileged OS shortcut '{norm_keys}'", arguments)
+            return None
+
+        if op == "scroll" and ("scroll_delta" in arguments or "delta" in arguments):
+            sd = arguments.get("scroll_delta", arguments.get("delta"))
+            if isinstance(sd, (list, tuple)):
+                if len(sd) < 2 or not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in sd[:2]):
+                    return self._arg_refused(op, "non-finite scroll_delta", arguments)
+                if float(sd[0]) == 0.0 and float(sd[1]) == 0.0:
+                    return self._arg_refused(op, "zero scroll_delta", arguments)
+            elif not (isinstance(sd, (int, float)) and math.isfinite(float(sd)) and float(sd) != 0.0):
+                return self._arg_refused(op, "invalid scroll delta", arguments)
+            return None
 
         return None
 

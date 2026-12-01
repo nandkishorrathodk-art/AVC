@@ -554,9 +554,21 @@ class AceAgent:
                 )
                 vla_lat = (time.perf_counter() - t0) * 1000.0
 
-                action_name = str(vla_res.get("action", "left_click")).lower().strip()
+                action_name = str(vla_res.get("action", "wait")).lower().strip()
                 if vla_res.get("error"):
                     raise RuntimeError(f"VLA server returned error: {vla_res['error']}")
+
+                if vla_res.get("authorized") is False:
+                    return (
+                        Action(
+                            kind=ActionKind.WAIT,
+                            duration=0.5,
+                            confidence=0.0,
+                            reason=f"VLA prediction '{action_name}' refused by confidence/fail-closed gate.",
+                            metadata={"fast_brain": True, "fail_closed": True},
+                        ),
+                        vla_lat,
+                    )
 
                 coord = vla_res.get("coordinate")
                 target_coord = (int(coord[0]), int(coord[1])) if (isinstance(coord, (list, tuple)) and len(coord) == 2) else None
@@ -607,7 +619,7 @@ class AceAgent:
                     raw_keys = vla_res.get("keys")
                     if raw_keys is None and vla_res.get("key") is not None:
                         raw_keys = [str(vla_res["key"])]
-                    raw_text = vla_res.get("text")
+                    raw_text = vla_res.get("text_payload", vla_res.get("type_text_payload", vla_res.get("text")))
                     raw_scroll = vla_res.get("scroll_delta")
                     start_c = vla_res.get("start_coordinate")
                     end_c = vla_res.get("end_coordinate")
@@ -623,6 +635,11 @@ class AceAgent:
                     if missing_payload:
                         raise ValueError(f"VLA Fast Brain emitted '{action_name}' without required payload")
 
+                    raw_conf = vla_res.get("peak_probability", vla_res.get("confidence", 0.0))
+                    try:
+                        vla_conf = float(raw_conf) if raw_conf is not None and math.isfinite(float(raw_conf)) else 0.0
+                    except (TypeError, ValueError):
+                        vla_conf = 0.0
                     vla_act = Action(
                         kind=act_kind,
                         coordinate=target_coord,
@@ -631,7 +648,7 @@ class AceAgent:
                         text=str(raw_text) if raw_text is not None else None,
                         keys=[str(k) for k in raw_keys] if isinstance(raw_keys, (list, tuple)) else None,
                         scroll_delta=(int(raw_scroll[0]), int(raw_scroll[1])) if isinstance(raw_scroll, (list, tuple)) and len(raw_scroll) == 2 else None,
-                        confidence=1.0,
+                        confidence=vla_conf,
                         reason=f"WebSocket VLA Fast Brain '{action_name}' {target_coord} ({vla_res.get('roundtrip_ms', vla_lat):.1f}ms)",
                         metadata={
                             "fast_brain": True,

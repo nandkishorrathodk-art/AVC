@@ -228,13 +228,10 @@ class EyeStream(StreamingVisualCortexV2):
         else:
             try:
                 checkpoint = torch.load(weights_path, map_location=self.device, weights_only=True)
-            except Exception:
-                try:
-                    checkpoint = torch.load(weights_path, map_location=self.device, weights_only=False)
-                except Exception as exc:
-                    self.weights_loaded = False
-                    self.weights_status = f"weights unreadable: {exc}"
-                    return False
+            except Exception as exc:
+                self.weights_loaded = False
+                self.weights_status = f"weights unreadable under safe weights_only=True loader: {exc}"
+                return False
 
         if not isinstance(checkpoint, dict):
             self.weights_loaded = False
@@ -296,16 +293,24 @@ class EyeStream(StreamingVisualCortexV2):
         return True
 
     def _query_geometry(self) -> DisplayGeometry:
+        # Match actual capture target (`monitors[1]` primary monitor) so [0, 1] -> screen pixels
+        # never mis-aligns across multi-monitor virtual desktops (D-005).
+        sct = getattr(self, "_sct", None)
+        if sct is not None and getattr(sct, "monitors", None):
+            try:
+                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                vw = int(mon.get("width", 0))
+                vh = int(mon.get("height", 0))
+                if vw > 0 and vh > 0:
+                    return DisplayGeometry(int(mon.get("left", 0)), int(mon.get("top", 0)), vw, vh)
+            except Exception:
+                pass
         if sys.platform == "win32":
             user32 = ctypes.windll.user32
-            v_left = user32.GetSystemMetrics(76)
-            v_top = user32.GetSystemMetrics(77)
-            v_width = user32.GetSystemMetrics(78)
-            v_height = user32.GetSystemMetrics(79)
-            if v_width <= 0 or v_height <= 0:
-                v_width, v_height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-                v_left, v_top = 0, 0
-            return DisplayGeometry(v_left, v_top, v_width, v_height)
+            v_width = int(user32.GetSystemMetrics(0))
+            v_height = int(user32.GetSystemMetrics(1))
+            if v_width > 0 and v_height > 0:
+                return DisplayGeometry(0, 0, v_width, v_height)
         return DisplayGeometry(0, 0, 1920, 1080)
 
     def _init_capture(self) -> None:

@@ -321,6 +321,10 @@ class CornerBreakoutFailSafe:
 
         return False
 
+    def poll_hardware(self) -> bool:
+        """Polls this failsafe instance's enabled/margin/latch state against live cursor."""
+        return self._check_impl(None, None)
+
     check = _CheckDispatcher()
 
 
@@ -358,13 +362,10 @@ class HandMotor:
 
         w, h = CornerBreakoutFailSafe.get_screen_dimensions()
 
-        # Check commanded/target coordinate if provided
+        # Check commanded/target coordinate against this motor's failsafe instance (D-006)
         if check_pos is not None:
             tx, ty = check_pos
-            hit_target, target_corner = CornerBreakoutFailSafe.is_corner(tx, ty, w, h, margin=15)
-            if hit_target:
-                self._latched = True
-                self.failsafe.trigger(target_corner, tx, ty)
+            self.failsafe.check_coordinates(tx, ty, w, h)
 
     @staticmethod
     def get_screen_size() -> Tuple[int, int]:
@@ -434,7 +435,7 @@ class HandMotor:
 
         self._check_failsafe(check_pos=(target_x, target_y))
 
-        if CornerBreakoutFailSafe.check():
+        if self.failsafe.poll_hardware():
             self._latched = True
             print("[SAFETY] Corner breakout triggered! Motor execution halted.")
             return False
@@ -446,7 +447,7 @@ class HandMotor:
         waypoints = self.generate_trajectory(start_pt, (target_x, target_y), duration_s)
 
         for pt in waypoints:
-            if CornerBreakoutFailSafe.check() or self._latched or self.failsafe.is_latched:
+            if self.failsafe.poll_hardware() or self._latched or self.failsafe.is_latched:
                 self._latched = True
                 print("[SAFETY] Corner breakout triggered! Motor execution halted.")
                 return False
@@ -533,7 +534,7 @@ class HandMotor:
         try:
             time.sleep(0.04)
             for pt in waypoints:
-                if CornerBreakoutFailSafe.check() or self._latched or self.failsafe.is_latched:
+                if self.failsafe.poll_hardware() or self._latched or self.failsafe.is_latched:
                     self._latched = True
                     return False
                 self.set_cursor_pos(pt[0], pt[1])

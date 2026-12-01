@@ -115,6 +115,7 @@ def _resolve_screen_point(
     elements: List[FovealElement],
     coord: Optional[Tuple[float, float]],
     target_desc: Optional[str],
+    frame_size: Optional[Tuple[int, int]] = None,
 ) -> Optional[Tuple[Tuple[int, int], Tuple[float, float], str]]:
     """Resolve canonical VLA coordinates or semantic foveal elements to screen pixels."""
     if coord is not None and len(coord) >= 2:
@@ -122,8 +123,11 @@ def _resolve_screen_point(
         if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0:
             norm_x, norm_y = cx, cy
         else:
-            ref_w = float(max(1, getattr(eye.geometry, "virtual_width", 1920)))
-            ref_h = float(max(1, getattr(eye.geometry, "virtual_height", 1080)))
+            if frame_size is not None and frame_size[0] > 0 and frame_size[1] > 0:
+                ref_w, ref_h = float(frame_size[0]), float(frame_size[1])
+            else:
+                ref_w = float(max(1, getattr(eye.geometry, "virtual_width", 1920)))
+                ref_h = float(max(1, getattr(eye.geometry, "virtual_height", 1080)))
             norm_x = max(0.0, min(1.0, cx / ref_w))
             norm_y = max(0.0, min(1.0, cy / ref_h))
         sx, sy = eye.geometry.to_screen(norm_x, norm_y)
@@ -175,7 +179,7 @@ def is_kill_switch_pressed(motor: Optional[HandMotor] = None) -> Tuple[bool, str
     """Check both Escape key hardware emergency kill-switch and 4-corner cursor breakout failsafe."""
     if motor is not None:
         try:
-            if motor.is_failsafe_tripped():
+            if bool(motor.is_failsafe_tripped):
                 return True, "corner_breakout_failsafe"
         except Exception:
             pass
@@ -241,10 +245,16 @@ def _authorize_live_action(
     peak_probability: float,
     point_norm: Optional[Tuple[float, float]],
     frame: Optional[object],
+    arguments: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Enforce fail-closed CapabilityKernel policy before any physical actuation."""
     # Heuristic fallback never carries calibrated neural grounding confidence.
     effective_peak = float(peak_probability) if source in ("local_vla", "llm") else 0.0
+    if op in ("hotkey", "press_key", "type_text", "scroll") and effective_peak < kernel.min_peak_probability:
+        return (
+            False,
+            f"non-point op '{op}' confidence {effective_peak:.3f} below floor {kernel.min_peak_probability:.2f}",
+        )
     evidence = GroundingEvidence(
         candidate_point_norm=point_norm,
         peak_probability=effective_peak,
@@ -252,7 +262,7 @@ def _authorize_live_action(
         authorized=(source in ("local_vla", "llm")),
         active_query=query,
     )
-    decision = kernel.authorize(op=op, query=query, evidence=evidence, frame=frame)
+    decision = kernel.authorize(op=op, query=query, evidence=evidence, frame=frame, arguments=arguments)
     return bool(decision.allowed), str(decision.reason)
 
 
@@ -287,11 +297,12 @@ def run_agent(
     else:
         print("[Safety Mode]: LIVE ACTUATION active (CapabilityKernel gated). Press ESC or move cursor to any corner to abort.\n")
 
-    active_grants = (
-        tuple(granted_ops)
-        if granted_ops is not None
-        else (tuple(KERNEL_MUTATING_OPS) if not dry_run else ())
-    )
+    if granted_ops is None:
+        active_grants: Tuple[str, ...] = ()
+    elif any(str(g).strip().lower() == "all" for g in granted_ops):
+        active_grants = tuple(KERNEL_MUTATING_OPS)
+    else:
+        active_grants = tuple(str(g).strip().lower() for g in granted_ops if str(g).strip())
     capability_kernel = CapabilityKernel(
         granted_ops=active_grants if not dry_run else (),
         min_peak_probability=0.75,
@@ -389,8 +400,11 @@ def run_agent(
                 print("[CapabilityKernel] Fail-closed NOOP: switch_app is not a trained single-pass action.")
                 continue
 
+            fh_raw, fw_raw = eye_frame.raw_frame.shape[:2]
+            frame_sz = (int(fw_raw), int(fh_raw))
+
             if act in ("click", "left_click", "right_click", "double_click", "triple_click", "mouse_move"):
-                resolved = _resolve_screen_point(eye, [], directive.coordinate, directive.target)
+                resolved = _resolve_screen_point(eye, [], directive.coordinate, directive.target, frame_size=frame_sz)
                 if resolved is None:
                     point = None
                     norm_point = None
@@ -478,8 +492,8 @@ def run_agent(
                 continue
 
             if act in ("left_click_drag", "drag", "drag_start"):
-                start_res = _resolve_screen_point(eye, [], directive.start_coordinate or directive.coordinate, directive.target)
-                end_res = _resolve_screen_point(eye, [], directive.end_coordinate, directive.target)
+                start_res = _resolve_screen_point(eye, [], directive.start_coordinate or directive.coordinate, directive.target, frame_size=frame_sz)
+                end_res = _resolve_screen_point(eye, [], directive.end_coordinate, directive.target, frame_size=frame_sz)
                 if start_res is None or end_res is None:
                     reason = "missing VLA drag endpoint"
                     if dry_run:
@@ -497,12 +511,15 @@ def run_agent(
                     continue
                 (sx, sy), _, _ = start_res
                 (ex, ey), _, end_desc = end_res
+                start_norm = start_res[1]
                 end_norm = end_res[1]
+                drag_args = {"point2": end_norm, "peak2": peak_prob}
                 if dry_run:
                     allowed, reason = _authorize_live_action(
                         preview_kernel, op="drag", query=directive.target or goal,
                         source=directive.source, peak_probability=peak_prob,
-                        point_norm=end_norm, frame=eye_frame.raw_frame,
+                        point_norm=start_norm, frame=eye_frame.raw_frame,
+                        arguments=drag_args,
                     )
                     h, w = eye_frame.raw_frame.shape[:2]
                     save_dry_run_overlay_png(
@@ -523,7 +540,8 @@ def run_agent(
                 allowed, reason = _authorize_live_action(
                     capability_kernel, op="drag", query=directive.target or goal,
                     source=directive.source, peak_probability=peak_prob,
-                    point_norm=end_norm, frame=eye_frame.raw_frame,
+                    point_norm=start_norm, frame=eye_frame.raw_frame,
+                    arguments=drag_args,
                 )
                 if not allowed:
                     print(f"[CapabilityKernel] Refused drag: {reason}")
@@ -559,13 +577,15 @@ def run_agent(
                     continue
                 dx, dy = directive.scroll_delta
                 delta = dy if dy != 0 else dx
-                resolved = _resolve_screen_point(eye, [], directive.coordinate, directive.target) if directive.coordinate else None
+                resolved = _resolve_screen_point(eye, [], directive.coordinate, directive.target, frame_size=frame_sz) if directive.coordinate else None
                 sx, sy = resolved[0] if resolved is not None else (None, None)
+                scroll_args = {"scroll_delta": directive.scroll_delta}
                 if dry_run:
                     allowed, reason = _authorize_live_action(
                         preview_kernel, op="scroll", query=directive.target or goal,
                         source=directive.source, peak_probability=peak_prob,
                         point_norm=None, frame=eye_frame.raw_frame,
+                        arguments=scroll_args,
                     )
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
@@ -583,6 +603,7 @@ def run_agent(
                     capability_kernel, op="scroll", query=directive.target or goal,
                     source=directive.source, peak_probability=peak_prob,
                     point_norm=None, frame=eye_frame.raw_frame,
+                    arguments=scroll_args,
                 )
                 if not allowed:
                     print(f"[CapabilityKernel] Refused scroll: {reason}")
@@ -607,12 +628,14 @@ def run_agent(
                         )
                     print(f"[CapabilityKernel] Fail-closed NOOP for hotkey: {reason}.")
                     continue
+                key_args = {"keys": keys}
                 if dry_run:
                     allowed, reason = _authorize_live_action(
                         preview_kernel, op="hotkey" if len(keys) > 1 else "press_key",
                         query="+".join(keys), source=directive.source,
                         peak_probability=peak_prob, point_norm=None,
                         frame=eye_frame.raw_frame,
+                        arguments=key_args,
                     )
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
@@ -630,6 +653,7 @@ def run_agent(
                     query="+".join(keys), source=directive.source,
                     peak_probability=peak_prob, point_norm=None,
                     frame=eye_frame.raw_frame,
+                    arguments=key_args,
                 )
                 if not allowed:
                     print(f"[CapabilityKernel] Refused hotkey: {reason}")
@@ -653,11 +677,13 @@ def run_agent(
                         )
                     print(f"[CapabilityKernel] Fail-closed NOOP for type_text: {reason}.")
                     continue
+                type_args = {"text": directive.text}
                 if dry_run:
                     allowed, reason = _authorize_live_action(
                         preview_kernel, op="type_text", query=directive.target or goal,
                         source=directive.source, peak_probability=peak_prob,
                         point_norm=None, frame=eye_frame.raw_frame,
+                        arguments=type_args,
                     )
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
@@ -674,6 +700,7 @@ def run_agent(
                     capability_kernel, op="type_text", query=directive.target or goal,
                     source=directive.source, peak_probability=peak_prob,
                     point_norm=None, frame=eye_frame.raw_frame,
+                    arguments=type_args,
                 )
                 if not allowed:
                     print(f"[CapabilityKernel] Refused type_text: {reason}")
@@ -787,6 +814,7 @@ def main() -> None:
     parser.add_argument("--seconds", type=int, default=8, help="Duration for monitor mode")
     parser.add_argument("--dry-run", action="store_true", help="Bypass physical mouse clicks and keyboard typing (simulation mode; default)")
     parser.add_argument("--live", action="store_true", help="Authorize live physical Win32 mouse clicks and keyboard typing (default: disabled)")
+    parser.add_argument("--grant", nargs="*", default=None, help="Explicit CapabilityKernel ops to authorize in --live mode (e.g. --grant click type_text, or --grant all)")
     parser.add_argument("--api-key", type=str, default=None, help="Authentication key for encrypted .avcs model vault")
     parser.add_argument("--base-url", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained single-pass VLA checkpoint (.pt)")
@@ -817,6 +845,7 @@ def main() -> None:
             dry_run=is_dry_run,
             api_key=args.api_key,
             base_url=args.base_url,
+            granted_ops=args.grant,
             checkpoint_path=args.checkpoint,
             model_backend=args.model_backend,
             max_pixels=args.max_pixels,
