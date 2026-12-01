@@ -704,6 +704,22 @@ class TrajectoryCleaner:
             for idx, s in enumerate(cur):
                 s.step_index = idx
             segments.append(cur)
+
+        # Guardrail (D-011): disambiguate duplicate episode_ids across split segments so
+        # downstream shard writers/loaders never collide on the same .mp4 filename or episode key.
+        from collections import Counter
+
+        base_counts = Counter(seg[0].episode_id for seg in segments if seg)
+        seen_counts: Dict[str, int] = {}
+        for seg in segments:
+            if not seg:
+                continue
+            orig_id = seg[0].episode_id
+            if base_counts[orig_id] > 1:
+                seen_counts[orig_id] = seen_counts.get(orig_id, 0) + 1
+                new_id = f"{orig_id}__seg{seen_counts[orig_id]:02d}"
+                for s in seg:
+                    s.episode_id = new_id
         return segments
 
     @classmethod
@@ -759,7 +775,7 @@ class QADoctor:
         steps: List[LeRobotV3TrajectoryEpisode],
         *,
         sync_target_ms: float = 25.0,
-        max_p95_sync_error_ms: Optional[float] = None,
+        max_p95_sync_error_ms: Optional[float] = 25.0,
     ) -> Dict[str, Any]:
         """Audits an episode against the Phase 2 contract."""
         eff_budget = float(max_p95_sync_error_ms if max_p95_sync_error_ms is not None else sync_target_ms)
@@ -843,7 +859,7 @@ class QADoctor:
         dataset_episodes: List[List[LeRobotV3TrajectoryEpisode]],
         *,
         sync_target_ms: float = 25.0,
-        max_p95_sync_error_ms: Optional[float] = None,
+        max_p95_sync_error_ms: Optional[float] = 25.0,
     ) -> Dict[str, Any]:
         """Audits an entire collection of demonstration episodes."""
         eff_budget = float(max_p95_sync_error_ms if max_p95_sync_error_ms is not None else sync_target_ms)
@@ -1451,10 +1467,16 @@ def save_lerobot_v3_shards(
     if has_cv2:
         videos_dir = root / "videos" / "chunk-000"
         videos_dir.mkdir(parents=True, exist_ok=True)
+        seen_ep_ids: Dict[str, int] = {}
         for ep_idx, ep in enumerate(episodes):
             if not ep:
                 continue
-            ep_id = ep[0].episode_id or f"episode_{ep_idx:04d}"
+            raw_ep_id = ep[0].episode_id or f"episode_{ep_idx:04d}"
+            seen_ep_ids[raw_ep_id] = seen_ep_ids.get(raw_ep_id, 0) + 1
+            ep_id = raw_ep_id if seen_ep_ids[raw_ep_id] == 1 else f"{raw_ep_id}__dup{seen_ep_ids[raw_ep_id]:02d}"
+            if ep_id != raw_ep_id:
+                for step in ep:
+                    step.episode_id = ep_id
             frames_bgr: List[np.ndarray] = []
             for step in ep:
                 arr_rgb: Optional[np.ndarray] = None

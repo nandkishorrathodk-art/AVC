@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
 import torch
+import torch.nn.functional as F
 
 
 @dataclass
@@ -130,4 +131,91 @@ class ConditionalTypeTextBurst:
             return TypeTextBurstResult(None, "decoder_error", 1)
 
 
-__all__ = ["CompressedVisualSequence", "ConditionalTypeTextBurst", "TypeTextBurstResult", "compress_visual_sequence"]
+__all__ = [
+    "CompressedVisualSequence",
+    "ConditionalTypeTextBurst",
+    "TypeTextBurstResult",
+    "compress_visual_sequence",
+    "compute_pruner_salience_loss",
+]
+
+
+def compute_pruner_salience_loss(
+    raw_scores: Sequence[torch.Tensor],
+    grid_coords: Sequence[torch.Tensor],
+    keep_masks: Sequence[torch.Tensor],
+    target_coords: torch.Tensor,
+    target_bboxes: Optional[torch.Tensor] = None,
+    spatial_loss_mask: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Differentiable retention loss + target recall for ShowUITokenPruner.
+
+    Supervises `raw_scores` (before discrete top-k selection) so patches inside
+    each sample's ground-truth target box/neighborhood receive positive logits.
+    Returns `(loss_scalar, retained_rate_scalar)`.
+    """
+    if not raw_scores or len(raw_scores) != len(grid_coords):
+        z = target_coords.new_zeros((), dtype=torch.float32)
+        return z, torch.ones((), device=target_coords.device, dtype=torch.float32)
+
+    dev = target_coords.device
+    losses: list[torch.Tensor] = []
+    retained_hits: list[float] = []
+    batch_n = min(len(raw_scores), int(target_coords.shape[0]))
+    for idx in range(batch_n):
+        if spatial_loss_mask is not None and idx < spatial_loss_mask.numel():
+            if not bool(spatial_loss_mask.reshape(-1)[idx].item() > 0.0):
+                continue
+        scores_i = raw_scores[idx].to(device=dev, dtype=torch.float32).reshape(-1)
+        coords_i = grid_coords[idx].to(device=dev, dtype=torch.float32).reshape(-1, 2)
+        n_patches = min(int(scores_i.shape[0]), int(coords_i.shape[0]))
+        if n_patches == 0:
+            continue
+        scores_i = scores_i[:n_patches]
+        coords_i = coords_i[:n_patches]
+        tgt_xy = target_coords[idx].to(device=dev, dtype=torch.float32)
+
+        pos_mask: Optional[torch.Tensor] = None
+        if target_bboxes is not None and idx < target_bboxes.shape[0]:
+            bx1, by1, bx2, by2 = target_bboxes[idx].to(device=dev, dtype=torch.float32)[:4]
+            x_min, x_max = torch.minimum(bx1, bx2), torch.maximum(bx1, bx2)
+            y_min, y_max = torch.minimum(by1, by2), torch.maximum(by1, by2)
+            if float((x_max - x_min).item()) > 1e-4 and float((y_max - y_min).item()) > 1e-4:
+                in_box = (
+                    (coords_i[:, 0] >= x_min)
+                    & (coords_i[:, 0] <= x_max)
+                    & (coords_i[:, 1] >= y_min)
+                    & (coords_i[:, 1] <= y_max)
+                )
+                if in_box.any():
+                    pos_mask = in_box
+
+        if pos_mask is None:
+            dists = torch.sum((coords_i - tgt_xy.unsqueeze(0)) ** 2, dim=-1)
+            nearest = int(torch.argmin(dists).item())
+            # Also mark immediate neighbor patches within ~0.08 normalized radius
+            pos_mask = dists <= (0.08 ** 2)
+            pos_mask[nearest] = True
+
+        labels = pos_mask.to(dtype=torch.float32)
+        pos_cnt = float(labels.sum().item())
+        neg_cnt = max(0.0, float(n_patches) - pos_cnt)
+        pos_w = torch.tensor(min(25.0, max(1.0, neg_cnt / max(1.0, pos_cnt))), device=dev, dtype=torch.float32)
+        bce = F.binary_cross_entropy_with_logits(scores_i, labels, pos_weight=pos_w)
+        losses.append(bce)
+
+        if idx < len(keep_masks):
+            km = keep_masks[idx].to(device=dev, dtype=torch.bool).reshape(-1)[:n_patches]
+            retained_hits.append(1.0 if bool((km & pos_mask).any().item()) else 0.0)
+
+    if not losses:
+        anchor = sum((0.0 * s.float().sum() for s in raw_scores if torch.is_tensor(s)), target_coords.new_zeros(()))
+        return anchor, torch.ones((), device=dev, dtype=torch.float32)
+
+    loss_val = torch.stack(losses).mean()
+    ret_rate = torch.tensor(
+        sum(retained_hits) / float(max(1, len(retained_hits))),
+        device=dev,
+        dtype=torch.float32,
+    )
+    return loss_val, ret_rate

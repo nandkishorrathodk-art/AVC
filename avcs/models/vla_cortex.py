@@ -519,6 +519,7 @@ class PrunedTokens:
     scores: torch.Tensor
     keep_mask: torch.Tensor
     bg_token: Optional[torch.Tensor] = None
+    raw_scores: Optional[torch.Tensor] = None
 
 
 class ShowUITokenPruner(nn.Module):
@@ -614,7 +615,8 @@ class ShowUITokenPruner(nn.Module):
         learned_score = self.score_net(tokens).squeeze(-1)
         norm_edge = edge_mag / (edge_mag.amax(dim=1, keepdim=True).clamp_min(1e-5))
         norm_var = channel_std / (channel_std.amax(dim=1, keepdim=True).clamp_min(1e-5))
-        score = learned_score + self.edge_weight * norm_edge + self.variance_weight * norm_var
+        raw_score = learned_score + self.edge_weight * norm_edge + self.variance_weight * norm_var
+        score = raw_score.clone()
 
         # Cursor token preservation
         if cursor_xy is not None:
@@ -696,6 +698,7 @@ class ShowUITokenPruner(nn.Module):
             scores=score,
             keep_mask=keep_mask,
             bg_token=bg_token,
+            raw_scores=raw_score,
         )
 
 
@@ -1094,10 +1097,9 @@ class RollingKVMemory(nn.Module):
         context: torch.Tensor,
         state: RollingMemoryState,
     ) -> torch.Tensor:
-        """Appends pooled 16-token step summary and fuses into active context."""
+        """Appends pooled step summary and fuses into active context."""
         b = context.shape[0]
-        pooled = self.pool(active_tokens.transpose(1, 2)).transpose(1, 2)
-        step_summary = pooled.mean(dim=1)
+        step_summary = active_tokens.float().mean(dim=1)
 
         # Normalize historical summaries if batch size changed
         valid_summaries: list[torch.Tensor] = []
@@ -2412,6 +2414,7 @@ class UnifiedMultiTaskLoss(nn.Module):
         weight_drag: float = 5.0,
         weight_hid: float = 1.0,
         weight_modifier: float = 0.5,
+        weight_pruner: float = 1.0,
         enable_flow_drag: bool = False,
         enable_scroll: bool = False,
         enable_key_payload: bool = False,
@@ -2425,6 +2428,7 @@ class UnifiedMultiTaskLoss(nn.Module):
         self.weight_drag = weight_drag
         self.weight_hid = weight_hid
         self.weight_modifier = weight_modifier
+        self.weight_pruner = weight_pruner
         self.enable_flow_drag = enable_flow_drag
         self.enable_scroll = enable_scroll
         self.enable_key_payload = enable_key_payload
@@ -2669,6 +2673,7 @@ class UnifiedMultiTaskLoss(nn.Module):
                 sp_pred = pred_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == pred_xy.shape[0]) else pred_xy
                 sp_tgt = actual_target_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == actual_target_xy.shape[0]) else actual_target_xy
                 sp_sub = subpixel_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == subpixel_xy.shape[0]) else subpixel_xy
+                sub_grad = bool(subpixel_xy.requires_grad)
                 if pos_mask is not None and pos_mask.numel() == subpixel_xy.shape[0]:
                     eff_pos = (pos_mask & sp_mask) if (sp_mask is not None and sp_mask.numel() == pos_mask.numel()) else pos_mask
                     subpixel_pos_frac = (
@@ -2689,24 +2694,21 @@ class UnifiedMultiTaskLoss(nn.Module):
                         )
                         loss_subpixel_gated = zero_grad_anchor
                         loss_subpixel_l2 = zero_grad_anchor
-                    loss_coord_l1 = (
-                        0.35 * F.l1_loss(sp_pred, sp_tgt)
-                        + 0.65 * loss_subpixel_gated
-                    )
-                    loss_coord_l2 = (
-                        0.35 * F.mse_loss(sp_pred, sp_tgt)
-                        + 0.65 * loss_subpixel_l2
-                    )
+                    if sub_grad:
+                        loss_coord_l1 = 0.35 * F.l1_loss(sp_pred, sp_tgt) + 0.65 * loss_subpixel_gated
+                        loss_coord_l2 = 0.35 * F.mse_loss(sp_pred, sp_tgt) + 0.65 * loss_subpixel_l2
+                    else:
+                        # Guardrail (M-009): avoid wasting 65% of coord loss on detached subpixel_coords.
+                        loss_coord_l1 = F.l1_loss(sp_pred, sp_tgt)
+                        loss_coord_l2 = F.mse_loss(sp_pred, sp_tgt)
                 else:
                     loss_subpixel_gated = F.l1_loss(sp_sub, sp_tgt)
-                    loss_coord_l1 = (
-                        0.35 * F.l1_loss(sp_pred, sp_tgt)
-                        + 0.65 * loss_subpixel_gated
-                    )
-                    loss_coord_l2 = (
-                        0.35 * F.mse_loss(sp_pred, sp_tgt)
-                        + 0.65 * F.mse_loss(sp_sub, sp_tgt)
-                    )
+                    if sub_grad:
+                        loss_coord_l1 = 0.35 * F.l1_loss(sp_pred, sp_tgt) + 0.65 * loss_subpixel_gated
+                        loss_coord_l2 = 0.35 * F.mse_loss(sp_pred, sp_tgt) + 0.65 * F.mse_loss(sp_sub, sp_tgt)
+                    else:
+                        loss_coord_l1 = F.l1_loss(sp_pred, sp_tgt)
+                        loss_coord_l2 = F.mse_loss(sp_pred, sp_tgt)
             else:
                 sp_pred = pred_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == pred_xy.shape[0]) else pred_xy
                 sp_tgt = actual_target_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == actual_target_xy.shape[0]) else actual_target_xy
@@ -2747,8 +2749,12 @@ class UnifiedMultiTaskLoss(nn.Module):
                 else:
                     context = getattr(model_out, "context", None)
 
+            forward_drag_loss = model_out.get("drag_flow_loss") if isinstance(model_out, dict) else getattr(model_out, "drag_flow_loss", None)
             drag_expert = getattr(raw_policy, "drag_expert", None) if raw_policy is not None else None
-            if self.enable_flow_drag and target_drag is not None and drag_expert is not None and context is not None:
+            if self.enable_flow_drag and forward_drag_loss is not None:
+                loss_drag = forward_drag_loss.float()
+                total_loss = total_loss + self.weight_drag * loss_drag
+            elif self.enable_flow_drag and target_drag is not None and drag_expert is not None and context is not None:
                 td_f = target_drag.to(device=dev, dtype=torch.float32)
                 c_f = context.float()
                 sp_f = cursor_pre_xy.to(device=dev, dtype=torch.float32) if cursor_pre_xy is not None else actual_target_xy
@@ -2800,6 +2806,24 @@ class UnifiedMultiTaskLoss(nn.Module):
                         loss_modifier = F.binary_cross_entropy_with_logits(pred_mod.float(), tm_f)
                     total_loss = total_loss + self.weight_modifier * loss_modifier
 
+            loss_pruner = zero_f32
+            pruner_target_retention = torch.ones((), device=dev, dtype=torch.float32)
+            pruner_raw = model_out.get("pruner_raw_scores") if isinstance(model_out, dict) else None
+            pruner_coords = model_out.get("pruner_coords") if isinstance(model_out, dict) else None
+            pruner_masks = model_out.get("pruner_keep_masks") if isinstance(model_out, dict) else None
+            if pruner_raw and pruner_coords and pruner_masks and self.weight_pruner > 0.0:
+                from avcs.models.stage2_wiring import compute_pruner_salience_loss
+
+                loss_pruner, pruner_target_retention = compute_pruner_salience_loss(
+                    pruner_raw,
+                    pruner_coords,
+                    pruner_masks,
+                    actual_target_xy,
+                    target_bboxes=target_bboxes,
+                    spatial_loss_mask=sp_mask,
+                )
+                total_loss = total_loss + self.weight_pruner * loss_pruner
+
             return {
                 "loss": total_loss,
                 "total_loss": total_loss,
@@ -2818,6 +2842,8 @@ class UnifiedMultiTaskLoss(nn.Module):
                 "loss_drag": loss_drag,
                 "loss_hid": loss_hid,
                 "loss_modifier": loss_modifier,
+                "loss_pruner": loss_pruner,
+                "pruner_target_retention": pruner_target_retention,
                 "loss_subpixel_gated": loss_subpixel_gated,
                 "subpixel_pos_frac": subpixel_pos_frac,
             }

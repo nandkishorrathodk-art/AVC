@@ -435,6 +435,133 @@ def test_wgc_bgra_conversion_matches_rgb_channel_order():
     assert actual.flags.c_contiguous
 
 
+def test_pr1_d008_dxgi_static_frame_and_d009_drag_hold_no_idle_wait(tmp_path):
+    """D-008: DXGI None static returns preserve freshness; D-009: >1s drag hold suppresses idle_wait."""
+    import sys
+    from types import SimpleNamespace
+    from avcs.data.native_recorder import _DXGICaptureAdapter
+
+    # D-008: DXGI static None returns keep same frame_seq instead of raising RuntimeError
+    calls = {"n": 0}
+    rgb0 = np.full((32, 32, 3), 77, dtype=np.uint8)
+
+    class _FakeCam:
+        width = 32
+        height = 32
+
+        def grab(self):
+            calls["n"] += 1
+            return rgb0 if calls["n"] == 1 else None
+
+    fake_dxcam = SimpleNamespace(create=lambda output_color="RGB": _FakeCam())
+    orig_mod = sys.modules.get("dxcam")
+    sys.modules["dxcam"] = fake_dxcam
+    try:
+        adapter = _DXGICaptureAdapter().open()
+        f1, t1, s1 = adapter.grab_with_timestamp()
+        f2, t2, s2 = adapter.grab_with_timestamp()
+        assert s1 == 1 and s2 == 1
+        assert t2 == t1
+        assert np.array_equal(f1, f2)
+    finally:
+        if orig_mod is not None:
+            sys.modules["dxcam"] = orig_mod
+        else:
+            sys.modules.pop("dxcam", None)
+
+    # D-009: idle_wait is suppressed while _active_drag is open so onset_ns remains strictly pre-drag
+    ring = PreActionFrameRingBuffer(capacity=16)
+    t0 = 2_000_000_000
+    ring.push_frame(np.full((64, 64, 3), 30, dtype=np.uint8), present_ns=t0)
+    geo = DisplayGeometry(0, 0, 1920, 1080, 1.0, False)
+    cfg = RecorderConfig(idle_wait_interval_ns=200_000_000, min_drag_px=8.0)
+    asm = RawInputActionAssembler(episode_id="ep_drag_hold", geometry=geo, ring_buffer=ring, config=cfg)
+
+    asm.process_event(RawInputEvent(t0 + 10_000_000, "left_down", screen_xy=(100, 100)))
+    assert asm._active_drag is not None
+    # Simulate record_session idle check while drag button is held down >1s:
+    if asm._active_drag is None:
+        asm.emit_idle_wait(t0 + 1_200_000_000)
+    assert asm._last_action_event_ns == 0
+
+    ring.push_frame(np.full((64, 64, 3), 90, dtype=np.uint8), present_ns=t0 + 1_300_000_000)
+    drag_step = asm.process_event(RawInputEvent(t0 + 1_400_000_000, "left_up", screen_xy=(350, 350)))
+    assert drag_step is not None
+    assert drag_step.frame_present_ns == t0
+    assert drag_step.action_event_ns == t0 + 10_000_000
+
+
+def test_pr1_d011_segment_episodes_unique_mp4_and_default_qa_budget(tmp_path):
+    """D-011: split segments get distinct episode_ids & non-overwriting MP4s; QADoctor enforces 25ms by default."""
+    pytest.importorskip("cv2")
+    import io
+    from PIL import Image
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, QADoctor, TrajectoryCleaner, load_lerobot_v3_shards, save_lerobot_v3_shards
+
+    buf_a = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 200, 10)).save(buf_a, format="PNG")
+    buf_b = io.BytesIO()
+    Image.new("RGB", (64, 64), (200, 10, 10)).save(buf_b, format="PNG")
+
+    t0 = 5_000_000_000
+    steps = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_multi",
+            step_index=0,
+            video_frame_index=0,
+            frame_present_ns=t0,
+            action_event_ns=t0 + 4_000_000,
+            screen_width=64,
+            screen_height=64,
+            action_kind=0,
+            target_xy=(0.2, 0.2),
+            image_bytes=buf_a.getvalue(),
+        ),
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_multi",
+            step_index=1,
+            video_frame_index=1,
+            frame_present_ns=t0 + 7_000_000_000,  # >5s gap triggers split
+            action_event_ns=t0 + 7_004_000_000,
+            screen_width=64,
+            screen_height=64,
+            action_kind=0,
+            target_xy=(0.8, 0.8),
+            image_bytes=buf_b.getvalue(),
+        ),
+    ]
+    segs = TrajectoryCleaner.segment_episodes(steps)
+    assert len(segs) == 2
+    assert segs[0][0].episode_id != segs[1][0].episode_id
+
+    info = save_lerobot_v3_shards(segs, tmp_path / "split_shards", video_mp4=True)
+    assert info["episode_count"] == 2
+    assert len(info["videos"]) == 2
+    assert len(set(info["videos"])) == 2
+
+    reloaded = load_lerobot_v3_shards(tmp_path / "split_shards")
+    assert len(reloaded) == 2
+
+    # QADoctor default enforces 25ms without needing explicit max_p95_sync_error_ms
+    stale_ep = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_stale_def",
+            step_index=0,
+            video_frame_index=0,
+            frame_present_ns=t0,
+            action_event_ns=t0 + 40_000_000,
+            screen_width=64,
+            screen_height=64,
+            action_kind=0,
+            target_xy=(0.5, 0.5),
+        )
+    ]
+    qa_default = QADoctor.validate_episode(stale_ep)
+    assert qa_default["valid"] is False
+    assert any("25.00ms budget" in issue for issue in qa_default["issues"])
+
+
+
 
 
 

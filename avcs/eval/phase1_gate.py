@@ -271,7 +271,8 @@ def run_phase1_gate(
         and osw_report["env_flags"]["require_a11y_tree"] is False
     )
     gate_cfg = cfg.get("gate1", {}) if isinstance(cfg.get("gate1"), dict) else {}
-    min_sd_acc = float(gate_cfg.get("min_showdown_accuracy", 0.65))
+    min_sd_raw = float(gate_cfg.get("min_showdown_accuracy", 0.65))
+    min_sd_acc = min_sd_raw * 100.0 if 0.0 < min_sd_raw <= 1.0 else min_sd_raw
     sd_strict_acc = float(sd_report.get("strict_accuracy", 0.0))
     accuracy_gate_passed = bool(sd_strict_acc >= min_sd_acc)
     gate_passed = harness_passed if smoke else bool(harness_passed and accuracy_gate_passed)

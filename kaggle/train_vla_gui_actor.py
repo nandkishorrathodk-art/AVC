@@ -1232,7 +1232,7 @@ class GroundingDataset(Dataset):
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
             f"[LEAKAGE GATE] {self.leakage_filtered_count} held-out records filtered; "
-            f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the 5ms sync/validity gate."
+            f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the 25ms sync/validity gate."
         )
 
     def _is_held_out_leakage(self, identifier: str) -> bool:
@@ -2745,6 +2745,12 @@ def load_checkpoint_into_model(
     if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
         model.backbone.multi_patch_pointer_head.float()
     head_missing = [k for k in missing if not k.startswith("backbone.")]
+    pruner_loaded = (
+        any(k.startswith("token_pruner.") for k in cleaned_state)
+        and not any(k.startswith("token_pruner.") for k in head_missing)
+    )
+    if hasattr(model, "token_pruner_weights_loaded") and pruner_loaded:
+        model.token_pruner_weights_loaded = True
     logger.info(
         f"[RESUME] Loaded {len(cleaned_state)} tensors from {ckpt_file} "
         f"(epoch={ckpt.get('epoch', 0)}, head_missing={len(head_missing)}, unexpected={len(unexpected)})"
@@ -2954,6 +2960,8 @@ def run_ddp_training(
     enable_key_payload: bool = False,
     epoch_showdown_samples: int = 0,
     showdown_max_pixels: int = 1003520,
+    target_token_budget: int = 400,
+    weight_pruner: float = 1.0,
 ) -> None:
     use_preserve_aspect = (
         bool(preserve_aspect)
@@ -3021,6 +3029,9 @@ def run_ddp_training(
             lora_layers=eff_lora_layers,
             lora_r=lora_r,
             train_pointer_head=not freeze_pointer_head,
+            enable_token_pruning=use_token_pruning,
+            train_token_pruner=use_token_pruning,
+            target_token_budget=target_token_budget,
             enable_rolling_kv=use_rolling_kv,
             enable_flow_drag=enable_flow_drag,
         )
@@ -3089,9 +3100,13 @@ def run_ddp_training(
     )
 
     effective_micro_bs = (
-        int(micro_batch_size)
-        if micro_batch_size and int(micro_batch_size) > 0
-        else (1 if (lora_layers > 0 and device.type == "cuda" and not is_dry_backbone) else min(batch_size, 2 if (device.type == "cuda" and not is_dry_backbone) else batch_size))
+        1
+        if use_rolling_kv
+        else (
+            int(micro_batch_size)
+            if micro_batch_size and int(micro_batch_size) > 0
+            else (1 if (lora_layers > 0 and device.type == "cuda" and not is_dry_backbone) else min(batch_size, 2 if (device.type == "cuda" and not is_dry_backbone) else batch_size))
+        )
     )
     effective_micro_bs = max(1, min(int(batch_size), effective_micro_bs))
     accum_batches = max(1, int(grad_accum_steps))
@@ -3192,6 +3207,7 @@ def run_ddp_training(
         weight_coord_l1=(0.0 if freeze_pointer_head else 10.0),
         weight_coord_l2=(0.0 if freeze_pointer_head else 10.0),
         weight_patch_ce=(0.0 if freeze_pointer_head else 5.0),
+        weight_pruner=float(weight_pruner),
         enable_scroll=enable_scroll,
         enable_flow_drag=enable_flow_drag,
         enable_key_payload=enable_key_payload,
@@ -3269,11 +3285,6 @@ def run_ddp_training(
             target_hid = batch["target_hid"].to(device) if "target_hid" in batch else None
             target_modifiers = batch["target_modifiers"].to(device) if "target_modifiers" in batch else None
             ep_ids = batch.get("episode_id")
-            if use_rolling_kv and ep_ids is not None and len(ep_ids) > 0:
-                first_ep = str(ep_ids[0])
-                if first_ep != cur_ep_id:
-                    cur_ep_id = first_ep
-                    ep_memory_state = RollingMemoryState(max_history_steps=16)
 
             b_len = target_actions.shape[0]
             n_chunks = max(1, math.ceil(b_len / effective_micro_bs))
@@ -3310,13 +3321,27 @@ def run_ddp_training(
                 )
 
                 with sync_ctx:
-                    if model_backend == "gui_actor_3b" and (use_rolling_kv or enable_flow_drag):
+                    sub_mem_state = None
+                    if use_rolling_kv:
+                        if ep_ids is not None and s < len(ep_ids):
+                            sub_eps = {str(ep_ids[idx]) for idx in range(s, e)}
+                            if len(sub_eps) == 1:
+                                ep_key = next(iter(sub_eps))
+                                if ep_key != cur_ep_id:
+                                    cur_ep_id = ep_key
+                                    ep_memory_state = RollingMemoryState(max_history_steps=16)
+                                sub_mem_state = ep_memory_state
+                        else:
+                            sub_mem_state = ep_memory_state
+                    if model_backend == "gui_actor_3b" and (use_rolling_kv or enable_flow_drag or use_token_pruning):
                         outputs = model(
                             sub_images,
                             queries=sub_queries,
-                            memory_state=ep_memory_state,
-                            prev_actions=sub_prev_act,
+                            memory_state=sub_mem_state,
+                            prev_actions=(sub_prev_act if (use_rolling_kv or enable_flow_drag) else None),
                             cursor_pre_xy=sub_cursor_pre,
+                            target_drag=(sub_drag if enable_flow_drag else None),
+                            drag_mask=((sub_actions == 4) if enable_flow_drag else None),
                         )
                     else:
                         outputs = model(sub_images, queries=sub_queries)
@@ -3498,13 +3523,16 @@ def run_ddp_training(
                 flush=True,
             )
 
+        unwrapped = model.module if hasattr(model, "module") else model
+        if use_token_pruning and valid_step_count > 0 and hasattr(unwrapped, "token_pruner_weights_loaded"):
+            unwrapped.token_pruner_weights_loaded = True
+
         # Distributed Held-Out Validation Evaluation at Epoch End (Capped at 200 samples; prevents NCCL timeout)
         val_sharp_acc = 0.0
         val_sub_acc = 0.0
         val_strict_acc = 0.0
         val_patch_acc = 0.0
         if val_dataloader is not None and len(val_dataloader) > 0 and not dry_run:
-            unwrapped = model.module if hasattr(model, "module") else model
             unwrapped.eval()
             local_sharp_hits = 0
             local_sub_hits = 0
@@ -3513,6 +3541,7 @@ def run_ddp_training(
             local_loss_acc = 0.0
             local_batches = 0
 
+            val_ep_memories: Dict[str, RollingMemoryState] = {}
             with torch.no_grad():
                 for v_batch in val_dataloader:
                     v_imgs = v_batch["image"].to(device) if is_dry_backbone else v_batch["image"]
@@ -3522,7 +3551,25 @@ def run_ddp_training(
                     v_act_mask = v_batch["action_loss_mask"].to(device) if "action_loss_mask" in v_batch else None
                     v_sp_mask = v_batch["spatial_loss_mask"].to(device) if "spatial_loss_mask" in v_batch else None
 
-                    v_out = unwrapped(v_imgs, queries=v_batch.get("instruction"))
+                    v_ep_ids = v_batch.get("episode_id")
+                    if (
+                        model_backend == "gui_actor_3b"
+                        and use_rolling_kv
+                        and v_ep_ids is not None
+                        and len(set(str(x) for x in v_ep_ids)) == 1
+                    ):
+                        v_ms = val_ep_memories.setdefault(str(v_ep_ids[0]), RollingMemoryState(max_history_steps=16))
+                        v_prev = v_batch["prev_action"].to(device) if "prev_action" in v_batch else None
+                        v_cpre = v_batch["cursor_pre_xy"].to(device) if "cursor_pre_xy" in v_batch else None
+                        v_out = unwrapped(
+                            v_imgs,
+                            queries=v_batch.get("instruction"),
+                            memory_state=v_ms,
+                            prev_actions=v_prev,
+                            cursor_pre_xy=v_cpre,
+                        )
+                    else:
+                        v_out = unwrapped(v_imgs, queries=v_batch.get("instruction"))
                     v_loss_dict = criterion(
                         model_out=v_out,
                         target_actions=v_actions,
@@ -3727,6 +3774,7 @@ def run_ddp_training(
                 "model_backend": model_backend,
                 "pointer_frozen": bool(freeze_pointer_head),
                 "rolling_kv_enabled": bool(use_rolling_kv),
+                "token_pruner_trained": bool(use_token_pruning and getattr(unwrapped, "token_pruner_weights_loaded", False)),
                 "scroll_head_trained": bool(enable_scroll),
                 "flow_drag_trained": bool(enable_flow_drag),
                 "key_payload_trained": bool(enable_key_payload),
@@ -3824,6 +3872,8 @@ def main():
     parser.add_argument("--no-early-abort", action="store_true", help="Disable the Epoch 1 early-abort gate")
     parser.add_argument("--dataset-paths", nargs="*", default=None, help="Explicit dataset JSONL / directory paths")
     parser.add_argument("--enable-token-pruning", action="store_true", help="Enable ShowUI token pruner (PAUSED by default)")
+    parser.add_argument("--target-token-budget", type=int, default=400, help="Target visual token budget when --enable-token-pruning is active (default: 400)")
+    parser.add_argument("--weight-pruner", type=float, default=1.0, help="Salience loss weight for ShowUITokenPruner training (default: 1.0)")
     parser.add_argument("--enable-rolling-kv", action="store_true", help="Enable rolling KV memory (PAUSED by default)")
     parser.add_argument(
         "--model-backend",
@@ -3940,6 +3990,8 @@ def main():
         enable_key_payload=args.enable_key_payload,
         epoch_showdown_samples=args.epoch_showdown_samples,
         showdown_max_pixels=args.showdown_max_pixels,
+        target_token_budget=args.target_token_budget,
+        weight_pruner=args.weight_pruner,
     )
 
 

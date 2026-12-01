@@ -61,7 +61,7 @@ def audit_recorded_coverage(
                     continue
                 if min_dpi_scale is not None and float(ep[0].dpi_scale) < float(min_dpi_scale):
                     continue
-                qa = QADoctor.validate_episode(ep)
+                qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=25.0)
                 if qa["valid"]:
                     qa_passed += 1
                 ep_cnt = Counter(ACTION_VOCAB_10[s.action_kind] for s in ep if 0 <= s.action_kind < len(ACTION_VOCAB_10))
@@ -297,6 +297,8 @@ def run_phase3_overfit_check(
 
     ckpt_rolling_kv = False
     ckpt_flow_drag = False
+    ckpt_scroll = False
+    ckpt_key_payload = False
     if checkpoint_path and Path(checkpoint_path).is_file():
         try:
             raw_meta = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -310,6 +312,8 @@ def run_phase3_overfit_check(
                     raw_meta.get("flow_drag_trained")
                     or (isinstance(sd_keys, dict) and any(str(k).startswith("drag_expert.") for k in sd_keys))
                 )
+                ckpt_scroll = bool(raw_meta.get("scroll_head_trained"))
+                ckpt_key_payload = bool(raw_meta.get("key_payload_trained"))
         except Exception:
             pass
 
@@ -325,6 +329,13 @@ def run_phase3_overfit_check(
     if not samples:
         raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
 
+    has_drag_samples = any(int(s["action_idx"]) == 4 for s in samples)
+    has_scroll_samples = any(int(s["action_idx"]) == 5 for s in samples)
+    has_key_samples = any(int(s["action_idx"]) == 6 and int(s.get("hid_target", -1)) >= 0 for s in samples)
+    eff_enable_drag = bool(ckpt_flow_drag or (int(steps) > 0 and has_drag_samples))
+    eff_enable_scroll = bool(ckpt_scroll or (int(steps) > 0 and has_scroll_samples))
+    eff_enable_key = bool(ckpt_key_payload or (int(steps) > 0 and has_key_samples))
+
     if model_backend == "gui_actor_3b":
         model = MSGUIActorSinglePassVLA(
             dry_run=use_dry,
@@ -332,7 +343,8 @@ def run_phase3_overfit_check(
             lora_layers=0,
             train_pointer_head=True,
             enable_rolling_kv=ckpt_rolling_kv,
-            enable_flow_drag=ckpt_flow_drag,
+            enable_flow_drag=eff_enable_drag,
+            enable_token_pruning=False,
         )
         if checkpoint_path and not use_dry:
             load_checkpoint_into_model(model, checkpoint_path)
@@ -379,6 +391,9 @@ def run_phase3_overfit_check(
         weight_coord_l1=10.0,
         weight_coord_l2=10.0,
         weight_patch_ce=5.0,
+        enable_scroll=eff_enable_scroll,
+        enable_flow_drag=eff_enable_drag,
+        enable_key_payload=eff_enable_key,
     )
     trainable = [p for p in model.parameters() if p.requires_grad]
     for p in trainable:
@@ -393,6 +408,12 @@ def run_phase3_overfit_check(
     target_actions = torch.tensor([s["action_idx"] for s in samples], dtype=torch.long, device=device)
     target_coords = torch.tensor([s["target_xy"] for s in samples], dtype=torch.float32, device=device)
     target_bboxes = torch.tensor([s["target_bbox"] for s in samples], dtype=torch.float32, device=device)
+    target_scroll = torch.tensor([s["scroll_target"] for s in samples], dtype=torch.float32, device=device)
+    target_drag = torch.tensor([s["drag_target"] for s in samples], dtype=torch.float32, device=device)
+    target_hid = torch.tensor([s["hid_target"] for s in samples], dtype=torch.long, device=device)
+    target_modifiers = torch.tensor([s["modifier_target"] for s in samples], dtype=torch.float32, device=device)
+    prev_actions_all = torch.tensor([s["prev_action_idx"] for s in samples], dtype=torch.long, device=device)
+    cursor_pre_all = torch.tensor([s["cursor_pre_xy"] for s in samples], dtype=torch.float32, device=device)
 
     n_samples = len(samples)
     if (not uniform_shapes) or ckpt_rolling_kv:
@@ -418,16 +439,45 @@ def run_phase3_overfit_check(
         optimizer.zero_grad()
         step_loss_acc = 0.0
         n_chunks = max(1, math.ceil(n_samples / mb))
+        train_ep_memories: Dict[str, RollingMemoryState] = {}
         for s_idx in range(0, n_samples, mb):
             e_idx = min(n_samples, s_idx + mb)
             chunk_weight = float(e_idx - s_idx) / float(n_samples)
-            out = model(_slice_imgs(s_idx, e_idx), queries=queries[s_idx:e_idx])
+            sub_act = target_actions[s_idx:e_idx]
+            sub_drag = target_drag[s_idx:e_idx]
+            sub_cpre = cursor_pre_all[s_idx:e_idx]
+            sub_prev = prev_actions_all[s_idx:e_idx]
+            if model_backend == "gui_actor_3b" and (ckpt_rolling_kv or eff_enable_drag):
+                sub_ms = None
+                if ckpt_rolling_kv and (e_idx - s_idx == 1):
+                    eid = str(samples[s_idx].get("episode_id") or "ep")
+                    sub_ms = train_ep_memories.setdefault(eid, RollingMemoryState(max_history_steps=16))
+                out = model(
+                    _slice_imgs(s_idx, e_idx),
+                    queries=queries[s_idx:e_idx],
+                    memory_state=sub_ms,
+                    prev_actions=sub_prev,
+                    cursor_pre_xy=sub_cpre,
+                    target_drag=(sub_drag if eff_enable_drag else None),
+                    drag_mask=((sub_act == 4) if eff_enable_drag else None),
+                )
+            else:
+                out = model(_slice_imgs(s_idx, e_idx), queries=queries[s_idx:e_idx])
             loss_dict = criterion(
                 model_out=out,
-                target_actions=target_actions[s_idx:e_idx],
+                target_actions=sub_act,
                 target_coords=target_coords[s_idx:e_idx],
+                target_scroll=target_scroll[s_idx:e_idx],
+                target_drag=sub_drag,
+                raw_policy=model,
+                cursor_pre_xy=sub_cpre,
                 target_bboxes=target_bboxes[s_idx:e_idx],
                 action_class_weights=action_class_weights,
+                scroll_mask=(sub_act == 5),
+                drag_mask=(sub_act == 4),
+                target_hid=target_hid[s_idx:e_idx],
+                target_modifiers=target_modifiers[s_idx:e_idx],
+                key_mask=(sub_act == 6),
             )
             loss = loss_dict["loss"]
             if not torch.isfinite(loss):

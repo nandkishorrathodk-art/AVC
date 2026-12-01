@@ -230,6 +230,9 @@ class _DXGICaptureAdapter(BaseCaptureAdapter):
     def __init__(self) -> None:
         self._cam: Any = None
         self._geo: Optional[DisplayGeometry] = None
+        self._last_rgb: Optional[np.ndarray] = None
+        self._last_cap_ns: int = 0
+        self._frame_seq: int = 0
 
     def open(self) -> "_DXGICaptureAdapter":
         import dxcam  # type: ignore[import-not-found]
@@ -239,13 +242,24 @@ class _DXGICaptureAdapter(BaseCaptureAdapter):
         self._geo = DisplayGeometry(0, 0, int(w), int(h), 1.0, True)
         return self
 
-    def grab(self) -> np.ndarray:
+    def grab_with_timestamp(self, timeout_s: float = 0.016) -> Tuple[np.ndarray, int, int]:
+        """Returns `(rgb, present_ns, frame_seq)` advancing `frame_seq` only on DXGI updates (D-008)."""
+        del timeout_s
         if self._cam is None:
             self.open()
         frame = self._cam.grab()
-        if frame is None:
-            raise RuntimeError("DXGI returned empty frame")
-        return np.asarray(frame, dtype=np.uint8)
+        now_ns = time.perf_counter_ns()
+        if frame is not None:
+            self._last_rgb = np.asarray(frame, dtype=np.uint8)
+            self._last_cap_ns = now_ns
+            self._frame_seq += 1
+        elif self._last_rgb is None:
+            raise RuntimeError("DXGI returned empty frame before initial capture")
+        return self._last_rgb, self._last_cap_ns, self._frame_seq
+
+    def grab(self) -> np.ndarray:
+        rgb, _, _ = self.grab_with_timestamp()
+        return rgb
 
     def close(self) -> None:
         if self._cam is not None:
@@ -1457,7 +1471,12 @@ class ZeroLagWindowsRecorder:
                         stop_requested = True
                 except queue.Empty:
                     now_ns = time.perf_counter_ns()
-                    if (now_ns - last_activity_ns) >= self.config.idle_wait_interval_ns:
+                    # Guardrail (D-009): never emit idle_wait while mouse button is held for a drag,
+                    # otherwise _last_action_event_ns advances past drag onset and leaks post-drag frames.
+                    if (
+                        assembler._active_drag is None
+                        and (now_ns - last_activity_ns) >= self.config.idle_wait_interval_ns
+                    ):
                         step = assembler.emit_idle_wait(now_ns)
                         last_activity_ns = now_ns
                         if step is not None and on_step is not None:

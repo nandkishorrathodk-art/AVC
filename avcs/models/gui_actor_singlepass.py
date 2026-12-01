@@ -659,6 +659,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         max_history_steps: int = 16,
         dry_run: bool = False,
         enable_token_pruning: bool = False,
+        train_token_pruner: bool = False,
         target_token_budget: int = 400,
         min_token_budget: int = 64,
         type_text_burst_decoder: Optional[Any] = None,
@@ -676,6 +677,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         self.lora_config: Optional[Dict[str, Any]] = None
         self.generate_calls = 0
         self.enable_token_pruning = bool(enable_token_pruning)
+        self.train_token_pruner = bool(train_token_pruner)
         self.target_token_budget = max(1, int(target_token_budget))
         self.min_token_budget = max(1, int(min_token_budget))
         self.token_pruner = (
@@ -684,14 +686,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 target_budget=self.target_token_budget,
                 min_budget=self.min_token_budget,
             )
-            if self.enable_token_pruning
+            if (self.enable_token_pruning or self.train_token_pruner)
             else None
         )
         self.token_pruner_weights_loaded = False
         self.type_text_burst = ConditionalTypeTextBurst(type_text_burst_decoder)
 
         if dry_run:
-            from avcs.models.vla_cortex import ShowUITokenPruner  # noqa: F401
             self.backbone = nn.Module()
             self.backbone.multi_patch_pointer_head = _DryVisionHead(backbone_hidden_dim, min(256, query_dim))
             self.dry_img_proj = nn.Linear(3, backbone_hidden_dim)
@@ -960,6 +961,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         memory_state: Optional[RollingMemoryState] = None,
         prev_actions: Optional[torch.Tensor] = None,
         cursor_pre_xy: Optional[torch.Tensor] = None,
+        target_drag: Optional[torch.Tensor] = None,
+        drag_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Projects pointer state through optional RollingKV + ParallelActionHeads + FlowMatchingDragExpert."""
         device = ptr_stack.device
@@ -983,6 +986,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
                     fused_q = self.rolling_memory.update_and_fuse(fused_q.unsqueeze(1), fused_q, memory_state)
             act_out = self.action_heads(fused_q)
             drag_traj: Optional[torch.Tensor] = None
+            drag_flow_loss: Optional[torch.Tensor] = None
             if self.enable_flow_drag and self.drag_expert is not None:
                 start_pos = (
                     cursor_pre_xy.to(device=device, dtype=torch.float32)
@@ -990,6 +994,29 @@ class MSGUIActorSinglePassVLA(nn.Module):
                     else subpixel_coords.detach().float()
                 )
                 drag_traj = self.drag_expert.generate_trajectory(cond=fused_q, start_pos=start_pos, num_steps=5)
+                if self.training and target_drag is not None:
+                    td_f = target_drag.to(device=device, dtype=torch.float32)
+                    if drag_mask is not None:
+                        dm = drag_mask.to(device=device, dtype=torch.bool).reshape(-1)
+                        if dm.any():
+                            drag_flow_loss = self.drag_expert.compute_loss(
+                                target_trajectory=td_f[dm],
+                                cond=fused_q[dm],
+                                start_pos=start_pos[dm],
+                            ).float()
+                        else:
+                            # Guardrail (M-007): keep all drag_expert parameters in the DDP graph on non-drag batches.
+                            drag_flow_loss = 0.0 * self.drag_expert.compute_loss(
+                                target_trajectory=td_f,
+                                cond=fused_q,
+                                start_pos=start_pos,
+                            ).float().sum()
+                    else:
+                        drag_flow_loss = self.drag_expert.compute_loss(
+                            target_trajectory=td_f,
+                            cond=fused_q,
+                            start_pos=start_pos,
+                        ).float()
 
         out_dict: Dict[str, Any] = {
             "action_logits": act_out.action_logits.float(),
@@ -1013,6 +1040,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         }
         if drag_traj is not None:
             out_dict["drag_trajectory"] = drag_traj.float()
+        if drag_flow_loss is not None:
+            out_dict["drag_flow_loss"] = drag_flow_loss
         return out_dict
 
     def _forward_dry(
@@ -1022,6 +1051,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         memory_state: Optional[RollingMemoryState] = None,
         prev_actions: Optional[torch.Tensor] = None,
         cursor_pre_xy: Optional[torch.Tensor] = None,
+        target_drag: Optional[torch.Tensor] = None,
+        drag_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         device = next(self.query_proj.parameters()).device
         pil_list = _standardize_pil_batch(images)
@@ -1057,34 +1088,89 @@ class MSGUIActorSinglePassVLA(nn.Module):
         if temporal_delta is not None:
             pointer_hidden = pointer_hidden + temporal_delta.to(dtype=pointer_hidden.dtype)
 
+        pruner_raw_scores: List[torch.Tensor] = []
+        pruner_coords_list: List[torch.Tensor] = []
+        pruner_keep_masks: List[torch.Tensor] = []
+        if self.enable_token_pruning and not self.token_pruner_weights_loaded and not self.training:
+            raise RuntimeError("ShowUI sequence pruning is disabled until trained token_pruner weights are loaded")
+        active_patch_feats = patch_feats
+        active_coords: Optional[List[torch.Tensor]] = None
+        active_keep_indices: Optional[List[torch.Tensor]] = None
+        if self.token_pruner is not None:
+            active_coords = []
+            active_keep_indices = []
+            for i in range(b):
+                pruned = self.token_pruner(
+                    patch_feats[i : i + 1],
+                    cursor_xy=(cursor_pre_xy[i : i + 1] if (cursor_pre_xy is not None and not self.training) else None),
+                    target_budget=self.target_token_budget,
+                    grid_hw=(gh, gw),
+                )
+                raw_sc = pruned.raw_scores[0] if pruned.raw_scores is not None else pruned.scores[0]
+                pruner_raw_scores.append(raw_sc)
+                pruner_coords_list.append(coords)
+                pruner_keep_masks.append(pruned.keep_mask[0])
+                active_keep_indices.append(pruned.indices[0])
+                active_coords.append(pruned.coords[0].float())
+
         attn_list = []
         sub_list = []
         soft_list = []
         for i in range(b):
-            attn_i, _ = self.backbone.multi_patch_pointer_head(patch_feats[i], pointer_hidden[i : i + 1])
+            feats_i = (
+                active_patch_feats[i, active_keep_indices[i]]
+                if active_keep_indices is not None
+                else active_patch_feats[i]
+            )
+            coords_i = active_coords[i] if active_coords is not None else coords
+            attn_i, _ = self.backbone.multi_patch_pointer_head(feats_i, pointer_hidden[i : i + 1])
             attn_list.append(attn_i.float())
-            soft_list.append(torch.matmul(attn_i.float(), coords).squeeze(0))
-            rx, ry = ms_region_point_from_attn(attn_i, gw, gh)
+            soft_list.append(torch.matmul(attn_i.float(), coords_i).squeeze(0))
+            if active_keep_indices is not None:
+                dense_attn = torch.zeros((gh * gw,), dtype=attn_i.dtype, device=attn_i.device)
+                dense_attn[active_keep_indices[i].to(attn_i.device)] = attn_i.reshape(-1)
+                rx, ry = ms_region_point_from_attn(dense_attn, gw, gh)
+            else:
+                rx, ry = ms_region_point_from_attn(attn_i, gw, gh)
             sub_list.append(torch.tensor([rx, ry], dtype=torch.float32, device=device))
 
-        attn_probs = torch.stack(attn_list, dim=0)
-        attn_logits = torch.log(attn_probs.clamp_min(1e-8))
+        if b == 1 or all(a.shape[-1] == attn_list[0].shape[-1] for a in attn_list):
+            attn_probs = torch.stack(attn_list, dim=0)
+            out_patch_coords = active_coords[0] if (active_coords is not None and b == 1) else (
+                torch.stack(active_coords, dim=0) if active_coords is not None else coords
+            )
+        else:
+            max_k = max(a.shape[-1] for a in attn_list)
+            attn_probs = torch.stack([F.pad(a, (0, max_k - a.shape[-1]), value=0.0) for a in attn_list], dim=0)
+            src_c = active_coords if active_coords is not None else [coords] * b
+            out_patch_coords = torch.stack([F.pad(c, (0, 0, 0, max_k - c.shape[0]), value=-1.0) for c in src_c], dim=0)
+
+        attn_logits = torch.log(attn_probs + 1e-12)
         target_coords = torch.stack(soft_list, dim=0)
         subpixel_coords = torch.stack(sub_list, dim=0)
 
-        return self._decode_temporal_and_actions(
+        out = self._decode_temporal_and_actions(
             pointer_hidden,
             target_coords=target_coords,
             subpixel_coords=subpixel_coords,
             attn_logits=attn_logits,
             attn_probs=attn_probs,
             grid_hw=(gh, gw),
-            patch_coords=coords,
+            patch_coords=out_patch_coords,
             backbone_overflow=False,
             memory_state=memory_state,
             prev_actions=prev_actions,
             cursor_pre_xy=cursor_pre_xy,
+            target_drag=target_drag,
+            drag_mask=drag_mask,
         )
+        out["original_visual_token_count"] = gh * gw
+        out["visual_token_count"] = int(attn_probs.shape[-1])
+        if pruner_raw_scores:
+            out["pruner_raw_scores"] = pruner_raw_scores
+            out["pruner_coords"] = pruner_coords_list
+            out["pruner_keep_masks"] = pruner_keep_masks
+        return out
 
     def forward(
         self,
@@ -1093,6 +1179,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         memory_state: Optional[RollingMemoryState] = None,
         prev_actions: Optional[torch.Tensor] = None,
         cursor_pre_xy: Optional[torch.Tensor] = None,
+        target_drag: Optional[torch.Tensor] = None,
+        drag_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         if isinstance(queries, str):
             batch_queries = [queries]
@@ -1108,6 +1196,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 memory_state=memory_state,
                 prev_actions=prev_actions,
                 cursor_pre_xy=cursor_pre_xy,
+                target_drag=target_drag,
+                drag_mask=drag_mask,
             )
 
         pil_images = _standardize_pil_batch(images)
@@ -1175,13 +1265,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask
             )
             self.backbone.rope_deltas = rope_deltas
-            original_visual_token_count = int((input_ids == img_tok_id).sum(dim=1).max().item())
-            pruned_visual_coords: Optional[List[torch.Tensor]] = None
-            keep_indices: List[torch.Tensor] = []
-            if self.enable_token_pruning and not self.token_pruner_weights_loaded:
-                raise RuntimeError("ShowUI sequence pruning is disabled until trained token_pruner weights are loaded")
-            if self.token_pruner is not None and pixel_values is not None and image_grid_thw is not None:
-                pruned_visual_coords = []
+
+        original_visual_token_count = int((input_ids == img_tok_id).sum(dim=1).max().item())
+        pruned_visual_coords: Optional[List[torch.Tensor]] = None
+        keep_indices: List[torch.Tensor] = []
+        pruner_raw_scores: List[torch.Tensor] = []
+        pruner_coords_full: List[torch.Tensor] = []
+        pruner_keep_masks: List[torch.Tensor] = []
+        if self.enable_token_pruning and not self.token_pruner_weights_loaded and not self.training:
+            raise RuntimeError("ShowUI sequence pruning is disabled until trained token_pruner weights are loaded")
+        if self.token_pruner is not None and pixel_values is not None and image_grid_thw is not None:
+            pruned_visual_coords = []
+            pruner_grad_ctx = torch.enable_grad() if (self.training and self.token_pruner is not None) else torch.no_grad()
+            with pruner_grad_ctx:
                 for i in range(b):
                     vis_idx = torch.nonzero(input_ids[i] == img_tok_id, as_tuple=False).flatten()
                     thw = image_grid_thw[0] if image_grid_thw.dim() == 1 else image_grid_thw[i]
@@ -1192,28 +1288,41 @@ class MSGUIActorSinglePassVLA(nn.Module):
                             f"ShowUI sequence pruning expected {gh * gw} visual tokens, found {vis_idx.numel()}"
                         )
                     cursor_i = None
-                    if cursor_pre_xy is not None:
+                    if cursor_pre_xy is not None and not self.training:
                         cursor_i = cursor_pre_xy[i : i + 1] if cursor_pre_xy.ndim > 1 else cursor_pre_xy.unsqueeze(0)
+                    vis_feats_i = inputs_embeds[i, vis_idx].unsqueeze(0)
+                    # Guardrail (M-001): detach frozen backbone embeddings when LoRA is off so
+                    # only token_pruner retains an autograd graph without bloating backbone VRAM.
+                    if not has_backbone_grad:
+                        vis_feats_i = vis_feats_i.detach()
                     pruned = self.token_pruner(
-                        inputs_embeds[i, vis_idx].unsqueeze(0),
+                        vis_feats_i,
                         cursor_xy=cursor_i,
                         target_budget=self.target_token_budget,
                         grid_hw=(gh, gw),
                     )
                     keep_indices.append(pruned.indices[0])
                     pruned_visual_coords.append(pruned.coords[0].float())
-                compressed = compress_visual_sequence(
-                    input_ids,
-                    inputs_embeds,
-                    attention_mask if attention_mask is not None else torch.ones_like(input_ids),
-                    position_ids,
-                    image_token_id=img_tok_id,
-                    keep_indices=keep_indices,
-                )
-                input_ids = compressed.input_ids
-                inputs_embeds = compressed.inputs_embeds
-                attention_mask = compressed.attention_mask
-                position_ids = compressed.position_ids
+                    pruner_raw_scores.append(pruned.raw_scores[0] if pruned.raw_scores is not None else pruned.scores[0])
+                    xs_full = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) / gw
+                    ys_full = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh
+                    my_f, mx_f = torch.meshgrid(ys_full, xs_full, indexing="ij")
+                    pruner_coords_full.append(torch.stack([mx_f.flatten(), my_f.flatten()], dim=-1))
+                    pruner_keep_masks.append(pruned.keep_mask[0])
+            compressed = compress_visual_sequence(
+                input_ids,
+                inputs_embeds,
+                attention_mask if attention_mask is not None else torch.ones_like(input_ids),
+                position_ids,
+                image_token_id=img_tok_id,
+                keep_indices=keep_indices,
+            )
+            input_ids = compressed.input_ids
+            inputs_embeds = compressed.inputs_embeds
+            attention_mask = compressed.attention_mask
+            position_ids = compressed.position_ids
+
+        with torch.enable_grad() if has_backbone_grad else torch.no_grad():
             base_out = self.backbone.model(
                 input_ids=None,
                 position_ids=position_ids,
@@ -1317,7 +1426,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 [F.pad(c, (0, 0, 0, max_k - c.shape[0]), value=-1.0) for c in coords_list], dim=0
             )
 
-        attn_logits = torch.log(attn_probs.clamp_min(1e-8))
+        attn_logits = torch.log(attn_probs + 1e-12)
         target_coords = torch.stack(soft_list, dim=0)
         subpixel_coords = torch.stack(sub_list, dim=0)
 
@@ -1337,10 +1446,16 @@ class MSGUIActorSinglePassVLA(nn.Module):
             memory_state=memory_state,
             prev_actions=prev_actions,
             cursor_pre_xy=cursor_pre_xy,
+            target_drag=target_drag,
+            drag_mask=drag_mask,
         )
         out["visual_token_count"] = int(attn_probs.shape[-1])
         out["original_visual_token_count"] = original_visual_token_count
         out["prefill_sequence_length"] = int(attention_mask.shape[-1]) if attention_mask is not None else int(input_ids.shape[-1])
+        if pruner_raw_scores:
+            out["pruner_raw_scores"] = pruner_raw_scores
+            out["pruner_coords"] = pruner_coords_full
+            out["pruner_keep_masks"] = pruner_keep_masks
         action_names = out.get("action_names") or []
         out["type_text_payload"] = None
         out["type_text_status"] = "not_requested"
