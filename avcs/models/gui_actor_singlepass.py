@@ -636,6 +636,32 @@ class _DryVisionHead(nn.Module):
         return attn, None
 
 
+class PatchLocalOffsetHead(nn.Module):
+    """Predict a normalized within-patch action point from visual and query features."""
+
+    def __init__(self, hidden_dim: int, feature_dim: int = 16, bottleneck_dim: int = 32) -> None:
+        super().__init__()
+        self.visual_proj = nn.Linear(hidden_dim, feature_dim, bias=False)
+        self.query_proj = nn.Linear(hidden_dim, feature_dim, bias=False)
+        self.proj = nn.Sequential(
+            nn.LayerNorm(feature_dim * 2),
+            nn.Linear(feature_dim * 2, bottleneck_dim),
+            nn.GELU(),
+            nn.Linear(bottleneck_dim, 2),
+        )
+        nn.init.zeros_(self.proj[-1].weight)
+        nn.init.zeros_(self.proj[-1].bias)
+
+    def forward(self, visual_features: torch.Tensor, pointer_query: torch.Tensor) -> torch.Tensor:
+        if visual_features.dim() != 2 or pointer_query.dim() != 1:
+            raise ValueError("expected visual_features (K,H) and pointer_query (H,)")
+        query = pointer_query.unsqueeze(0).expand(visual_features.shape[0], -1)
+        features = torch.cat(
+            (self.visual_proj(visual_features.float()), self.query_proj(query.float())), dim=-1
+        )
+        return 0.5 * torch.tanh(self.proj(features))
+
+
 class MSGUIActorSinglePassVLA(nn.Module):
     """Single-pass (0-generate) GUI-Actor-3B + AVCS ParallelActionHeads VLA.
 
@@ -680,16 +706,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
         self.train_token_pruner = bool(train_token_pruner)
         self.target_token_budget = max(1, int(target_token_budget))
         self.min_token_budget = max(1, int(min_token_budget))
+        self.token_pruner_weights_loaded = False
         self.token_pruner = (
             ShowUITokenPruner(
                 in_dim=self.backbone_hidden_dim,
                 target_budget=self.target_token_budget,
                 min_budget=self.min_token_budget,
+                enabled=self.enable_token_pruning,
+                trained=self.token_pruner_weights_loaded,
+                train_enabled=self.train_token_pruner,
             )
             if (self.enable_token_pruning or self.train_token_pruner)
             else None
         )
-        self.token_pruner_weights_loaded = False
         self.type_text_burst = ConditionalTypeTextBurst(type_text_burst_decoder)
 
         if dry_run:
@@ -736,6 +765,10 @@ class MSGUIActorSinglePassVLA(nn.Module):
                     flush=True,
                 )
             self.backbone.eval()
+            if type_text_burst_decoder is None:
+                # Reuse this same local VLA's language model for text payloads.
+                # This path is reached only after the action head selects type_text.
+                self.type_text_burst = ConditionalTypeTextBurst(self._decode_local_type_text_burst)
 
         self.query_proj = nn.Sequential(
             nn.Linear(self.backbone_hidden_dim, self.query_dim),
@@ -746,6 +779,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
             in_dim=self.query_dim,
             num_actions=len(ACTION_VOCAB_10),
         )
+        self.subpixel_offset_head = PatchLocalOffsetHead(self.backbone_hidden_dim)
+        self.subpixel_offset_weights_loaded = False
         self.rolling_memory: Optional[RollingKVMemory] = None
         self.prev_action_embed: Optional[nn.Embedding] = None
         self.cursor_proj: Optional[nn.Linear] = None
@@ -784,6 +819,14 @@ class MSGUIActorSinglePassVLA(nn.Module):
 
         if int(lora_layers) > 0 and not dry_run:
             self.enable_lora(lora_layers=int(lora_layers), r=int(lora_r))
+
+    def _sync_token_pruner_state(self) -> None:
+        """Synchronize fail-closed pruner gates with model flags and loaded weights."""
+        if self.token_pruner is None:
+            return
+        self.token_pruner.enabled = self.enable_token_pruning
+        self.token_pruner.trained = self.token_pruner_weights_loaded
+        self.token_pruner.train_enabled = self.train_token_pruner
 
     def enable_lora(
         self,
@@ -1044,6 +1087,70 @@ class MSGUIActorSinglePassVLA(nn.Module):
             out_dict["drag_flow_loss"] = drag_flow_loss
         return out_dict
 
+    def _attach_type_text_burst(
+        self,
+        out: Dict[str, Any],
+        pointer_states: torch.Tensor,
+        queries: Sequence[str],
+    ) -> Dict[str, Any]:
+        """Decode a bounded local text burst only for rows selected as ``type_text``.
+
+        The normal action path remains a single forward pass. The optional local
+        decoder is called after action selection and is never touched for other
+        actions, so non-typing ticks pay no generation/decoder cost.
+        """
+        action_names = list(out.get("action_names") or [])
+        payloads: List[Optional[str]] = [None] * len(action_names)
+        statuses = ["not_requested"] * len(action_names)
+        decoder_calls = 0
+        for index, action in enumerate(action_names):
+            if action != "type_text":
+                continue
+            instruction = queries[index] if index < len(queries) else ""
+            result = self.type_text_burst.decode_if_needed(
+                action,
+                pointer_states[index].detach().float(),
+                instruction,
+            )
+            payloads[index] = result.text
+            statuses[index] = result.status
+            decoder_calls += result.decoder_calls
+
+        # Keep the scalar fields for the single-frame live runtime; plural fields
+        # retain every row when the model is called with a batch.
+        out["type_text_payload"] = payloads[0] if payloads else None
+        out["type_text_status"] = statuses[0] if statuses else "not_requested"
+        out["type_text_payloads"] = payloads
+        out["type_text_statuses"] = statuses
+        out["type_text_decoder_calls"] = decoder_calls
+        out["generate_calls"] = self.generate_calls
+        return out
+
+    @torch.inference_mode()
+    def _decode_local_type_text_burst(self, _pointer_state: torch.Tensor, instruction: str) -> str:
+        """Generate a short typing payload with the same local VLA language model."""
+        tokenizer = getattr(self.processor, "tokenizer", None)
+        if tokenizer is None or not hasattr(self.backbone, "generate"):
+            raise RuntimeError("local text generation is unavailable")
+        prompt = (
+            "Return only the exact text the user wants typed. If no exact text is "
+            "specified, return an empty string.\nInstruction: "
+            f"{instruction}\nText:"
+        )
+        encoded = tokenizer(prompt, return_tensors="pt")
+        model_device = next(self.backbone.parameters()).device
+        encoded = {key: value.to(model_device) for key, value in encoded.items() if torch.is_tensor(value)}
+        self.generate_calls += 1
+        generated = self.backbone.generate(
+            **encoded,
+            max_new_tokens=64,
+            do_sample=False,
+            use_cache=True,
+        )
+        prompt_length = int(encoded["input_ids"].shape[-1])
+        new_tokens = generated[0, prompt_length:]
+        return tokenizer.decode(new_tokens, skip_special_tokens=True)
+
     def _forward_dry(
         self,
         images: Any,
@@ -1094,6 +1201,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         pruner_raw_scores: List[torch.Tensor] = []
         pruner_coords_list: List[torch.Tensor] = []
         pruner_keep_masks: List[torch.Tensor] = []
+        self._sync_token_pruner_state()
         if self.enable_token_pruning and not self.token_pruner_weights_loaded and not self.training:
             raise RuntimeError("ShowUI sequence pruning is disabled until trained token_pruner weights are loaded")
         active_patch_feats = patch_feats
@@ -1119,6 +1227,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         attn_list = []
         sub_list = []
         soft_list = []
+        offset_list = []
+        stride_list = []
         for i in range(b):
             feats_i = (
                 active_patch_feats[i, active_keep_indices[i]]
@@ -1135,7 +1245,24 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 rx, ry = ms_region_point_from_attn(dense_attn, gw, gh)
             else:
                 rx, ry = ms_region_point_from_attn(attn_i, gw, gh)
-            sub_list.append(torch.tensor([rx, ry], dtype=torch.float32, device=device))
+            use_local_offset = self.training or self.subpixel_offset_weights_loaded
+            local_offsets = (
+                self.subpixel_offset_head(feats_i, pointer_hidden[i])
+                if use_local_offset
+                else feats_i.new_zeros((feats_i.shape[0], 2), dtype=torch.float32)
+            )
+            offset_list.append(local_offsets)
+            best_idx = int(attn_i.reshape(-1).argmax().item())
+            patch_stride = attn_i.new_tensor((1.0 / gw, 1.0 / gh), dtype=torch.float32)
+            stride_list.append(patch_stride)
+            subpixel_point = (
+                coords_i[best_idx].float() + local_offsets[best_idx].detach() * patch_stride
+            ).clamp(0.0, 1.0)
+            sub_list.append(
+                subpixel_point
+                if use_local_offset
+                else torch.tensor([rx, ry], dtype=torch.float32, device=device)
+            )
 
         if b == 1 or all(a.shape[-1] == attn_list[0].shape[-1] for a in attn_list):
             attn_probs = torch.stack(attn_list, dim=0)
@@ -1167,6 +1294,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
             target_drag=target_drag,
             drag_mask=drag_mask,
         )
+        out = self._attach_type_text_burst(out, raw_pointer_hidden, queries)
+        max_offsets = max(offsets.shape[0] for offsets in offset_list)
+        out["subpixel_offsets"] = torch.stack(
+            [F.pad(offsets, (0, 0, 0, max_offsets - offsets.shape[0])) for offsets in offset_list], dim=0
+        )
+        out["patch_stride"] = torch.stack(stride_list, dim=0)
         out["original_visual_token_count"] = gh * gw
         out["visual_token_count"] = int(attn_probs.shape[-1])
         if pruner_raw_scores:
@@ -1275,6 +1408,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         pruner_raw_scores: List[torch.Tensor] = []
         pruner_coords_full: List[torch.Tensor] = []
         pruner_keep_masks: List[torch.Tensor] = []
+        self._sync_token_pruner_state()
         if self.enable_token_pruning and not self.token_pruner_weights_loaded and not self.training:
             raise RuntimeError("ShowUI sequence pruning is disabled until trained token_pruner weights are loaded")
         if self.token_pruner is not None and pixel_values is not None and image_grid_thw is not None:
@@ -1350,6 +1484,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         attn_list: List[torch.Tensor] = []
         sub_list: List[torch.Tensor] = []
         soft_list: List[torch.Tensor] = []
+        offset_list: List[torch.Tensor] = []
+        stride_list: List[torch.Tensor] = []
         ptr_vecs: List[torch.Tensor] = []
         coords_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
@@ -1420,7 +1556,24 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 rx, ry = ms_region_point_from_attn(dense_attn, gw, gh)
             else:
                 rx, ry = ms_region_point_from_attn(attn_f, gw, gh)
-            sub_list.append(torch.tensor([rx, ry], dtype=torch.float32, device=device))
+            use_local_offset = self.training or self.subpixel_offset_weights_loaded
+            local_offsets = (
+                self.subpixel_offset_head(vis_emb_i, ptr_query_i.squeeze(0))
+                if use_local_offset
+                else vis_emb_i.new_zeros((vis_emb_i.shape[0], 2), dtype=torch.float32)
+            )
+            offset_list.append(local_offsets)
+            best_idx = int(attn_f.reshape(-1).argmax().item())
+            patch_stride = attn_f.new_tensor((1.0 / gw, 1.0 / gh), dtype=torch.float32)
+            stride_list.append(patch_stride)
+            subpixel_point = (
+                coords_i[best_idx].float() + local_offsets[best_idx].detach() * patch_stride
+            ).clamp(0.0, 1.0)
+            sub_list.append(
+                subpixel_point
+                if use_local_offset
+                else torch.tensor([rx, ry], dtype=torch.float32, device=device)
+            )
 
         if b == 1 or all(a.shape[-1] == attn_list[0].shape[-1] for a in attn_list):
             attn_probs = torch.stack(attn_list, dim=0)
@@ -1456,22 +1609,18 @@ class MSGUIActorSinglePassVLA(nn.Module):
             drag_mask=drag_mask,
         )
         out["visual_token_count"] = int(attn_probs.shape[-1])
+        max_offsets = max(offsets.shape[0] for offsets in offset_list)
+        out["subpixel_offsets"] = torch.stack(
+            [F.pad(offsets, (0, 0, 0, max_offsets - offsets.shape[0])) for offsets in offset_list], dim=0
+        )
+        out["patch_stride"] = torch.stack(stride_list, dim=0)
         out["original_visual_token_count"] = original_visual_token_count
         out["prefill_sequence_length"] = int(attention_mask.shape[-1]) if attention_mask is not None else int(input_ids.shape[-1])
         if pruner_raw_scores:
             out["pruner_raw_scores"] = pruner_raw_scores
             out["pruner_coords"] = pruner_coords_full
             out["pruner_keep_masks"] = pruner_keep_masks
-        action_names = out.get("action_names") or []
-        out["type_text_payload"] = None
-        out["type_text_status"] = "not_requested"
-        if action_names and action_names[0] == "type_text":
-            burst = self.type_text_burst.decode_if_needed(
-                "type_text", ptr_stack[0].detach().float(), batch_queries[0] if batch_queries else ""
-            )
-            out["type_text_payload"] = burst.text
-            out["type_text_status"] = burst.status
-            out["type_text_decoder_calls"] = self.type_text_burst.calls
+        out = self._attach_type_text_burst(out, ptr_stack, batch_queries)
         return out
 
 

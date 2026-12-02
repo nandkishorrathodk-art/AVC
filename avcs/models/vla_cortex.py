@@ -520,15 +520,18 @@ class PrunedTokens:
     keep_mask: torch.Tensor
     bg_token: Optional[torch.Tensor] = None
     raw_scores: Optional[torch.Tensor] = None
+    # Position IDs in the source visual sequence. These are deliberately not
+    # renumbered after pruning (important for rotary/multimodal position schemes).
+    position_ids: Optional[torch.Tensor] = None
 
 
 class ShowUITokenPruner(nn.Module):
     """Spatial UI-guided visual token pruner module (ShowUI style).
 
     Scores visual patch informativeness using edge variance, high-frequency UI gradients,
-    and a lightweight scoring projection. Prunes flat background tokens down to a target budget
-    (e.g., 400-650 active tokens) while strictly preserving clickable buttons, text,
-    and active cursor tokens.
+    and a lightweight scoring projection. Pruning is fail-closed: the default and
+    every untrained inference instance preserve the complete visual sequence. Pruning
+    requires an explicitly enabled, trained instance; training use has its own opt-in.
     """
 
     def __init__(
@@ -538,6 +541,9 @@ class ShowUITokenPruner(nn.Module):
         min_budget: int = 64,
         edge_weight: float = 1.0,
         variance_weight: float = 1.0,
+        enabled: bool = False,
+        trained: bool = False,
+        train_enabled: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -545,6 +551,9 @@ class ShowUITokenPruner(nn.Module):
         self.min_budget = min_budget
         self.edge_weight = edge_weight
         self.variance_weight = variance_weight
+        self.enabled = bool(enabled)
+        self.trained = bool(trained)
+        self.train_enabled = bool(train_enabled)
 
         self.score_net = nn.Sequential(
             nn.Linear(in_dim, in_dim // 2),
@@ -559,6 +568,7 @@ class ShowUITokenPruner(nn.Module):
         target_budget: Optional[int] = None,
         preserve_boxes: Optional[Union[torch.Tensor, Sequence[Any]]] = None,
         grid_hw: Optional[Tuple[int, int]] = None,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> PrunedTokens:
         """Prunes flat background patches down to target token budget."""
         device = features.device
@@ -611,6 +621,45 @@ class ShowUITokenPruner(nn.Module):
         else:
             flat_coords = self._cached_flat_coords
         grid_coords = flat_coords.unsqueeze(0).expand(b, -1, -1)
+
+        if position_ids is None:
+            source_position_ids = torch.arange(n, device=device, dtype=torch.long).expand(b, -1)
+        else:
+            source_position_ids = position_ids.to(device=device)
+            if source_position_ids.shape[-1] != n:
+                raise ValueError(
+                    f"position_ids last dimension must match visual token count {n}, "
+                    f"got {tuple(source_position_ids.shape)}"
+                )
+            if source_position_ids.dim() == 1:
+                source_position_ids = source_position_ids.unsqueeze(0).expand(b, -1)
+            elif source_position_ids.shape[-2] != b:
+                raise ValueError(
+                    f"position_ids batch dimension must match batch size {b}, "
+                    f"got {tuple(source_position_ids.shape)}"
+                )
+
+        # Untrained scores must never discard visual evidence at inference.
+        # Training-time pruning also requires an explicit opt-in, so simply
+        # constructing the module cannot silently change the visual sequence.
+        prune_allowed = (self.training and self.train_enabled) or (
+            not self.training and self.enabled and self.trained
+        )
+        if not prune_allowed or k >= n:
+            indices = torch.arange(n, device=device, dtype=torch.long).expand(b, -1)
+            scores = torch.zeros((b, n), device=device, dtype=features.dtype)
+            keep_mask = torch.ones((b, n), device=device, dtype=torch.bool)
+            bg_token = torch.zeros((b, 1, c), device=device, dtype=tokens.dtype)
+            return PrunedTokens(
+                tokens=tokens,
+                coords=grid_coords,
+                indices=indices,
+                scores=scores,
+                keep_mask=keep_mask,
+                bg_token=bg_token,
+                raw_scores=None,
+                position_ids=source_position_ids,
+            )
 
         learned_score = self.score_net(tokens).squeeze(-1)
         norm_edge = edge_mag / (edge_mag.amax(dim=1, keepdim=True).clamp_min(1e-5))
@@ -682,6 +731,11 @@ class ShowUITokenPruner(nn.Module):
 
         kept_tokens = torch.gather(tokens, 1, topk_indices.unsqueeze(-1).expand(-1, -1, c))
         kept_coords = torch.gather(grid_coords, 1, topk_indices.unsqueeze(-1).expand(-1, -1, 2))
+        if source_position_ids.dim() == 2:
+            kept_position_ids = torch.gather(source_position_ids, 1, topk_indices)
+        else:
+            gather_indices = topk_indices.unsqueeze(0).expand(*source_position_ids.shape[:-1], -1)
+            kept_position_ids = torch.gather(source_position_ids, -1, gather_indices)
 
         keep_mask_f = torch.zeros((b, n), dtype=torch.float32, device=device)
         keep_mask_f.scatter_(1, topk_indices, 1.0)
@@ -699,6 +753,7 @@ class ShowUITokenPruner(nn.Module):
             keep_mask=keep_mask,
             bg_token=bg_token,
             raw_scores=raw_score,
+            position_ids=kept_position_ids,
         )
 
 
@@ -1261,7 +1316,7 @@ class PureRGBVLAPolicy(nn.Module):
 
     Integrates:
     1. Multi-scale visual backbone & FPN neck.
-    2. ShowUITokenPruner (prunes flat background to 400-650 active tokens).
+    2. Optionally, a trained and explicitly enabled ShowUITokenPruner.
     3. Rolling KV-cache / memory representation.
     4. GUIActorPatchPointer (coordinate-free patch cross-attention + sub-patch offset).
     5. ParallelActionHeads (10 classes, modifiers, continuous scroll, HID).
@@ -1273,6 +1328,9 @@ class PureRGBVLAPolicy(nn.Module):
         cortex_config: Optional[VLACortexConfig] = None,
         target_token_budget: int = 400,
         max_history_steps: int = 16,
+        enable_token_pruning: bool = False,
+        token_pruner_trained: bool = False,
+        train_token_pruner: bool = False,
     ) -> None:
         super().__init__()
         self.config = cortex_config or VLACortexConfig()
@@ -1286,6 +1344,9 @@ class PureRGBVLAPolicy(nn.Module):
             in_dim=neck_channels,
             target_budget=target_token_budget,
             min_budget=64,
+            enabled=enable_token_pruning,
+            trained=token_pruner_trained,
+            train_enabled=train_token_pruner,
         )
 
         self.memory = RollingKVMemory(
@@ -2399,7 +2460,7 @@ class UnifiedMultiTaskLoss(nn.Module):
 
     Computes:
     1. Discrete action type classification loss (Cross-Entropy across ACTION_VOCAB_10).
-    2. GUI-Actor pointer coordinate loss (L1 loss + L2/MSE loss).
+    2. GUI-Actor pointer coordinate loss (L1 + L2/MSE) and optional patch-local offset regression.
     3. Continuous scroll parameter loss (MSE loss, optional).
     4. Flow-matching ODE drag trajectory loss (Euler vector field MSE, optional).
     """
@@ -2410,6 +2471,7 @@ class UnifiedMultiTaskLoss(nn.Module):
         weight_coord_l1: float = 10.0,
         weight_coord_l2: float = 10.0,
         weight_patch_ce: float = 5.0,
+        weight_subpixel_offset: float = 5.0,
         weight_scroll: float = 2.0,
         weight_drag: float = 5.0,
         weight_hid: float = 1.0,
@@ -2424,6 +2486,7 @@ class UnifiedMultiTaskLoss(nn.Module):
         self.weight_coord_l1 = weight_coord_l1
         self.weight_coord_l2 = weight_coord_l2
         self.weight_patch_ce = weight_patch_ce
+        self.weight_subpixel_offset = float(weight_subpixel_offset)
         self.weight_scroll = weight_scroll
         self.weight_drag = weight_drag
         self.weight_hid = weight_hid
@@ -2457,6 +2520,8 @@ class UnifiedMultiTaskLoss(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         # Support structured output (PureRGBVLAOutput or dict) and raw tensor calling signatures
         subpixel_xy = None
+        subpixel_offsets = None
+        patch_stride = None
         if isinstance(model_out, (PureRGBVLAOutput, dict)):
             pred_act_logits = model_out["action_logits"] if isinstance(model_out, dict) else model_out.action_logits
             pred_xy = (
@@ -2469,6 +2534,9 @@ class UnifiedMultiTaskLoss(nn.Module):
                 if isinstance(model_out, dict)
                 else getattr(model_out, "subpixel_coords", None)
             )
+            if isinstance(model_out, dict):
+                subpixel_offsets = model_out.get("subpixel_offsets")
+                patch_stride = model_out.get("patch_stride")
             actual_target_act = target_actions
             actual_target_xy = target_coords
         elif torch.is_tensor(model_out):
@@ -2573,6 +2641,7 @@ class UnifiedMultiTaskLoss(nn.Module):
                 patch_coords = getattr(model_out, "patch_coords", None)
 
             pos_mask = None
+            patch_coords_exp = None
             if attn_logits is not None and attn_logits.numel() > 0:
                 attn_logits_f = attn_logits.float()
                 if attn_logits_f.dim() == 3 and attn_logits_f.shape[1] == 1:
@@ -2656,6 +2725,69 @@ class UnifiedMultiTaskLoss(nn.Module):
             # subpixel_xy Smooth-L1/MSE strictly onto positive argmax patches so wrong
             # patch selections never saturate offset_mlp into the patch corners.
             loss_subpixel_gated = zero_f32
+            loss_subpixel_offset = zero_f32
+            subpixel_local_supervision_frac = zero_f32
+            if (
+                subpixel_offsets is not None
+                and torch.is_tensor(subpixel_offsets)
+                and subpixel_offsets.dim() == 3
+                and patch_coords_exp is not None
+                and patch_stride is not None
+                and patch_coords_exp.shape[:2] == subpixel_offsets.shape[:2]
+            ):
+                offset_pred_all = subpixel_offsets.float()
+                coords_for_offsets = patch_coords_exp.to(device=dev, dtype=torch.float32)
+                target_for_offsets = actual_target_xy.unsqueeze(1)
+                offset_dists = ((coords_for_offsets - target_for_offsets) ** 2).sum(dim=-1)
+                valid_patch = torch.isfinite(coords_for_offsets).all(dim=-1) & (coords_for_offsets >= 0.0).all(dim=-1)
+                offset_dists = offset_dists.masked_fill(~valid_patch, float("inf"))
+                nearest_local_idx = offset_dists.argmin(dim=1)
+                row_idx = torch.arange(offset_pred_all.shape[0], device=dev)
+                if torch.is_tensor(patch_stride):
+                    stride_xy = patch_stride.to(device=dev, dtype=torch.float32)
+                    if stride_xy.dim() == 1:
+                        stride_xy = stride_xy.unsqueeze(0).expand(offset_pred_all.shape[0], -1)
+                else:
+                    stride_xy = torch.as_tensor(patch_stride, device=dev, dtype=torch.float32).reshape(1, 2)
+                    stride_xy = stride_xy.expand(offset_pred_all.shape[0], -1)
+                target_local_offsets = torch.zeros_like(offset_pred_all)
+                local_patch_mask = torch.zeros_like(valid_patch)
+                if target_bboxes is not None and target_bboxes.shape[0] == offset_pred_all.shape[0]:
+                    x_min = torch.minimum(target_bboxes[:, 0], target_bboxes[:, 2]).unsqueeze(1)
+                    x_max = torch.maximum(target_bboxes[:, 0], target_bboxes[:, 2]).unsqueeze(1)
+                    y_min = torch.minimum(target_bboxes[:, 1], target_bboxes[:, 3]).unsqueeze(1)
+                    y_max = torch.maximum(target_bboxes[:, 1], target_bboxes[:, 3]).unsqueeze(1)
+                    px = coords_for_offsets[:, :, 0]
+                    py = coords_for_offsets[:, :, 1]
+                    positive_bbox_patch = (
+                        valid_patch & (px >= x_min) & (px <= x_max) & (py >= y_min) & (py <= y_max)
+                    )
+                    has_positive_bbox_patch = positive_bbox_patch.any(dim=1)
+                    local_patch_mask |= positive_bbox_patch
+                else:
+                    has_positive_bbox_patch = torch.zeros(offset_pred_all.shape[0], dtype=torch.bool, device=dev)
+                nearest_fallback = ~has_positive_bbox_patch & valid_patch[row_idx, nearest_local_idx]
+                if nearest_fallback.any():
+                    local_patch_mask[row_idx[nearest_fallback], nearest_local_idx[nearest_fallback]] = True
+                    nearest_xy = coords_for_offsets[row_idx[nearest_fallback], nearest_local_idx[nearest_fallback]]
+                    local_delta = (
+                        (actual_target_xy[nearest_fallback] - nearest_xy)
+                        / stride_xy[nearest_fallback].clamp_min(1e-8)
+                    ).clamp(-0.5, 0.5)
+                    target_local_offsets[row_idx[nearest_fallback], nearest_local_idx[nearest_fallback]] = local_delta
+                if sp_mask is not None and sp_mask.numel() == offset_pred_all.shape[0]:
+                    local_patch_mask &= sp_mask.unsqueeze(1)
+                    spatial_den = sp_mask.float().sum().clamp_min(1.0)
+                else:
+                    spatial_den = torch.tensor(float(offset_pred_all.shape[0]), device=dev).clamp_min(1.0)
+                local_valid = local_patch_mask.any(dim=1)
+                subpixel_local_supervision_frac = local_valid.float().sum() / spatial_den
+                if local_patch_mask.any():
+                    loss_subpixel_offset = F.smooth_l1_loss(
+                        offset_pred_all[local_patch_mask],
+                        target_local_offsets[local_patch_mask],
+                        beta=0.05,
+                    )
             subpixel_pos_frac = torch.ones((), device=dev, dtype=torch.float32)
             has_sp = True if (sp_mask is None or sp_mask.numel() != pred_xy.shape[0]) else bool(sp_mask.any().item())
             if not has_sp:
@@ -2673,7 +2805,7 @@ class UnifiedMultiTaskLoss(nn.Module):
                 sp_pred = pred_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == pred_xy.shape[0]) else pred_xy
                 sp_tgt = actual_target_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == actual_target_xy.shape[0]) else actual_target_xy
                 sp_sub = subpixel_xy[sp_mask] if (sp_mask is not None and sp_mask.numel() == subpixel_xy.shape[0]) else subpixel_xy
-                sub_grad = bool(subpixel_xy.requires_grad)
+                sub_grad = bool(subpixel_xy.requires_grad) and subpixel_offsets is None
                 if pos_mask is not None and pos_mask.numel() == subpixel_xy.shape[0]:
                     eff_pos = (pos_mask & sp_mask) if (sp_mask is not None and sp_mask.numel() == pos_mask.numel()) else pos_mask
                     subpixel_pos_frac = (
@@ -2720,7 +2852,8 @@ class UnifiedMultiTaskLoss(nn.Module):
 
             weighted_act = self.weight_action * loss_act
             weighted_patch_ce = self.weight_patch_ce * loss_patch_ce
-            total_loss = weighted_act + loss_coord + weighted_patch_ce
+            weighted_subpixel_offset = self.weight_subpixel_offset * loss_subpixel_offset
+            total_loss = weighted_act + loss_coord + weighted_patch_ce + weighted_subpixel_offset
             loss_scroll = zero_f32
             loss_drag = zero_f32
             loss_hid = zero_f32
@@ -2838,6 +2971,8 @@ class UnifiedMultiTaskLoss(nn.Module):
                 "weighted_coord_l2": weighted_coord_l2,
                 "weighted_coord": loss_coord,
                 "weighted_patch_ce": weighted_patch_ce,
+                "loss_subpixel_offset": loss_subpixel_offset,
+                "weighted_subpixel_offset": weighted_subpixel_offset,
                 "loss_scroll": loss_scroll,
                 "loss_drag": loss_drag,
                 "loss_hid": loss_hid,
@@ -2846,6 +2981,7 @@ class UnifiedMultiTaskLoss(nn.Module):
                 "pruner_target_retention": pruner_target_retention,
                 "loss_subpixel_gated": loss_subpixel_gated,
                 "subpixel_pos_frac": subpixel_pos_frac,
+                "subpixel_local_supervision_frac": subpixel_local_supervision_frac,
             }
 
 

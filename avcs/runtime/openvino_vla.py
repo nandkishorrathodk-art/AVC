@@ -3,8 +3,8 @@
 Splits ``microsoft/GUI-Actor-3B-Qwen2.5-VL`` into:
 1. OpenVINO ``embed_tokens`` + ``visual`` (FP16/INT8, dynamic patch shapes).
 2. OpenVINO ``language_model`` (INT4 via NNCF, returning raw ``last_hidden_state``).
-3. PyTorch FP32 ``VisionHeadMultiPatch``, ``RollingKVMemory``, ``ParallelActionHeads``,
-   and ``FlowMatchingDragExpert`` loaded from Step-3.5A/3.5B checkpoints.
+3. PyTorch FP32 ``VisionHeadMultiPatch``, patch-local offsets, ``RollingKVMemory``,
+   ``ParallelActionHeads``, and ``FlowMatchingDragExpert`` loaded from checkpoints.
 
 Pure-RGB invariant: consumes RGB screenshots + goal text only. Zero DOM/OCR/a11y.
 """
@@ -29,6 +29,7 @@ from avcs.models.gui_actor_singlepass import (
     MS_GUI_ACTOR_CHAT_TEMPLATE,
     MS_GUI_ACTOR_SYSTEM_PROMPT,
     MS_POINTER_ASSISTANT_PREFIX,
+    PatchLocalOffsetHead,
     _standardize_pil_batch,
     build_temporal_residual_head,
     ms_region_point_from_attn,
@@ -492,6 +493,8 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
             in_dim=self.query_dim,
             num_actions=len(ACTION_VOCAB_10),
         )
+        self.subpixel_offset_head = PatchLocalOffsetHead(self.backbone_hidden_dim)
+        self.subpixel_offset_weights_loaded = False
         self.rolling_memory: Optional[RollingKVMemory] = None
         self.prev_action_embed: Optional[nn.Embedding] = None
         self.cursor_proj: Optional[nn.Linear] = None
@@ -811,7 +814,15 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                     rx, ry = ms_region_point_from_attn(dense_attn, gw, gh)
                 else:
                     rx, ry = ms_region_point_from_attn(attn_f, gw, gh)
-                sub_list.append(torch.tensor([rx, ry], dtype=torch.float32))
+                if self.subpixel_offset_weights_loaded:
+                    local_offsets = self.subpixel_offset_head(vis_emb_i, ptr_query_i.squeeze(0))
+                    best_idx = int(attn_f.reshape(-1).argmax().item())
+                    stride = attn_f.new_tensor((1.0 / gw, 1.0 / gh), dtype=torch.float32)
+                    sub_list.append(
+                        (coords_i[best_idx].float() + local_offsets[best_idx] * stride).clamp(0.0, 1.0)
+                    )
+                else:
+                    sub_list.append(torch.tensor([rx, ry], dtype=torch.float32))
 
         if b == 1 or all(a.shape[-1] == attn_list[0].shape[-1] for a in attn_list):
             attn_probs = torch.stack(attn_list, dim=0)

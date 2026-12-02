@@ -49,17 +49,117 @@ def test_ms_gui_actor_single_pass_dry_forward_and_loss_backward():
     assert out["target_coords"].shape == (2, 2)
     assert out["attn_probs"].shape[0] == 2
     assert out["attn_logits"].shape == out["attn_probs"].shape
+    assert out["subpixel_offsets"].shape == (out["attn_probs"].shape[0], out["attn_probs"].shape[-1], 2)
+    assert out["patch_stride"].shape == (2, 2)
 
     criterion = UnifiedMultiTaskLoss(weight_action=5.0, weight_coord_l1=10.0, weight_coord_l2=10.0, weight_patch_ce=5.0)
     loss_dict = criterion(
         model_out=out,
         target_actions=torch.tensor([0, 5], dtype=torch.long),
         target_coords=torch.tensor([[0.7, 0.5], [0.5, 0.5]], dtype=torch.float32),
-        target_bboxes=torch.tensor([[0.65, 0.45, 0.75, 0.55], [0.45, 0.45, 0.55, 0.55]], dtype=torch.float32),
+        target_bboxes=torch.tensor([[0.699, 0.499, 0.701, 0.501], [0.499, 0.499, 0.501, 0.501]], dtype=torch.float32),
     )
     loss_dict["loss"].backward()
+    assert loss_dict["subpixel_local_supervision_frac"].item() == 1.0
     assert any(p.grad is not None for p in model.action_heads.parameters())
+    assert model.subpixel_offset_head.proj[-1].weight.grad is not None
+    assert model.subpixel_offset_head.proj[-1].weight.grad.abs().sum().item() > 0.0
     assert model.backbone.multi_patch_pointer_head.proj_enc.weight.grad is not None
+
+
+def test_type_text_burst_runs_only_for_typing_rows_in_dry_and_batched_forward():
+    decoder_calls = []
+
+    def local_decoder(pointer_state, instruction):
+        decoder_calls.append((pointer_state.clone(), instruction))
+        return f"typed:{instruction}"
+
+    model = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        query_dim=32,
+        backbone_hidden_dim=64,
+        type_text_burst_decoder=local_decoder,
+    )
+    original_decode = model._decode_temporal_and_actions
+
+    def choose_actions(*args, **kwargs):
+        out = original_decode(*args, **kwargs)
+        out["action_names"] = ["click", "type_text"]
+        return out
+
+    model._decode_temporal_and_actions = choose_actions
+    out = model(
+        torch.rand(2, 3, 64, 96),
+        queries=["click Save", "enter project title"],
+    )
+
+    assert len(decoder_calls) == 1
+    assert decoder_calls[0][1] == "enter project title"
+    assert decoder_calls[0][0].dtype == torch.float32
+    assert out["type_text_payloads"] == [None, "typed:enter project title"]
+    assert out["type_text_statuses"] == ["not_requested", "ok"]
+    assert out["type_text_payload"] is None  # scalar compatibility is first row
+    assert out["type_text_decoder_calls"] == 1
+    assert out["generate_calls"] == 0
+
+    decoder_calls.clear()
+    def choose_non_typing(*args, **kwargs):
+        out = original_decode(*args, **kwargs)
+        out["action_names"] = ["click"]
+        return out
+
+    model._decode_temporal_and_actions = choose_non_typing
+    non_typing = model(torch.rand(1, 3, 64, 96), queries=["click Save"])
+    assert decoder_calls == []
+    assert non_typing["type_text_payload"] is None
+    assert non_typing["type_text_status"] == "not_requested"
+    assert non_typing["type_text_decoder_calls"] == 0
+    assert non_typing["generate_calls"] == 0
+
+
+def test_local_type_text_burst_uses_same_backbone_generator_only_when_selected():
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    class Tokenizer:
+        def __call__(self, _prompt, return_tensors="pt"):
+            assert return_tensors == "pt"
+            return {"input_ids": torch.tensor([[11, 12]]), "attention_mask": torch.ones(1, 2, dtype=torch.long)}
+
+        def decode(self, tokens, skip_special_tokens=True):
+            assert skip_special_tokens is True
+            return "Quarterly plan"
+
+    class LocalBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = nn.Parameter(torch.zeros(()))
+            self.generation_calls = 0
+
+        def generate(self, input_ids, attention_mask, **kwargs):
+            self.generation_calls += 1
+            assert kwargs == {"max_new_tokens": 64, "do_sample": False, "use_cache": True}
+            return torch.cat([input_ids, torch.tensor([[21, 22]])], dim=-1)
+
+    model = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    model.backbone = LocalBackbone()
+    model.processor = SimpleNamespace(tokenizer=Tokenizer())
+    model.type_text_burst.decoder = model._decode_local_type_text_burst
+
+    non_typing = model._attach_type_text_burst(
+        {"action_names": ["click"]}, torch.zeros(1, 32), ["click Save"]
+    )
+    assert model.backbone.generation_calls == 0
+    assert non_typing["type_text_payload"] is None
+
+    typing = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, torch.zeros(1, 32), ["type the title"]
+    )
+    assert model.backbone.generation_calls == 1
+    assert typing["type_text_payload"] == "Quarterly plan"
+    assert typing["type_text_status"] == "ok"
+    assert typing["type_text_decoder_calls"] == 1
+    assert typing["generate_calls"] == 1
 
 
 def test_train_ddp_dry_run_with_gui_actor_3b_backend(tmp_path: Path):
@@ -88,6 +188,32 @@ def test_train_ddp_dry_run_with_gui_actor_3b_backend(tmp_path: Path):
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
     assert blob["model_backend"] == "gui_actor_3b"
     assert any("multi_patch_pointer_head." in k for k in blob["model_state_dict"])
+    assert any(k.startswith("subpixel_offset_head.") for k in blob["model_state_dict"])
+
+
+def test_checkpoint_loader_enables_local_offsets_only_when_weights_are_present(tmp_path: Path):
+    import importlib.util
+
+    train_path = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_offset_checkpoint_loader", train_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    trained = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    trained_state = trained.state_dict()
+    trained_checkpoint = tmp_path / "with_local_offset.pt"
+    torch.save({"model_state_dict": trained_state}, trained_checkpoint)
+    restored = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    mod.load_checkpoint_into_model(restored, trained_checkpoint)
+    assert restored.subpixel_offset_weights_loaded is True
+
+    legacy_state = {key: value for key, value in trained_state.items() if not key.startswith("subpixel_offset_head.")}
+    legacy_checkpoint = tmp_path / "legacy_no_local_offset.pt"
+    torch.save({"model_state_dict": legacy_state}, legacy_checkpoint)
+    legacy = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    mod.load_checkpoint_into_model(legacy, legacy_checkpoint)
+    assert legacy.subpixel_offset_weights_loaded is False
 
 
 def test_install_fp16_overflow_guards_skips_pointer_head_and_is_idempotent():
@@ -157,6 +283,42 @@ def test_unified_loss_micro_batch_1_all_10_primitives_fp16_and_empty_pos_mask():
         opt.zero_grad()
         loss.backward()
         opt.step()
+
+
+def test_patch_local_offset_gets_teacher_forced_target_patch_supervision():
+    criterion = UnifiedMultiTaskLoss(
+        weight_action=0.0,
+        weight_coord_l1=0.0,
+        weight_coord_l2=0.0,
+        weight_patch_ce=0.0,
+        weight_subpixel_offset=1.0,
+    )
+    patch_coords = torch.tensor([[[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]])
+    local_offsets = torch.zeros((1, 4, 2), requires_grad=True)
+    target_xy = torch.tensor([[0.36, 0.34]])
+    wrong_patch_xy = patch_coords[:, 3] + local_offsets[:, 3] * torch.tensor([0.5, 0.5])
+    result = criterion(
+        model_out={
+            "action_logits": torch.zeros((1, len(ACTION_VOCAB_10)), requires_grad=True),
+            "target_coords": patch_coords[:, 3],
+            "subpixel_coords": wrong_patch_xy,
+            "subpixel_offsets": local_offsets,
+            "patch_stride": torch.tensor([[0.5, 0.5]]),
+            "attn_logits": torch.tensor([[0.0, 0.0, 0.0, 5.0]]),
+            "patch_coords": patch_coords,
+        },
+        target_actions=torch.tensor([0]),
+        target_coords=target_xy,
+        target_bboxes=torch.tensor([[0.35, 0.33, 0.37, 0.35]]),
+        spatial_loss_mask=torch.tensor([True]),
+    )
+    assert result["subpixel_pos_frac"].item() == 0.0  # model argmax is the wrong patch
+    assert result["subpixel_local_supervision_frac"].item() == 1.0
+    assert result["loss_subpixel_offset"].item() > 0.0
+    result["loss"].backward()
+    assert local_offsets.grad is not None
+    assert local_offsets.grad[0, 0].abs().sum().item() > 0.0  # nearest labeled patch learns
+    assert local_offsets.grad[0, 3].abs().sum().item() == 0.0  # predicted wrong patch is not teacher target
 
 
 def test_unified_loss_action_and_spatial_masks_isolate_gradients():
@@ -490,6 +652,9 @@ def test_step3_5a_freeze_pointer_and_per_class_balance_training(tmp_path):
     blob = torch.load(best_pt, map_location="cpu", weights_only=False)
     assert blob["pointer_frozen"] is True
     assert blob["lora_config"] is None
+    assert blob["windows_train_episode_ids"] == ["ep_win_35a"]
+    assert blob["windows_val_episode_ids"] == []
+    assert blob["windows_episode_split_disjoint"] is True
     assert not any("multi_patch_pointer_head." in k for k in blob["model_state_dict"])
     assert any(k.startswith("query_proj.") for k in blob["model_state_dict"])
     assert any(k.startswith("action_heads.") for k in blob["model_state_dict"])
@@ -715,6 +880,99 @@ def test_stage2_end_to_end_sequential_training_and_engine_runtime(tmp_path):
     r2 = engine.act(probe, "Scroll down", session_id="s2_live")
     assert len(engine.session_memories["s2_live"].step_summaries) == 2
     assert "end_coordinate" in r1 and "keys" in r2
+
+
+def test_sequential_windows_split_holds_out_whole_episodes_without_losing_singleton_class():
+    import importlib.util
+    from types import SimpleNamespace
+
+    train_script = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_train_episode_split", train_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    samples = []
+    for ep_idx in range(5):
+        actions = [0, 3, 7, 8, 9]
+        if ep_idx == 0:
+            actions.append(5)  # singleton primitive must remain in training
+        for step_idx, action in enumerate(actions):
+            samples.append({
+                "episode_id": f"ep_{ep_idx}",
+                "image_id": f"lerobot_v3:ep_{ep_idx}",
+                "step_index": step_idx,
+                "action_idx": action,
+                "is_windows": True,
+            })
+
+    train_ds, val_ds, sampled_train = mod.build_mixed_train_val(
+        SimpleNamespace(samples=samples),
+        sequential_episodes=True,
+        val_ratio=0.15,
+        seed=42,
+    )
+
+    train_ids = {sample["episode_id"] for sample in train_ds.samples}
+    val_ids = {sample["episode_id"] for sample in val_ds.samples}
+    assert val_ids
+    assert train_ids.isdisjoint(val_ids)
+    assert {sample["episode_id"] for sample in sampled_train} == train_ids
+    assert set(mod._windows_episode_ids(train_ds.samples)) == {episode_id.split("::rare_replay_", 1)[0] for episode_id in train_ids}
+    assert mod._windows_episode_ids(val_ds.samples) == sorted(val_ids)
+    assert any(sample["action_idx"] == 5 for sample in train_ds.samples)
+    for split_samples in (train_ds.samples, val_ds.samples):
+        current_id = None
+        current_indices = []
+        for sample in split_samples:
+            if current_id is not None and current_id != sample["episode_id"]:
+                assert current_indices == sorted(current_indices)
+                current_indices = []
+            current_id = sample["episode_id"]
+            current_indices.append(sample["step_index"])
+        assert current_indices == sorted(current_indices)
+    for ep_id in val_ids:
+        assert len([sample for sample in val_ds.samples if sample["episode_id"] == ep_id]) == len(
+            [sample for sample in samples if sample["episode_id"] == ep_id]
+        )
+
+
+def test_sequential_mixed_grounding_split_holds_out_windows_episodes():
+    import importlib.util
+    from types import SimpleNamespace
+
+    train_script = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_mixed_episode_split", train_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    samples = []
+    for episode in range(4):
+        for step, action in enumerate((0, 3, 7, 8)):
+            samples.append({
+                "episode_id": f"win_{episode}", "image_id": f"lerobot_v3:win_{episode}",
+                "step_index": step, "action_idx": action, "is_windows": True,
+            })
+    samples.extend({"image_id": f"ground_{i}", "action_idx": i % 3, "is_windows": False} for i in range(30))
+
+    class Dataset:
+        def __init__(self, rows):
+            self.samples = rows
+
+        def split_train_val(self, val_ratio, seed):
+            return Dataset(self.samples), Dataset([])
+
+    train_ds, val_ds, _ = mod.build_mixed_train_val(
+        Dataset(samples), sequential_episodes=True, val_ratio=0.25, seed=9,
+    )
+    train_ids = {s["episode_id"] for s in train_ds.samples if s.get("is_windows")}
+    val_ids = {s["episode_id"] for s in val_ds.samples if s.get("is_windows")}
+    assert train_ids and val_ids
+    assert train_ids.isdisjoint(val_ids)
+    assert all(s.get("is_windows") for s in val_ds.samples)
+    for episode_id in val_ids:
+        assert sum(s["episode_id"] == episode_id for s in val_ds.samples) == 4
 
 
 def test_sequential_sqrt_class_weights_and_mouse_move_cap(tmp_path: Path):

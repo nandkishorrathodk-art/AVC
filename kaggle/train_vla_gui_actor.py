@@ -2742,6 +2742,13 @@ def load_checkpoint_into_model(
         cleaned_state[clean_k] = v
 
     missing, unexpected = model.load_state_dict(cleaned_state, strict=False)
+    if hasattr(model, "subpixel_offset_weights_loaded"):
+        expected_offset_keys = {
+            key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
+        }
+        model.subpixel_offset_weights_loaded = bool(
+            expected_offset_keys and expected_offset_keys.issubset(cleaned_state.keys())
+        )
     if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
         model.backbone.multi_patch_pointer_head.float()
     head_missing = [k for k in missing if not k.startswith("backbone.")]
@@ -2824,6 +2831,77 @@ def _sample_round_robin_windows(
     return balanced
 
 
+def _split_sequential_episode_samples(
+    samples: Sequence[Dict[str, Any]],
+    *,
+    val_ratio: float,
+    seed: int,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Hold out whole episodes, preserving chronological order and train class coverage."""
+    by_episode: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for index, sample in enumerate(samples):
+        episode_id = str(sample.get("episode_id") or sample.get("image_id") or f"sample_{index}")
+        by_episode[episode_id].append(sample)
+    for episode in by_episode.values():
+        episode.sort(key=lambda sample: int(sample.get("step_index", 0)))
+
+    if len(by_episode) < 2 or not samples:
+        return list(samples), []
+
+    import random
+
+    episode_ids = list(by_episode)
+    rng = random.Random(seed)
+    rng.shuffle(episode_ids)
+    episode_ids.sort(key=lambda episode_id: len(by_episode[episode_id]))
+    class_episode_counts: Counter[int] = Counter(
+        int(sample.get("action_idx", 0))
+        for episode in by_episode.values()
+        for sample in {int(s.get("action_idx", 0)): s for s in episode}.values()
+    )
+    target_val_steps = max(1, int(round(len(samples) * min(0.5, max(0.0, val_ratio)))))
+    val_ids: set[str] = set()
+    val_steps = 0
+
+    for episode_id in episode_ids:
+        if val_steps >= target_val_steps or len(val_ids) >= len(episode_ids) - 1:
+            break
+        episode = by_episode[episode_id]
+        episode_classes = {int(sample.get("action_idx", 0)) for sample in episode}
+        # Keep at least one complete training episode containing each primitive.
+        if any(class_episode_counts[action] <= 1 for action in episode_classes):
+            continue
+        if val_ids and val_steps + len(episode) > target_val_steps:
+            continue
+        val_ids.add(episode_id)
+        val_steps += len(episode)
+
+    # If the target was smaller than every eligible episode, still hold out the
+    # smallest eligible complete episode instead of silently reporting 0% val.
+    if not val_ids:
+        for episode_id in episode_ids:
+            if len(episode_ids) <= 1:
+                break
+            actions = {int(sample.get("action_idx", 0)) for sample in by_episode[episode_id]}
+            if all(class_episode_counts[action] > 1 for action in actions):
+                val_ids.add(episode_id)
+                break
+
+    train = [sample for episode_id in episode_ids if episode_id not in val_ids for sample in by_episode[episode_id]]
+    val = [sample for episode_id in episode_ids if episode_id in val_ids for sample in by_episode[episode_id]]
+    return train, val
+
+
+def _windows_episode_ids(samples: Sequence[Dict[str, Any]]) -> List[str]:
+    """Return source Windows episode IDs, collapsing synthetic rare-replay copies."""
+    ids = {
+        str(sample.get("episode_id") or sample.get("image_id") or "ep").split("::rare_replay_", 1)[0]
+        for sample in samples
+        if bool(sample.get("is_windows", False))
+    }
+    return sorted(ids)
+
+
 def build_mixed_train_val(
     full_dataset: GroundingDataset,
     *,
@@ -2833,7 +2911,7 @@ def build_mixed_train_val(
     sequential_episodes: bool = False,
     seed: int = 42,
 ) -> Tuple[GroundingDataset, GroundingDataset, List[Dict[str, Any]]]:
-    """Partitions grounding train/val while keeping ALL verified Windows episodes in train with class-balanced sampling."""
+    """Partitions by screenshot, and by whole episode for sequential Windows data."""
     win_samples = [s for s in full_dataset.samples if bool(s.get("is_windows", False))]
     ground_samples = [s for s in full_dataset.samples if not bool(s.get("is_windows", False))]
 
@@ -2849,24 +2927,35 @@ def build_mixed_train_val(
 
     if not ground_samples:
         if sequential_episodes:
-            # Group chronologically by episode and shuffle episode order (never break step order inside an episode)
+            # Hold out complete episodes before rare-episode repetition. No
+            # screenshot or temporal step can leak across the split.
+            train_episode_samples, val_episode_samples = _split_sequential_episode_samples(
+                win_samples, val_ratio=val_ratio, seed=seed
+            )
             by_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-            for s in win_samples:
+            for s in train_episode_samples:
                 by_ep[str(s.get("episode_id") or s.get("image_id") or "ep")].append(s)
             ep_lists: List[List[Dict[str, Any]]] = []
-            for ep_id in sorted(by_ep.keys()):
+            for ep_idx, ep_id in enumerate(sorted(by_ep.keys())):
                 ep_seq = sorted(by_ep[ep_id], key=lambda x: int(x.get("step_index", 0)))
                 ep_lists.append(ep_seq)
                 # Repeat episodes containing rare spatial/discrete ops (right_click, double_click, drag_start, scroll, stop)
                 rare_cnt = sum(1 for item in ep_seq if int(item.get("action_idx", 0)) in (1, 2, 4, 5, 9))
                 if rare_cnt > 0:
-                    ep_lists.append(list(ep_seq))
+                    # Give the replay its own sequence identity so RollingKVMemory
+                    # resets at step 0 instead of carrying state from the original
+                    # copy when both happen to be adjacent in the epoch order.
+                    replay_id = f"{ep_id}::rare_replay_{ep_idx}"
+                    ep_lists.append([
+                        {**item, "episode_id": replay_id}
+                        for item in ep_seq
+                    ])
             random.Random(seed).shuffle(ep_lists)
             ordered_win = [item for ep_seq in ep_lists for item in ep_seq]
             train_ds = copy.copy(full_dataset)
             train_ds.samples = ordered_win
             val_ds = copy.copy(full_dataset)
-            val_ds.samples = []
+            val_ds.samples = val_episode_samples
             return train_ds, val_ds, ordered_win
 
         # Pure LeRobot Windows mode: keep all rare classes in train (do not drop singletons to val)
@@ -2884,6 +2973,17 @@ def build_mixed_train_val(
         val_ds = copy.copy(full_dataset)
         val_ds.samples = []
         return train_ds, val_ds, balanced_win
+
+    windows_val_samples: List[Dict[str, Any]] = []
+    if sequential_episodes:
+        # Keep complete Windows episodes disjoint from training even when a
+        # Stage 1 grounding replay corpus is mixed into the same run.
+        win_samples, windows_val_samples = _split_sequential_episode_samples(
+            win_samples, val_ratio=val_ratio, seed=seed
+        )
+        by_cls = defaultdict(list)
+        for sample in win_samples:
+            by_cls[int(sample.get("action_idx", 0))].append(sample)
 
     ground_ds = copy.copy(full_dataset)
     ground_ds.samples = ground_samples
@@ -2918,6 +3018,8 @@ def build_mixed_train_val(
         w_idx += 1
 
     train_ds.samples = mixed_train
+    if windows_val_samples:
+        val_ds.samples = list(val_ds.samples) + windows_val_samples
     return train_ds, val_ds, balanced_win
 
 
@@ -2998,6 +3100,13 @@ def run_ddp_training(
     )
     if max_train_samples is not None and len(train_dataset) > max_train_samples:
         train_dataset.samples = train_dataset.samples[:max_train_samples]
+    windows_train_episode_ids = _windows_episode_ids(train_dataset.samples)
+    windows_val_episode_ids = _windows_episode_ids(val_dataset.samples)
+    windows_episode_split_disjoint = not bool(set(windows_train_episode_ids) & set(windows_val_episode_ids))
+    if sequential_mode and windows_train_episode_ids and windows_val_episode_ids and not windows_episode_split_disjoint:
+        raise RuntimeError(
+            "Fail-closed checkpoint provenance: sequential Windows training and validation episode IDs overlap"
+        )
     val_eval_dataset = copy.copy(val_dataset)
     if len(val_dataset) > max_val_samples:
         val_eval_dataset.samples = val_dataset.samples[:max_val_samples]
@@ -3010,10 +3119,17 @@ def run_ddp_training(
         print("=" * 80)
         print(f"Distributed Setup: World Size = {world_size}, Rank = {rank}, Local Rank = {local_rank}")
         total_cnt = max(1, len(train_dataset) + len(val_dataset))
+        val_windows_episode_count = len({
+            str(sample.get("episode_id") or sample.get("image_id") or "ep")
+            for sample in val_dataset.samples
+            if bool(sample.get("is_windows", False))
+        })
+        partition_description = "whole Windows episodes" if sequential_mode else "unique screenshots"
         print(
             f"Dataset Partitioning ({dataset_source}): Train Samples = {len(train_dataset)} ({len(train_dataset)/total_cnt*100:.1f}%), "
             f"Held-Out Val Samples = {len(val_dataset)} ({len(val_dataset)/total_cnt*100:.1f}%) "
-            f"[Epoch-End Eval Capped at {len(val_eval_dataset)} samples] (Partitioned by unique screenshots)",
+            f"[Epoch-End Eval Capped at {len(val_eval_dataset)} samples; held-out Windows episodes={val_windows_episode_count}] "
+            f"(Partitioned by {partition_description})",
             flush=True,
         )
 
@@ -3234,6 +3350,10 @@ def run_ddp_training(
 
     # 4. Training Loop
     model.train()
+    unwrapped_model = model.module if hasattr(model, "module") else model
+    subpixel_offset_supervision_seen = bool(
+        getattr(unwrapped_model, "subpixel_offset_weights_loaded", False)
+    )
     total_batches_per_epoch = len(dataloader)
     total_steps_per_epoch = max(1, math.ceil(max(1, total_batches_per_epoch) / accum_batches))
     for epoch in range(1, epochs + 1):
@@ -3308,6 +3428,7 @@ def run_ddp_training(
             win_end = min(total_batches_per_epoch, win_start + accum_batches)
             batches_in_window = max(1, win_end - win_start)
             loss_scale = 1.0 / float(max(1, batches_in_window * n_chunks))
+            step_subpixel_offset_supervision = False
 
             for chunk_idx in range(n_chunks):
                 s = chunk_idx * effective_micro_bs
@@ -3380,6 +3501,13 @@ def run_ddp_training(
                     loss = loss_dict["loss"]
                     loss_finite = bool(torch.isfinite(loss).item())
                     micro_ok_local = (not step_overflow) and loss_finite
+                    local_offset_frac = loss_dict.get("subpixel_local_supervision_frac")
+                    if (
+                        micro_ok_local
+                        and torch.is_tensor(local_offset_frac)
+                        and float(local_offset_frac.detach().item()) > 0.0
+                    ):
+                        step_subpixel_offset_supervision = True
 
                     # Always run backward through sanitized zeroed forward outputs on overflow
                     # (avoid IEEE 754 NaN * 0.0 = NaN while satisfying DDP graph tracking).
@@ -3432,6 +3560,10 @@ def run_ddp_training(
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 optimizer.step()
                 scheduler.step()
+                if step_subpixel_offset_supervision:
+                    subpixel_offset_supervision_seen = True
+                if hasattr(unwrapped_model, "subpixel_offset_weights_loaded"):
+                    unwrapped_model.subpixel_offset_weights_loaded = subpixel_offset_supervision_seen
 
                 m_div = float(max(1, acc_micro_cnt))
                 step_loss = acc_loss / m_div
@@ -3720,16 +3852,41 @@ def run_ddp_training(
 
             if has_windows_mix and dataset_paths and not dry_run:
                 try:
-                    from avcs.train.overfit_check import audit_recorded_coverage, _extract_training_samples
+                    # Score only held-out Windows episodes. The previous code
+                    # reloaded every training demo here, making the reported
+                    # "guard" a train-set score and checkpoint-selection leak.
+                    win_val_indices = [
+                        i for i, sample in enumerate(val_dataset.samples)
+                        if bool(sample.get("is_windows", False))
+                    ]
+                    by_val_episode: Dict[str, List[int]] = defaultdict(list)
+                    for idx in win_val_indices:
+                        sample = val_dataset.samples[idx]
+                        by_val_episode[str(sample.get("episode_id") or sample.get("image_id") or "ep")].append(idx)
+                    ordered_val_groups = [
+                        sorted(indices, key=lambda idx: int(val_dataset.samples[idx].get("step_index", 0)))
+                        for indices in by_val_episode.values()
+                    ]
+                    selected_val_indices: List[int] = []
+                    for episode_indices in ordered_val_groups:
+                        if selected_val_indices and len(selected_val_indices) + len(episode_indices) > 64:
+                            continue
+                        selected_val_indices.extend(episode_indices)
+                    if not selected_val_indices and ordered_val_groups:
+                        selected_val_indices = ordered_val_groups[0][:64]
 
-                    cov = audit_recorded_coverage(dataset_paths)
-                    win_eval_items = _extract_training_samples(
-                        cov["episodes"],
-                        max_samples=min(64, max(32, cov["total_steps"])),
-                        balance_classes=True,
-                        preserve_aspect=use_preserve_aspect,
-                        sequential_order=use_rolling_kv,
-                    )
+                    win_eval_items = []
+                    for idx in selected_val_indices:
+                        sample = val_dataset[idx]
+                        win_eval_items.append({
+                            "image": sample["image"],
+                            "instruction": sample["instruction"],
+                            "episode_id": sample["episode_id"],
+                            "step_index": sample["step_index"],
+                            "prev_action_idx": int(sample["prev_action"].item()),
+                            "cursor_pre_xy": sample["cursor_pre_xy"].tolist(),
+                            "action_idx": int(sample["target_action"].item()),
+                        })
                     if win_eval_items:
                         was_train = unwrapped.training
                         unwrapped.eval()
@@ -3771,14 +3928,19 @@ def run_ddp_training(
                             f"macro_recall={ep_win_macro_recall:.2f}%",
                             flush=True,
                         )
+                    else:
+                        logger.warning(
+                            "[GUARD-EVAL] No held-out Windows episodes are available; "
+                            "training demos will not be reused for checkpoint selection."
+                        )
                 except Exception as exc:
                     logger.warning(f"[GUARD-EVAL] Windows recall eval skipped: {exc}")
 
             if ep_showdown_strict >= 0.0:
                 guard_score = ep_showdown_strict
-            elif freeze_pointer_head and ep_win_macro_recall >= 0.0:
+            elif ep_win_macro_recall >= 0.0:
                 guard_score = ep_win_macro_recall
-            elif ep_win_action_acc >= 0.0 and freeze_pointer_head:
+            elif ep_win_action_acc >= 0.0:
                 guard_score = ep_win_action_acc
             else:
                 guard_score = val_strict_acc * 100.0
@@ -3803,6 +3965,11 @@ def run_ddp_training(
                 "guard_showdown_subpixel_pct": ep_showdown_sub,
                 "guard_windows_action_acc_pct": ep_win_action_acc,
                 "guard_windows_macro_recall_pct": ep_win_macro_recall,
+                "windows_train_episode_ids": windows_train_episode_ids,
+                "windows_val_episode_ids": windows_val_episode_ids,
+                "windows_episode_split_disjoint": windows_episode_split_disjoint,
+                "windows_train_sample_count": sum(bool(s.get("is_windows", False)) for s in train_dataset.samples),
+                "windows_val_sample_count": sum(bool(s.get("is_windows", False)) for s in val_dataset.samples),
             }
             ckpt_file = save_path / f"gui_actor_step6_2_epoch_{global_epoch}.pt"
             torch.save(ckpt_payload, ckpt_file)

@@ -339,6 +339,13 @@ class FastVLAInferenceEngine:
             )
             if cleaned_state is not None:
                 incompatible = model.load_state_dict(cleaned_state, strict=False)
+                offset_keys = {
+                    key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
+                }
+                if hasattr(model, "subpixel_offset_weights_loaded"):
+                    model.subpixel_offset_weights_loaded = bool(
+                        offset_keys and offset_keys.issubset(cleaned_state.keys())
+                    )
                 pruner_keys = [k for k in model.state_dict() if k.startswith("token_pruner.")]
                 model.token_pruner_weights_loaded = bool(pruner_keys) and not any(
                     key in incompatible.missing_keys for key in pruner_keys
@@ -390,6 +397,13 @@ class FastVLAInferenceEngine:
                             lora_dropout=float(ckpt_lora.get("lora_dropout", 0.05)),
                         )
                 incompatible = model.load_state_dict(cleaned_state, strict=False)
+                offset_keys = {
+                    key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
+                }
+                if hasattr(model, "subpixel_offset_weights_loaded"):
+                    model.subpixel_offset_weights_loaded = bool(
+                        offset_keys and offset_keys.issubset(cleaned_state.keys())
+                    )
                 pruner_keys = [k for k in model.state_dict() if k.startswith("token_pruner.")]
                 model.token_pruner_weights_loaded = bool(pruner_keys) and not any(
                     key in incompatible.missing_keys for key in pruner_keys

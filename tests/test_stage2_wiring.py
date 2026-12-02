@@ -472,6 +472,7 @@ def test_end_to_end_cpu_dry_run_saves_and_reloads_pruner_checkpoint(tmp_path):
         target_token_budget=80,
     )
     assert engine.model.token_pruner_weights_loaded is True
+    assert engine.model.subpixel_offset_weights_loaded is True
     from PIL import Image
 
     res = engine.act(Image.new("RGB", (448, 448), (50, 100, 150)), "Click save button")

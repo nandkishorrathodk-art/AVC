@@ -31,6 +31,11 @@ from avcs.models.vla_cortex import (
     UnifiedMultiTaskLoss,
 )
 
+SPATIAL_ACTION_IDS = frozenset(
+    ACTION_VOCAB_10.index(name)
+    for name in ("left_click", "right_click", "double_click", "mouse_move", "drag_start")
+)
+
 
 def audit_recorded_coverage(
     dataset_paths: Sequence[Union[str, Path]],
@@ -62,8 +67,19 @@ def audit_recorded_coverage(
                 if min_dpi_scale is not None and float(ep[0].dpi_scale) < float(min_dpi_scale):
                     continue
                 qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=25.0)
-                if qa["valid"]:
-                    qa_passed += 1
+                if not qa["valid"]:
+                    per_dir_summary.append({
+                        "source": str(root),
+                        "episode_id": ep[0].episode_id,
+                        "steps": len(ep),
+                        "dpi_scale": float(ep[0].dpi_scale),
+                        "qa_valid": False,
+                        "qa_errors": list(qa.get("errors", [])),
+                        "actions": {},
+                        "included_in_gate3": False,
+                    })
+                    continue
+                qa_passed += 1
                 ep_cnt = Counter(ACTION_VOCAB_10[s.action_kind] for s in ep if 0 <= s.action_kind < len(ACTION_VOCAB_10))
                 counts.update(ep_cnt)
                 episodes.append(ep)
@@ -73,13 +89,16 @@ def audit_recorded_coverage(
                     "steps": len(ep),
                     "dpi_scale": float(ep[0].dpi_scale),
                     "qa_valid": bool(qa["valid"]),
+                    "qa_errors": [],
                     "actions": dict(ep_cnt),
+                    "included_in_gate3": True,
                 })
 
     missing_primitives = [name for name in ACTION_VOCAB_10 if counts.get(name, 0) == 0]
     return {
         "episode_count": len(episodes),
         "qa_passed_episodes": qa_passed,
+        "qa_rejected_episodes": len(per_dir_summary) - qa_passed,
         "total_steps": sum(len(ep) for ep in episodes),
         "action_counts": dict(counts),
         "missing_primitives": missing_primitives,
@@ -159,6 +178,8 @@ def _extract_training_samples(
         return {
             "episode_id": s.episode_id,
             "step_index": s.step_index,
+            "screen_width": int(s.screen_width),
+            "screen_height": int(s.screen_height),
             "image": img_t,
             "instruction": instr,
             "action_idx": int(s.action_kind),
@@ -260,6 +281,52 @@ def _load_train_vla_module() -> Any:
     return mod
 
 
+def load_dry_run_diagnostic_checkpoint(
+    model: nn.Module,
+    checkpoint_path: Union[str, Path],
+    *,
+    model_backend: str,
+) -> Optional[Dict[str, Any]]:
+    """Restore only a checkpoint explicitly saved from the matching dry-run backend."""
+    checkpoint_file = Path(checkpoint_path)
+    if not checkpoint_file.is_file():
+        return None
+    payload = torch.load(checkpoint_file, map_location="cpu", weights_only=False)
+    if not (
+        isinstance(payload, dict)
+        and bool(payload.get("dry_run", False))
+        and str(payload.get("model_backend", "")) == model_backend
+    ):
+        return None
+    state = payload.get("model_state_dict")
+    if not isinstance(state, dict) or not state:
+        raise ValueError(f"Diagnostic checkpoint has no model_state_dict: {checkpoint_file}")
+    incompatible = model.load_state_dict(state, strict=False)
+    allowed_missing = {key for key in incompatible.missing_keys if key.startswith("subpixel_offset_head.")}
+    other_missing = set(incompatible.missing_keys) - allowed_missing
+    if other_missing or incompatible.unexpected_keys:
+        raise ValueError(
+            "Diagnostic dry-run checkpoint architecture mismatch: "
+            f"missing={sorted(other_missing)[:8]} unexpected={incompatible.unexpected_keys[:8]}"
+        )
+    expected_offset_keys = {
+        key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
+    }
+    if hasattr(model, "subpixel_offset_weights_loaded"):
+        model.subpixel_offset_weights_loaded = bool(
+            payload.get("subpixel_offset_weights_loaded", False)
+            and expected_offset_keys
+            and expected_offset_keys.issubset(state.keys())
+        )
+    return {
+        "checkpoint_path": str(checkpoint_file),
+        "training_episode_ids": [str(episode_id) for episode_id in payload.get("training_episode_ids", [])],
+        "subpixel_offset_weights_loaded": bool(getattr(model, "subpixel_offset_weights_loaded", False)),
+        "seed": payload.get("seed"),
+        "steps": int(payload.get("steps", 0)),
+    }
+
+
 def run_phase3_overfit_check(
     dataset_paths: Sequence[Union[str, Path]],
     *,
@@ -278,6 +345,8 @@ def run_phase3_overfit_check(
     output_path: Optional[str] = "benchmarks/results/phase3_gate3_overfit.json",
     export_overlays_dir: Optional[str] = None,
     export_overlays_count: int = 15,
+    seed: Optional[int] = None,
+    save_model_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Runs Phase 3 Gate 3 mini-batch trajectory overfit on Golden LeRobot v3 episodes."""
     train_mod = _load_train_vla_module()
@@ -292,6 +361,9 @@ def run_phase3_overfit_check(
         raise RuntimeError(f"Fail-closed Gate 3: No valid LeRobot v3 episodes found in {list(dataset_paths)}")
 
     use_preserve_aspect = (model_backend == "gui_actor_3b") if preserve_aspect is None else bool(preserve_aspect)
+    if seed is not None:
+        torch.manual_seed(int(seed))
+        np.random.seed(int(seed))
     use_dry = bool(dry_run or not torch.cuda.is_available())
     device = torch.device("cuda" if (torch.cuda.is_available() and not use_dry) else "cpu")
 
@@ -299,11 +371,17 @@ def run_phase3_overfit_check(
     ckpt_flow_drag = False
     ckpt_scroll = False
     ckpt_key_payload = False
+    checkpoint_loaded = False
+    loaded_dry_run_checkpoint = False
+    checkpoint_training_episode_ids: List[str] = []
     if checkpoint_path and Path(checkpoint_path).is_file():
         try:
             raw_meta = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
             if isinstance(raw_meta, dict):
                 sd_keys = raw_meta.get("model_state_dict", raw_meta)
+                raw_episode_ids = raw_meta.get("windows_train_episode_ids") or raw_meta.get("training_episode_ids") or []
+                if isinstance(raw_episode_ids, (list, tuple, set)):
+                    checkpoint_training_episode_ids = sorted({str(value) for value in raw_episode_ids if str(value)})
                 ckpt_rolling_kv = bool(
                     raw_meta.get("rolling_kv_enabled")
                     or (isinstance(sd_keys, dict) and any(str(k).startswith("rolling_memory.") for k in sd_keys))
@@ -348,6 +426,18 @@ def run_phase3_overfit_check(
         )
         if checkpoint_path and not use_dry:
             load_checkpoint_into_model(model, checkpoint_path)
+            checkpoint_loaded = True
+        elif checkpoint_path and use_dry:
+            # Never load a real Step 4 checkpoint into the synthetic dry-run architecture.
+            restored = load_dry_run_diagnostic_checkpoint(
+                model, checkpoint_path, model_backend=model_backend
+            )
+            if restored is not None:
+                restored_episode_ids = restored.get("training_episode_ids", [])
+                if restored_episode_ids:
+                    checkpoint_training_episode_ids = sorted({str(value) for value in restored_episode_ids if str(value)})
+                checkpoint_loaded = True
+                loaded_dry_run_checkpoint = True
     elif use_dry:
         model = QwenGUIActorModel(
             dry_run=True,
@@ -364,6 +454,7 @@ def run_phase3_overfit_check(
         )
         if checkpoint_path:
             load_checkpoint_into_model(model, checkpoint_path)
+            checkpoint_loaded = True
 
     model.to(device)
     model.train()
@@ -400,12 +491,18 @@ def run_phase3_overfit_check(
         if p.dtype != torch.float32:
             p.data = p.data.float()
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.0)
+    subpixel_gate_positive = 0.0
+    subpixel_gate_candidates = 0
+    subpixel_local_supervision = 0.0
 
     imgs_list = [s["image"] for s in samples]
     uniform_shapes = len({tuple(im.shape) for im in imgs_list}) == 1
     imgs = torch.stack(imgs_list, dim=0).to(device) if uniform_shapes else None
     queries = [s["instruction"] for s in samples]
     target_actions = torch.tensor([s["action_idx"] for s in samples], dtype=torch.long, device=device)
+    spatial_loss_mask_all = torch.zeros_like(target_actions, dtype=torch.bool)
+    for action_id in SPATIAL_ACTION_IDS:
+        spatial_loss_mask_all |= target_actions.eq(action_id)
     target_coords = torch.tensor([s["target_xy"] for s in samples], dtype=torch.float32, device=device)
     target_bboxes = torch.tensor([s["target_bbox"] for s in samples], dtype=torch.float32, device=device)
     target_scroll = torch.tensor([s["scroll_target"] for s in samples], dtype=torch.float32, device=device)
@@ -416,6 +513,7 @@ def run_phase3_overfit_check(
     cursor_pre_all = torch.tensor([s["cursor_pre_xy"] for s in samples], dtype=torch.float32, device=device)
 
     n_samples = len(samples)
+    evaluated_episode_ids = sorted({str(s.get("episode_id") or "") for s in samples})
     if (not uniform_shapes) or ckpt_rolling_kv:
         mb = 1
     elif micro_batch_size is not None and micro_batch_size > 0:
@@ -473,6 +571,7 @@ def run_phase3_overfit_check(
                 cursor_pre_xy=sub_cpre,
                 target_bboxes=target_bboxes[s_idx:e_idx],
                 action_class_weights=action_class_weights,
+                spatial_loss_mask=spatial_loss_mask_all[s_idx:e_idx],
                 scroll_mask=(sub_act == 5),
                 drag_mask=(sub_act == 4),
                 target_hid=target_hid[s_idx:e_idx],
@@ -480,6 +579,14 @@ def run_phase3_overfit_check(
                 key_mask=(sub_act == 6),
             )
             loss = loss_dict["loss"]
+            if "subpixel_pos_frac" in loss_dict:
+                spatial_n = int(spatial_loss_mask_all[s_idx:e_idx].sum().item())
+                if spatial_n:
+                    subpixel_gate_positive += float(loss_dict["subpixel_pos_frac"].detach().item()) * spatial_n
+                    subpixel_gate_candidates += spatial_n
+                    local_frac = loss_dict.get("subpixel_local_supervision_frac")
+                    if torch.is_tensor(local_frac):
+                        subpixel_local_supervision += float(local_frac.detach().item()) * spatial_n
             if not torch.isfinite(loss):
                 batch_actions = [
                     ACTION_VOCAB_10[int(a)] if 0 <= int(a) < len(ACTION_VOCAB_10) else str(int(a))
@@ -512,6 +619,13 @@ def run_phase3_overfit_check(
                 flush=True,
             )
 
+    if (
+        model_backend == "gui_actor_3b"
+        and int(steps) > 0
+        and subpixel_local_supervision > 0.0
+        and hasattr(model, "subpixel_offset_weights_loaded")
+    ):
+        model.subpixel_offset_weights_loaded = True
     model.eval()
     all_preds: List[torch.Tensor] = []
     all_sharp_xy: List[torch.Tensor] = []
@@ -581,7 +695,6 @@ def run_phase3_overfit_check(
         peak_probs = torch.cat(all_peak_probs, dim=0)
         action_acc = float((action_preds == target_actions).float().mean().item()) * 100.0
 
-        SPATIAL_ACTION_IDS = frozenset({0, 1, 2, 3, 4})
         sharp_hits = 0
         sub_hits = 0
         spatial_samples = 0
@@ -589,6 +702,7 @@ def run_phase3_overfit_check(
         spatial_sub_hits = 0
         per_prim_total: Counter[int] = Counter()
         per_prim_ok: Counter[int] = Counter()
+        spatial_sample_diagnostics: List[Dict[str, Any]] = []
         for i in range(n_samples):
             tgt_cls = int(target_actions[i].item())
             pred_cls = int(action_preds[i].item())
@@ -607,6 +721,26 @@ def run_phase3_overfit_check(
                 sub_hits += 1
             if tgt_cls in SPATIAL_ACTION_IDS:
                 spatial_samples += 1
+                target_x = float(target_coords[i, 0].item())
+                target_y = float(target_coords[i, 1].item())
+                width = int(samples[i].get("screen_width", canvas_hw[1]))
+                height = int(samples[i].get("screen_height", canvas_hw[0]))
+                sharp_error_norm = math.hypot(sx - target_x, sy - target_y)
+                sub_error_norm = math.hypot(px - target_x, py - target_y)
+                spatial_sample_diagnostics.append({
+                    "episode_id": str(samples[i].get("episode_id", "")),
+                    "step_index": int(samples[i].get("step_index", -1)),
+                    "action": ACTION_VOCAB_10[tgt_cls],
+                    "predicted_action": ACTION_VOCAB_10[pred_cls],
+                    "action_correct": pred_cls == tgt_cls,
+                    "target_xy_norm": [round(target_x, 6), round(target_y, 6)],
+                    "sharp_xy_norm": [round(sx, 6), round(sy, 6)],
+                    "subpixel_xy_norm": [round(px, 6), round(py, 6)],
+                    "sharp_error_px": round(math.hypot((sx - target_x) * width, (sy - target_y) * height), 3),
+                    "subpixel_error_px": round(math.hypot((px - target_x) * width, (py - target_y) * height), 3),
+                    "sharp_bbox_hit": in_sharp,
+                    "subpixel_bbox_hit": in_sub,
+                })
                 if in_sharp:
                     spatial_sharp_hits += 1
                 if in_sub:
@@ -636,7 +770,27 @@ def run_phase3_overfit_check(
         sharp_acc = overall_sharp_acc
         sub_acc = overall_sub_acc
     best_bbox_acc = max(sharp_acc, sub_acc)
-    gate3_passed = bool(best_bbox_acc >= 98.0 and action_acc >= 99.0)
+    # Inference-only reports are useful for checkpoint evaluation, but they do
+    # not establish that this balanced set can be overfit. Require real optimizer
+    # steps before allowing this specific gate to pass.
+    training_performed = int(steps) > 0 and bool(losses)
+    gate3_passed = bool(training_performed and best_bbox_acc >= 98.0 and action_acc >= 99.0)
+    report_training_episode_ids = (
+        evaluated_episode_ids if training_performed else checkpoint_training_episode_ids
+    )
+    episode_overlap = sorted(set(report_training_episode_ids) & set(evaluated_episode_ids))
+    if training_performed:
+        evaluation_independence = "same_samples_as_overfit_training"
+        metric_scope = "memorization_diagnostic_not_held_out_validation"
+    elif checkpoint_loaded and report_training_episode_ids:
+        evaluation_independence = "checkpoint_training_episode_overlap" if episode_overlap else "held_out_episodes"
+        metric_scope = "checkpoint_training_episode_overlap" if episode_overlap else "held_out_episode_checkpoint_evaluation"
+    elif checkpoint_loaded:
+        evaluation_independence = "checkpoint_inference_only"
+        metric_scope = "checkpoint_inference_only_not_held_out_validation"
+    else:
+        evaluation_independence = "dry_run_initialization_inference_only"
+        metric_scope = "inference_only_not_overfit"
 
     sampled_action_counts = {
         ACTION_VOCAB_10[k]: int(v) for k, v in sorted(sampled_counts.items()) if 0 <= k < len(ACTION_VOCAB_10)
@@ -762,6 +916,13 @@ def run_phase3_overfit_check(
         "model_backend": model_backend,
         "dry_run": use_dry,
         "checkpoint": checkpoint_path,
+        "checkpoint_loaded": checkpoint_loaded,
+        "seed": int(seed) if seed is not None else None,
+        "saved_model_path": None,
+        "model_initialization": (
+            "dry_run_checkpoint" if loaded_dry_run_checkpoint
+            else ("checkpoint" if checkpoint_loaded else "dry_run_initialization")
+        ),
         "class_balanced": bool(class_balanced),
         "preserve_aspect": bool(use_preserve_aspect),
         "rolling_kv_enabled": bool(ckpt_rolling_kv),
@@ -773,10 +934,29 @@ def run_phase3_overfit_check(
         "sampled_action_counts": sampled_action_counts,
         "missing_primitives": coverage["missing_primitives"],
         "overfit_samples": n_samples,
+        "training_samples": n_samples if int(steps) > 0 else 0,
+        "evaluation_samples": n_samples,
+        "training_episode_ids": report_training_episode_ids,
+        "evaluation_episode_ids": evaluated_episode_ids,
+        "train_eval_episode_overlap": episode_overlap,
+        "evaluation_independence": evaluation_independence,
+        "metric_scope": metric_scope,
         "spatial_bbox_samples": spatial_samples,
+        "spatial_supervision_samples": int(spatial_loss_mask_all.sum().item()),
+        "subpixel_gate_positive_samples_per_forward": round(subpixel_gate_positive / max(1, int(steps)), 3),
+        "subpixel_gate_candidate_samples_per_forward": round(subpixel_gate_candidates / max(1, int(steps)), 3),
+        "subpixel_gate_positive_fraction": round(
+            subpixel_gate_positive / max(1.0, float(subpixel_gate_candidates)), 4
+        ),
+        "subpixel_local_supervision_fraction": round(
+            subpixel_local_supervision / max(1.0, float(subpixel_gate_candidates)), 4
+        ),
+        "spatial_sample_diagnostics": spatial_sample_diagnostics,
         "overlays_exported": overlays_saved,
         "overlays_dir": export_overlays_dir if overlays_saved > 0 else None,
         "steps": int(steps),
+        "training_performed": training_performed,
+        "evaluation_mode": "overfit" if training_performed else "inference_only",
         "initial_loss": round(losses[0], 4) if losses else 0.0,
         "final_loss": round(losses[-1], 4) if losses else 0.0,
         "action_type_acc_pct": round(action_acc, 2),
@@ -790,6 +970,22 @@ def run_phase3_overfit_check(
         "elapsed_s": round(elapsed_s, 2),
         "gate3_passed": gate3_passed,
     }
+
+    if save_model_path:
+        saved_path = Path(save_model_path)
+        saved_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "model_state_dict": model.state_dict(),
+            "model_backend": model_backend,
+            "dry_run": use_dry,
+            "checkpoint_loaded": checkpoint_loaded,
+            "subpixel_offset_weights_loaded": bool(getattr(model, "subpixel_offset_weights_loaded", False)),
+            "seed": int(seed) if seed is not None else None,
+            "steps": int(steps),
+            "metric_scope": report["metric_scope"],
+            "training_episode_ids": report["training_episode_ids"],
+        }, saved_path)
+        report["saved_model_path"] = str(saved_path)
 
     if output_path:
         out_file = Path(output_path)
@@ -820,7 +1016,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default=None, help="Optional checkpoint for CUDA Gate 3")
     parser.add_argument("--model-backend", type=str, default="custom", choices=["custom", "gui_actor_3b"])
     parser.add_argument("--dry-run", action="store_true", help="Run CPU dry-run verification using mock backbone")
-    parser.add_argument("--steps", type=int, default=80)
+    parser.add_argument("--steps", type=int, default=80, help="Optimizer steps; zero runs inference-only and cannot pass Gate 3")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--max-samples", type=int, default=32)
     parser.add_argument("--micro-batch-size", type=int, default=None)
@@ -828,6 +1024,8 @@ def main() -> None:
     parser.add_argument("--min-dpi-scale", type=float, default=None)
     parser.add_argument("--export-overlays-dir", type=str, default=None, help="Optional directory to export annotated PNG overlays")
     parser.add_argument("--export-overlays-count", type=int, default=15, help="Maximum overlay PNGs to export (default: 15)")
+    parser.add_argument("--seed", type=int, default=None, help="Optional deterministic CPU/CUDA diagnostic seed")
+    parser.add_argument("--save-model", type=str, default=None, help="Optional path to save post-diagnostic weights and provenance")
     parser.add_argument("--output", type=str, default="benchmarks/results/phase3_gate3_overfit.json")
     args = parser.parse_args()
 
@@ -845,6 +1043,8 @@ def main() -> None:
         output_path=args.output,
         export_overlays_dir=args.export_overlays_dir,
         export_overlays_count=args.export_overlays_count,
+        seed=args.seed,
+        save_model_path=args.save_model,
     )
     status = "PASS" if res["gate3_passed"] else "FAIL"
     print(

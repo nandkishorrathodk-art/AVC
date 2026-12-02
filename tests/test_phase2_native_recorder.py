@@ -40,7 +40,10 @@ def test_minimize_terminal_completes_before_recording_frame_delay(monkeypatch):
     calls = []
     fake_windll = SimpleNamespace(
         kernel32=SimpleNamespace(GetConsoleWindow=lambda: 1234),
-        user32=SimpleNamespace(ShowWindow=lambda hwnd, command: calls.append(("show", hwnd, command))),
+        user32=SimpleNamespace(
+            ShowWindow=lambda hwnd, command: calls.append(("show", hwnd, command)),
+            IsIconic=lambda hwnd: calls.append(("is_iconic", hwnd)) or True,
+        ),
     )
     monkeypatch.setattr(native_recorder.sys, "platform", "win32")
     monkeypatch.setattr(native_recorder.ctypes, "windll", fake_windll, raising=False)
@@ -48,10 +51,64 @@ def test_minimize_terminal_completes_before_recording_frame_delay(monkeypatch):
 
     hwnd = minimize_console_for_recording()
     assert hwnd == 1234
-    assert calls == [("show", 1234, 6), ("settle", 0.25)]
+    assert calls == [("show", 1234, 6), ("settle", 0.25), ("is_iconic", 1234)]
 
     restore_console_after_recording(hwnd)
     assert calls[-1] == ("show", 1234, 9)
+
+
+def test_minimize_terminal_refuses_to_start_if_window_remains_visible(monkeypatch):
+    from types import SimpleNamespace
+
+    fake_windll = SimpleNamespace(
+        kernel32=SimpleNamespace(GetConsoleWindow=lambda: 1234),
+        user32=SimpleNamespace(ShowWindow=lambda *_: None, IsIconic=lambda _hwnd: False),
+    )
+    monkeypatch.setattr(native_recorder.sys, "platform", "win32")
+    monkeypatch.setattr(native_recorder.ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(native_recorder.time, "sleep", lambda _delay: None)
+
+    with pytest.raises(RuntimeError, match="did not reach minimized state.*recording was not started"):
+        minimize_console_for_recording()
+
+
+def test_minimize_terminal_happens_before_first_recorded_frame(monkeypatch, tmp_path):
+    """CLI ordering guarantees the console is minimized before record_session captures Frame 0."""
+    calls = []
+
+    class FakeRecorder:
+        backend_name = "test"
+
+        def __init__(self, _config):
+            calls.append("recorder_ready")
+
+        def record_session(self, **_kwargs):
+            calls.append("frame_0")
+            return {
+                "qa_report": {"pass_rate": 1.0, "p95_sync_error_ms": 0.0, "sync_within_25ms": True,
+                              "sync_within_5ms": True},
+                "shard_info": {"format": "jsonl"},
+                "capture_backend": "test",
+                "capture_fps": 60.0,
+                "raw_events_received": 0,
+                "cleaned_step_count": 0,
+                "atomic_p95_sync_ms": 0.0,
+                "frame_age_p95_ms": 0.0,
+            }
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(native_recorder.sys, "platform", "win32")
+    monkeypatch.setattr(native_recorder, "ZeroLagWindowsRecorder", FakeRecorder)
+    monkeypatch.setattr(native_recorder, "minimize_console_for_recording", lambda: calls.append("minimized") or 1234)
+    monkeypatch.setattr(native_recorder, "restore_console_after_recording", lambda hwnd: calls.append(("restored", hwnd)))
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--record", "--minimize-terminal", "--output", str(tmp_path)])
+
+    native_recorder.main()
+
+    assert calls.index("minimized") < calls.index("recorder_ready") < calls.index("frame_0")
+    assert calls[-2:] == ["closed", ("restored", 1234)]
 
 
 def test_minimize_terminal_fails_closed_if_console_handle_missing(monkeypatch):
@@ -283,6 +340,51 @@ def test_click_hold_and_typing_burst_preserve_pre_action_onset_sync():
     qa_enforced = QADoctor.validate_episode(stale_asm.steps, max_p95_sync_error_ms=5.0)
     assert qa_enforced["valid"] is False
     assert any("exceeds 5.00ms budget" in msg for msg in qa_enforced["issues"])
+
+
+def test_exact_type_text_payload_survives_lerobot_v3_roundtrip(tmp_path):
+    """Typing payload is stored verbatim in the LeRobot v3 data shard and reloads unchanged."""
+    from avcs.data.lerobot_v3 import TrajectoryCleaner, save_lerobot_v3_shards
+
+    exact_text = "Hello, World! 42: /tmp/file.txt"
+    ring = PreActionFrameRingBuffer(capacity=8)
+    base = 3_000_000_000
+    ring.push_frame(np.full((32, 48, 3), 80, dtype=np.uint8), present_ns=base)
+    asm = RawInputActionAssembler(
+        episode_id="ep_exact_text",
+        geometry=DisplayGeometry(0, 0, 48, 32, 1.0, True),
+        ring_buffer=ring,
+        config=RecorderConfig(task_instruction="Type exact text"),
+    )
+    for index, char in enumerate(exact_text):
+        asm.process_event(
+            RawInputEvent(
+                base + 3_000_000 + index * 10_000_000,
+                "key_down",
+                vk_code=ord(char.upper()) if char.isalpha() else ord(char) if char.isdigit() else 0,
+                char=char,
+            )
+        )
+
+    cleaned = TrajectoryCleaner.clean_trajectory(asm.steps)
+    assert len(cleaned) == 1
+    assert cleaned[0].action_kind == ACTION_TYPE
+    assert cleaned[0].typed_text == exact_text
+
+    out_dir = tmp_path / "exact_type_text"
+    save_lerobot_v3_shards([cleaned], out_dir, video_mp4=False)
+    reloaded = load_lerobot_v3_shards(out_dir)
+    assert len(reloaded) == 1 and len(reloaded[0]) == 1
+    assert reloaded[0][0].typed_text == exact_text
+
+    shard_path = next((out_dir / "data").rglob("*.parquet"), None)
+    if shard_path is None:
+        row = json.loads(next((out_dir / "data").rglob("*.jsonl")).read_text(encoding="utf-8"))
+    else:
+        import pyarrow.parquet as pq
+
+        row = pq.read_table(shard_path).to_pylist()[0]
+    assert row["typed_text"] == exact_text
 
 
 def test_sync_p95_uses_conservative_nearest_rank_for_short_episodes():

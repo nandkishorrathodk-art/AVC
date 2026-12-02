@@ -10,7 +10,11 @@ from PIL import Image, ImageDraw
 
 from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
 from avcs.data.native_recorder import run_recorder_smoke_test
-from avcs.train.overfit_check import audit_recorded_coverage, run_phase3_overfit_check
+from avcs.train.overfit_check import (
+    audit_recorded_coverage,
+    load_dry_run_diagnostic_checkpoint,
+    run_phase3_overfit_check,
+)
 
 
 def _make_distinct_ui_jpeg(w: int, h: int, cx_norm: float, cy_norm: float, color: tuple[int, int, int]) -> bytes:
@@ -22,6 +26,38 @@ def _make_distinct_ui_jpeg(w: int, h: int, cx_norm: float, cy_norm: float, color
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=92)
     return buf.getvalue()
+
+
+def test_dry_run_checkpoint_restore_tracks_episode_provenance_and_rejects_real_checkpoints(tmp_path):
+    import torch
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+
+    source = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    source.subpixel_offset_weights_loaded = True
+    checkpoint = tmp_path / "dry_run.pt"
+    torch.save({
+        "model_state_dict": source.state_dict(),
+        "model_backend": "gui_actor_3b",
+        "dry_run": True,
+        "subpixel_offset_weights_loaded": True,
+        "training_episode_ids": ["demo_56", "demo_57"],
+        "seed": 7,
+        "steps": 60,
+    }, checkpoint)
+
+    restored = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    metadata = load_dry_run_diagnostic_checkpoint(restored, checkpoint, model_backend="gui_actor_3b")
+    assert metadata is not None
+    assert metadata["training_episode_ids"] == ["demo_56", "demo_57"]
+    assert metadata["subpixel_offset_weights_loaded"] is True
+    assert restored.subpixel_offset_weights_loaded is True
+
+    real_checkpoint = tmp_path / "real_step4.pt"
+    torch.save({"model_state_dict": source.state_dict(), "model_backend": "gui_actor_3b", "dry_run": False}, real_checkpoint)
+    untouched = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    before = untouched.subpixel_offset_head.proj[-1].weight.detach().clone()
+    assert load_dry_run_diagnostic_checkpoint(untouched, real_checkpoint, model_backend="gui_actor_3b") is None
+    assert torch.equal(before, untouched.subpixel_offset_head.proj[-1].weight)
 
 
 def test_phase3_overfit_check_converges_on_lerobot_v3_mp4_episode(tmp_path):
@@ -74,9 +110,64 @@ def test_phase3_overfit_check_converges_on_lerobot_v3_mp4_episode(tmp_path):
     assert out_json.is_file()
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert saved["gate3_passed"] is True
+    assert saved["training_samples"] == saved["evaluation_samples"] == saved["overfit_samples"]
+    assert saved["training_episode_ids"] == saved["evaluation_episode_ids"]
+    assert saved["train_eval_episode_overlap"] == saved["evaluation_episode_ids"]
+    assert saved["metric_scope"] == "memorization_diagnostic_not_held_out_validation"
+    assert saved["checkpoint_loaded"] is False
+    assert saved["model_initialization"] == "dry_run_initialization"
+    assert saved["subpixel_gate_candidate_samples_per_forward"] > 0
+    assert 0.0 <= saved["subpixel_gate_positive_fraction"] <= 1.0
     assert saved["action_type_acc_pct"] >= 99.0
     assert max(saved["sharp_bbox_acc_pct"], saved["subpixel_bbox_acc_pct"]) >= 98.0
     assert saved["final_loss"] < saved["initial_loss"]
+
+
+def test_coverage_audit_excludes_qa_failed_episode_from_gate3(tmp_path, monkeypatch):
+    """A malformed episode is reported for audit but cannot enter the Gate 3 samples."""
+    from avcs.train import overfit_check
+
+    t0 = 400_000_000
+    good = [LeRobotV3TrajectoryEpisode(
+        episode_id="ep_good",
+        step_index=i,
+        video_frame_index=i,
+        frame_present_ns=t0 + i * 50_000_000,
+        action_event_ns=t0 + i * 50_000_000 + 2_000_000,
+        screen_width=640,
+        screen_height=400,
+        dpi_scale=1.0,
+        task_instruction="Click target",
+        action_kind=0,
+        target_xy=(0.5, 0.5),
+        image_bytes=_make_distinct_ui_jpeg(640, 400, 0.5, 0.5, (220, 70, 70)),
+    ) for i in range(2)]
+    bad = [LeRobotV3TrajectoryEpisode(
+        episode_id="ep_bad",
+        step_index=0,
+        video_frame_index=0,
+        frame_present_ns=t0,
+        action_event_ns=t0 - 1,
+        screen_width=640,
+        screen_height=400,
+        dpi_scale=1.0,
+        task_instruction="Bad timestamp",
+        action_kind=1,
+        target_xy=(0.5, 0.5),
+        image_bytes=_make_distinct_ui_jpeg(640, 400, 0.5, 0.5, (70, 200, 90)),
+    )]
+    rec_dir = tmp_path / "qa_filter"
+    save_lerobot_v3_shards([good, bad], rec_dir)
+
+    coverage = audit_recorded_coverage([rec_dir])
+    assert coverage["episode_count"] == 1
+    assert coverage["qa_passed_episodes"] == 1
+    assert coverage["qa_rejected_episodes"] == 1
+    assert coverage["episodes"][0][0].episode_id == "ep_good"
+    rejected = [row for row in coverage["episodes_detail"] if not row["qa_valid"]]
+    assert len(rejected) == 1
+    assert rejected[0]["episode_id"] == "ep_bad"
+    assert rejected[0]["included_in_gate3"] is False
 
 
 def test_overfit_check_separates_spatial_and_non_spatial_bbox_denominators(tmp_path):
@@ -117,11 +208,36 @@ def test_overfit_check_separates_spatial_and_non_spatial_bbox_denominators(tmp_p
         max_samples=8,
         canvas_hw=(400, 640),
         output_path=str(tmp_path / "split_report.json"),
+        seed=123,
+        save_model_path=str(tmp_path / "dry_run_model.pt"),
         export_overlays_dir=str(ov_dir),
         export_overlays_count=4,
     )
     assert report["overfit_samples"] == 4
+    assert report["training_performed"] is False
+    assert report["evaluation_mode"] == "inference_only"
+    assert report["gate3_passed"] is False
+    assert report["training_samples"] == 0
+    assert report["checkpoint_loaded"] is False
+    assert report["evaluation_independence"] == "dry_run_initialization_inference_only"
     assert report["spatial_bbox_samples"] == 1
+    assert report["spatial_supervision_samples"] == 1
+    assert len(report["spatial_sample_diagnostics"]) == 1
+    diag = report["spatial_sample_diagnostics"][0]
+    assert diag["episode_id"] == "ep_spatial_split"
+    assert diag["step_index"] == 0
+    assert diag["action"] == "left_click"
+    assert diag["sharp_error_px"] >= 0.0
+    assert diag["subpixel_error_px"] >= 0.0
+    assert isinstance(diag["sharp_bbox_hit"], bool)
+    assert report["seed"] == 123
+    assert report["saved_model_path"] == str(tmp_path / "dry_run_model.pt")
+    import torch
+    saved_model = torch.load(tmp_path / "dry_run_model.pt", map_location="cpu", weights_only=False)
+    assert saved_model["dry_run"] is True
+    assert saved_model["checkpoint_loaded"] is False
+    assert saved_model["metric_scope"] == "inference_only_not_overfit"
+    assert saved_model["training_episode_ids"] == report["training_episode_ids"]
     assert report["overall_sharp_bbox_acc_pct"] <= 25.0
     assert report["overall_subpixel_bbox_acc_pct"] <= 25.0
     assert report["overlays_exported"] == 4
@@ -205,6 +321,10 @@ def test_overfit_check_native_aspect_and_stage2_payload_metrics(tmp_path):
         export_overlays_count=3,
     )
     assert report["preserve_aspect"] is True
+    assert report["training_performed"] is False
+    assert report["evaluation_mode"] == "inference_only"
+    assert report["checkpoint_loaded"] is False
+    assert report["gate3_passed"] is False
     assert report["rolling_kv_enabled"] is True
     assert report["flow_drag_enabled"] is True
     assert report["overlays_exported"] == 3

@@ -1,10 +1,10 @@
-"""Kaggle Step 4 Windows-35 Stage 2 Runner (~20-25m T4 budget, Token Pruning OFF):
+"""Kaggle Step 4 Windows Stage 2 runner (token pruning remains OFF):
 
 1. Discovers verified Windows 11 demos (`demo_10..demo_99`, never unaudited `demo_01..09`)
    mounted from `nandkishorrathod/avcs-windows-clean-demos` under `/kaggle/input/`.
-2. Loads `microsoft/GUI-Actor-3B-Qwen2.5-VL` with backbone + `multi_patch_pointer_head`
-   100% frozen (`--freeze-pointer-head`, `--lora-layers 0`, `--backbone-lr 0.0`).
-3. Trains Stage 2 modules ONLY (`RollingKVMemory` + `temporal_residual_head` +
+2. Defaults to LoRA on the top 8 decoder blocks and a trainable `multi_patch_pointer_head`;
+   the legacy fully frozen mode requires explicit environment configuration.
+3. Trains Stage 2 modules (`RollingKVMemory` + `temporal_residual_head` +
    `prev_action_embed` + `cursor_proj` + `query_proj` + `ParallelActionHeads` +
    `FlowMatchingDragExpert`) on chronological sequential `lerobot_v3` Windows
    episodes (`--enable-rolling-kv`, `--enable-scroll`, `--enable-flow-drag`,
@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,65 @@ def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
     from avcs.data.lerobot_v3 import discover_verified_demo_dirs
 
     return discover_verified_demo_dirs(input_root=input_root)
+
+
+def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict) -> list[str]:
+    """Fail closed unless checkpoint metadata identifies disjoint Windows validation episodes."""
+    train_ids = {str(value) for value in checkpoint_metadata.get("windows_train_episode_ids", [])}
+    val_ids = {str(value) for value in checkpoint_metadata.get("windows_val_episode_ids", [])}
+    if not val_ids:
+        raise RuntimeError("Fail-closed evaluation: checkpoint has no held-out Windows episode IDs")
+    if not checkpoint_metadata.get("windows_episode_split_disjoint", False) or train_ids & val_ids:
+        raise RuntimeError("Fail-closed evaluation: checkpoint Windows train/validation episode IDs overlap")
+
+    id_to_dir: dict[str, str] = {}
+    for demo_dir in demo_dirs:
+        manifest_path = os.path.join(demo_dir, "meta", "recording_manifest.json")
+        if not os.path.isfile(manifest_path):
+            raise RuntimeError(f"Fail-closed evaluation: missing recording manifest at {manifest_path}")
+        with open(manifest_path, "r", encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+        episode_id = str(manifest.get("episode_id") or "")
+        if episode_id:
+            id_to_dir[episode_id] = demo_dir
+
+    missing_ids = sorted(val_ids - set(id_to_dir))
+    if missing_ids:
+        raise RuntimeError(f"Fail-closed evaluation: held-out episodes missing from mounted demos: {missing_ids}")
+    return [id_to_dir[episode_id] for episode_id in sorted(val_ids)]
+
+
+def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dict, list[str]]:
+    """Build reviewed training options without launching Kaggle or touching a GPU."""
+    source = os.environ if env is None else env
+    lora_layers = int(source.get("AVCS_STEP4_LORA_LAYERS", "8"))
+    lora_r = int(source.get("AVCS_STEP4_LORA_R", "16"))
+    learning_rate = float(source.get("AVCS_STEP4_LR", "3e-4"))
+    freeze_pointer_head = source.get("AVCS_STEP4_FREEZE_POINTER_HEAD", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    backbone_lr_raw = source.get("AVCS_STEP4_BACKBONE_LR")
+    backbone_lr = float(backbone_lr_raw) if backbone_lr_raw is not None else None
+    if lora_layers < 0 or lora_r <= 0 or learning_rate <= 0:
+        raise ValueError("Step 4 training config requires nonnegative LoRA layers and positive rank/LR")
+    if freeze_pointer_head and lora_layers > 0:
+        raise ValueError("LoRA cannot be enabled while AVCS_STEP4_FREEZE_POINTER_HEAD=1")
+    if lora_layers > 0 and backbone_lr is not None and backbone_lr <= 0:
+        raise ValueError("LoRA is enabled but AVCS_STEP4_BACKBONE_LR is not positive")
+
+    options = ["--lora-layers", str(lora_layers), "--lora-r", str(lora_r), "--lr", str(learning_rate)]
+    if freeze_pointer_head:
+        options.append("--freeze-pointer-head")
+    if backbone_lr is not None:
+        options.extend(["--backbone-lr", str(backbone_lr)])
+    config = {
+        "lora_layers": lora_layers,
+        "lora_r": lora_r,
+        "learning_rate": learning_rate,
+        "backbone_lr": backbone_lr,
+        "freeze_pointer_head": freeze_pointer_head,
+    }
+    return config, options
 
 
 def main() -> None:
@@ -121,7 +181,21 @@ def main() -> None:
 
     max_pixels = os.environ.get("AVCS_STEP4_MAX_PIXELS", "752640")
     epochs = os.environ.get("AVCS_STEP4_EPOCHS", "8")
+    training_config, training_options = build_step4_training_options()
+    lora_layers = training_config["lora_layers"]
+    lora_r = training_config["lora_r"]
+    learning_rate = training_config["learning_rate"]
+    backbone_lr = training_config["backbone_lr"]
+    freeze_pointer_head = training_config["freeze_pointer_head"]
     save_dir = os.path.join(repo, "runs", "checkpoints_step4_windows")
+
+    print(
+        f"Training config: lora_layers={lora_layers}, lora_r={lora_r}, "
+        f"pointer_frozen={freeze_pointer_head}, lr={learning_rate:.2e}, "
+        f"backbone_lr={'trainer default' if backbone_lr is None else f'{backbone_lr:.2e}'}, "
+        f"epochs={epochs}, max_pixels={max_pixels}; token pruning OFF",
+        flush=True,
+    )
 
     train_cmd = [
         sys.executable,
@@ -133,7 +207,6 @@ def main() -> None:
         "lerobot_v3",
         "--dataset-paths",
         *demo_dirs,
-        "--freeze-pointer-head",
         "--enable-rolling-kv",
         "--enable-scroll",
         "--enable-flow-drag",
@@ -147,19 +220,14 @@ def main() -> None:
         "1",
         "--grad-accum-steps",
         "2",
-        "--lora-layers",
-        "0",
-        "--lr",
-        "3e-4",
-        "--backbone-lr",
-        "0.0",
         "--log-interval",
         "20",
         "--no-early-abort",
         "--save-dir",
         save_dir,
     ]
-    print("\nStep 4-Train: Launching Sequential Stage 2 DDP Training (Token Pruning OFF)...", flush=True)
+    train_cmd.extend(training_options)
+    print("\nStep 4-Train: Sequential Stage 2 LoRA + pointer training (Token Pruning OFF)...", flush=True)
     rc = run_live(train_cmd, "/kaggle/working/step4_train.log", env)
     if rc != 0:
         raise RuntimeError(f"Step 4 training failed with exit code {rc}")
@@ -168,6 +236,13 @@ def main() -> None:
     if not os.path.isfile(best_ckpt):
         best_ckpt = os.path.join(save_dir, f"gui_actor_step6_2_epoch_{epochs}.pt")
     print(f"\nStep 4-Eval: Evaluating Best Checkpoint -> {best_ckpt}", flush=True)
+    checkpoint_metadata = torch.load(best_ckpt, map_location="cpu", weights_only=False)
+    val_demo_dirs = select_validation_demo_dirs(demo_dirs, checkpoint_metadata)
+    print(
+        "Held-out Windows validation episode IDs: "
+        f"{sorted(checkpoint_metadata['windows_val_episode_ids'])}",
+        flush=True,
+    )
 
     ov_dir = os.path.join(repo, "runs", "overlays_step4")
     win_out = os.path.join(repo, "benchmarks", "results", "windows_step4_stage2.json")
@@ -182,7 +257,7 @@ def main() -> None:
             "--checkpoint",
             best_ckpt,
             "--dataset-paths",
-            *demo_dirs,
+            *val_demo_dirs,
             "--max-samples",
             "200",
             "--steps",

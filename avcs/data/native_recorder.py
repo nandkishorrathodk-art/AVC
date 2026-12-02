@@ -1743,51 +1743,53 @@ def main() -> None:
         return
 
     if args.record:
-        cfg = RecorderConfig(
-            task_instruction=args.task,
-            backend=args.backend,
-            target_fps=args.fps,
-        )
-        rec = ZeroLagWindowsRecorder(cfg)
-        print(
-            f"Recording pure-RGB ({rec.backend_name}) + Raw Input for {args.duration:.1f}s "
-            f"(press Ctrl+Shift+F12 to stop early)..."
-        )
-
-        # If requested, fail closed: never silently create contaminated training
-        # data after a failed console minimize attempt.
+        # Minimize before constructing the recorder: opening Windows.Graphics.Capture
+        # can acquire its initial frame, so doing this afterward may contaminate Frame 0.
         _hwnd_to_restore: Optional[int] = None
         if args.minimize_terminal:
             try:
                 _hwnd_to_restore = minimize_console_for_recording()
             except RuntimeError as exc:
-                rec.close()
                 parser.error(str(exc))
 
+        rec: Optional[ZeroLagWindowsRecorder] = None
         try:
+            cfg = RecorderConfig(
+                task_instruction=args.task,
+                backend=args.backend,
+                target_fps=args.fps,
+            )
+            rec = ZeroLagWindowsRecorder(cfg)
+            print(
+                f"Recording pure-RGB ({rec.backend_name}) + Raw Input for {args.duration:.1f}s "
+                f"(press Ctrl+Shift+F12 to stop early)..."
+            )
             res = rec.record_session(
                 duration_s=args.duration,
                 output_dir=args.output,
                 clean=True,
                 render_audit=args.render_audit,
             )
+            qa = res["qa_report"]
+            print(
+                f"Recording saved -> {args.output} | format={res['shard_info'].get('format', 'unknown')} | "
+                f"backend={res['capture_backend']} | capture_fps={res['capture_fps']:.1f} | "
+                f"raw_events={res['raw_events_received']} | cleaned_steps={res['cleaned_step_count']} | "
+                f"pass_rate={qa['pass_rate']:.2f} | qa_p95_sync={qa['p95_sync_error_ms']:.2f}ms | "
+                f"non_wait_p95={qa.get('non_wait_p95_sync_error_ms', 0.0):.2f}ms | "
+                f"atomic_p95_sync={res['atomic_p95_sync_ms']:.2f}ms | "
+                f"frame_age_p95={res.get('frame_age_p95_ms', 0.0):.2f}ms | "
+                f"sync_under_25ms={qa.get('sync_within_25ms', False)} | "
+                f"sync_under_5ms={qa.get('sync_within_5ms', False)}"
+            )
         finally:
-            rec.close()
-            # Restore terminal window after recording
-            if _hwnd_to_restore is not None:
-                restore_console_after_recording(_hwnd_to_restore)
-        qa = res["qa_report"]
-        print(
-            f"Recording saved -> {args.output} | format={res['shard_info'].get('format', 'unknown')} | "
-            f"backend={res['capture_backend']} | capture_fps={res['capture_fps']:.1f} | "
-            f"raw_events={res['raw_events_received']} | cleaned_steps={res['cleaned_step_count']} | "
-            f"pass_rate={qa['pass_rate']:.2f} | qa_p95_sync={qa['p95_sync_error_ms']:.2f}ms | "
-            f"non_wait_p95={qa.get('non_wait_p95_sync_error_ms', 0.0):.2f}ms | "
-            f"atomic_p95_sync={res['atomic_p95_sync_ms']:.2f}ms | "
-            f"frame_age_p95={res.get('frame_age_p95_ms', 0.0):.2f}ms | "
-            f"sync_under_25ms={qa.get('sync_within_25ms', False)} | "
-            f"sync_under_5ms={qa.get('sync_within_5ms', False)}"
-        )
+            try:
+                if rec is not None:
+                    rec.close()
+            finally:
+                # Restore even if recorder shutdown raises.
+                if _hwnd_to_restore is not None:
+                    restore_console_after_recording(_hwnd_to_restore)
         return
 
     parser.print_help()
@@ -1801,8 +1803,11 @@ def minimize_console_for_recording() -> int:
         hwnd = int(ctypes.windll.kernel32.GetConsoleWindow())  # type: ignore[attr-defined]
         if not hwnd:
             raise RuntimeError("No console window handle is available; recording was not started.")
-        ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE = 6  # type: ignore[attr-defined]
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE = 6
         time.sleep(0.25)  # Let the compositor apply the minimized state before Frame 0.
+        if not user32.IsIconic(hwnd):
+            raise RuntimeError("Console did not reach minimized state; recording was not started.")
         return hwnd
     except RuntimeError:
         raise

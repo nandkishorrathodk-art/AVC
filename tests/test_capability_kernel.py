@@ -37,6 +37,24 @@ def test_default_kernel_grants_nothing():
         assert not k.is_granted(op), f"{op} must not be granted by default"
 
 
+@pytest.mark.parametrize("threshold", [float("nan"), float("inf"), -0.01, 1.01, "bad"])
+def test_invalid_confidence_floor_is_rejected(threshold):
+    with pytest.raises(ValueError, match="finite.*\[0, 1\]"):
+        CapabilityKernel(min_peak_probability=threshold)
+
+
+@pytest.mark.parametrize("point", [(float("nan"), 0.5), (1.01, 0.5), (-0.1, 0.5), ("0.2", 0.5)])
+def test_drag_destination_must_be_finite_normalized_coordinate(point):
+    kernel = CapabilityKernel(granted_ops=["drag"])
+    decision = kernel.authorize(
+        op="drag", query="item",
+        evidence=GroundingEvidence(candidate_point_norm=(0.2, 0.2), peak_probability=0.95),
+        arguments={"point2": point, "peak2": 0.95},
+    )
+    assert not decision.allowed
+    assert "destination point" in decision.reason
+
+
 def test_observing_ops_never_need_a_grant():
     k = CapabilityKernel()
     for op in ("observe", "observe_target", "finish", "wait", "ask_user"):

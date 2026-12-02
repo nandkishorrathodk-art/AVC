@@ -6,6 +6,7 @@ Decouples visual capture from LLM inference latency so observations are instant 
 from __future__ import annotations
 
 import collections
+import itertools
 import logging
 import threading
 import time
@@ -79,9 +80,13 @@ class PreActionRingBuffer:
             return best_obs
 
     def get_recent_frames(self, count: int = 16) -> List[Observation]:
-        """Returns the most recent `count` frames from the ring buffer."""
+        """Returns the most recent `count` frames without copying older entries."""
+        if count <= 0:
+            return []
         with self._lock:
-            return list(self._buffer)[-count:]
+            # A full deque copy made this accessor O(capacity), even when the
+            # live agent only needs the latest frame or a short history.
+            return list(reversed(list(itertools.islice(reversed(self._buffer), count))))
 
     def p95_sync_error_ms(self) -> float:
         """Returns the P95 frame-to-event synchronization error in milliseconds."""

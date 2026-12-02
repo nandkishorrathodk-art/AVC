@@ -172,7 +172,13 @@ class CapabilityKernel:
         self.allowed_queries = (
             None if allowed_queries is None else frozenset(q.strip().lower() for q in allowed_queries if q)
         )
-        self.min_peak_probability = float(min_peak_probability)
+        try:
+            threshold = float(min_peak_probability)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("min_peak_probability must be finite and within [0, 1]") from exc
+        if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+            raise ValueError("min_peak_probability must be finite and within [0, 1]")
+        self.min_peak_probability = threshold
         self.allow_degenerate_frames = bool(allow_degenerate_frames)
         # Argument containment for the non-grounded ops. Absence is denial: with
         # no allow-list a `launch_app` / `read_file` is refused, so a caller that
@@ -365,10 +371,13 @@ class CapabilityKernel:
             point2 = (arguments or {}).get("point2")
             raw_peak2 = (arguments or {}).get("peak2")
             peak2 = float(raw_peak2) if raw_peak2 is not None else 0.0
-            if not point2 or len(point2) != 2:
+            if (not isinstance(point2, (tuple, list)) or len(point2) != 2
+                    or any(not isinstance(v, (int, float, np.number))
+                           or not math.isfinite(float(v)) or not 0.0 <= float(v) <= 1.0
+                           for v in point2)):
                 return CapabilityDecision(
                     allowed=False,
-                    reason="drag needs a destination point (no second grounded target)",
+                    reason="drag needs a finite destination point within normalized screen bounds",
                     op=clean_op, query=query,
                     confidence=peak, floor=self.min_peak_probability,
                     margin=peak - self.min_peak_probability,
