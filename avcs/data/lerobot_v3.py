@@ -3,14 +3,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 MAX_QUERY_BYTES = 128
 
@@ -1616,6 +1618,116 @@ def load_lerobot_v3_shards(
         ep_step = LeRobotV3TrajectoryEpisode.from_dict(row)
         grouped.setdefault(ep_step.episode_id, []).append(ep_step)
     return list(grouped.values())
+
+
+class ContiguousEpisodeShardSampler(Sampler[int]):
+    """DDP sampler assigning uninterrupted chronological episodes per rank.
+
+    Unlike `DistributedSampler(..., shuffle=False)` which strides `[rank::world_size]`
+    and splits each episode across GPUs, this packs whole episodes onto ranks so
+    stateful `RollingKVMemory` sees consecutive steps within every episode.
+    """
+
+    def __init__(
+        self,
+        dataset: Any,
+        num_replicas: int = 1,
+        rank: int = 0,
+    ) -> None:
+        self.num_replicas = max(1, int(num_replicas))
+        self.rank = int(rank) % self.num_replicas
+        self.epoch = 0
+
+        samples = getattr(dataset, "samples", None)
+        ep_groups: List[List[int]] = []
+        if isinstance(samples, list):
+            cur_ep: Optional[str] = None
+            cur_indices: List[int] = []
+            for idx, item in enumerate(samples):
+                eid = str(item.get("episode_id") or f"idx_{idx}") if isinstance(item, dict) else f"idx_{idx}"
+                if eid != cur_ep and cur_indices:
+                    ep_groups.append(cur_indices)
+                    cur_indices = []
+                cur_ep = eid
+                cur_indices.append(idx)
+            if cur_indices:
+                ep_groups.append(cur_indices)
+        else:
+            n = len(dataset)
+            if n > 0:
+                ep_groups = [list(range(n))]
+
+        # Greedy load-balance whole episodes across ranks by step count.
+        shards: List[List[int]] = [[] for _ in range(self.num_replicas)]
+        loads = [0] * self.num_replicas
+        for ep_idxs in ep_groups:
+            target_rank = min(range(self.num_replicas), key=lambda r: (loads[r], r))
+            shards[target_rank].extend(ep_idxs)
+            loads[target_rank] += len(ep_idxs)
+
+        max_len = max((len(s) for s in shards), default=0)
+        flat_all = [idx for ep_idxs in ep_groups for idx in ep_idxs]
+        my_shard = list(shards[self.rank])
+        if max_len > 0 and len(my_shard) < max_len:
+            pad_pool = my_shard if my_shard else flat_all
+            if ep_groups and pad_pool:
+                # Pad with intact episodes (truncated cleanly only at exact DDP tail boundary)
+                pos = 0
+                while len(my_shard) < max_len:
+                    ep_src = ep_groups[pos % len(ep_groups)]
+                    need = max_len - len(my_shard)
+                    my_shard.extend(ep_src[:need])
+                    pos += 1
+        self._indices = my_shard
+        self._num_samples = max_len
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._indices)
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+
+_DEMO_DIR_RE = re.compile(r"^demo_(\d+)$")
+
+
+def discover_verified_demo_dirs(
+    input_root: Union[str, Path] = "/kaggle/input",
+    *,
+    min_demo_index: int = 10,
+    max_demo_index: int = 99,
+) -> List[str]:
+    """Discovers verified `demo_<idx>` directories in one pruned `os.walk` pass.
+
+    Replaces repeated recursive globs while refusing unaudited `demo_01..demo_09`
+    directories and requiring a `data/` subdirectory.
+    """
+    root_str = str(input_root)
+    if not os.path.isdir(root_str):
+        return []
+
+    by_index: Dict[int, str] = {}
+    for cur_root, dirnames, _ in os.walk(root_str):
+        dirnames.sort()
+        keep_walk: List[str] = []
+        for d in dirnames:
+            m = _DEMO_DIR_RE.match(d)
+            if m is None:
+                keep_walk.append(d)
+                continue
+            idx = int(m.group(1))
+            if d.startswith("demo_0") or idx < min_demo_index or idx > max_demo_index:
+                continue
+            cand = os.path.join(cur_root, d)
+            if os.path.isdir(os.path.join(cand, "data")) and idx not in by_index:
+                by_index[idx] = cand
+        # Prune matched demo_* subtrees so Parquet/MP4 children are not traversed.
+        dirnames[:] = keep_walk
+
+    return [by_index[idx] for idx in sorted(by_index)]
 
 
 def run_phase2_gate2(

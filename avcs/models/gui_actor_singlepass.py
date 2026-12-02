@@ -1083,10 +1083,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
             q_vecs.append(self.dry_q_emb(tok_t).mean(dim=0))
         while len(q_vecs) < b:
             q_vecs.append(self.dry_q_emb(torch.tensor([1], device=device)).squeeze(0))
-        pointer_hidden = torch.stack(q_vecs, dim=0)
+        raw_pointer_hidden = torch.stack(q_vecs, dim=0)
         temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
-        if temporal_delta is not None:
-            pointer_hidden = pointer_hidden + temporal_delta.to(dtype=pointer_hidden.dtype)
+        pointer_hidden = (
+            raw_pointer_hidden + temporal_delta.to(dtype=raw_pointer_hidden.dtype)
+            if temporal_delta is not None
+            else raw_pointer_hidden
+        )
 
         pruner_raw_scores: List[torch.Tensor] = []
         pruner_coords_list: List[torch.Tensor] = []
@@ -1150,7 +1153,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         subpixel_coords = torch.stack(sub_list, dim=0)
 
         out = self._decode_temporal_and_actions(
-            pointer_hidden,
+            raw_pointer_hidden,
             target_coords=target_coords,
             subpixel_coords=subpixel_coords,
             attn_logits=attn_logits,
@@ -1362,19 +1365,22 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 ptr_idx = torch.tensor([input_ids.shape[1] - 1], device=device)
 
             vis_emb_i = inputs_embeds[i][vis_idx].float()
-            ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
+            raw_ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
             if not torch.isfinite(vis_emb_i).all():
                 overflow = True
                 vis_emb_i = torch.nan_to_num(vis_emb_i, nan=0.0, posinf=64.0, neginf=-64.0)
-            if not torch.isfinite(ptr_hid_i).all():
+            if not torch.isfinite(raw_ptr_hid_i).all():
                 overflow = True
-                ptr_hid_i = torch.nan_to_num(ptr_hid_i, nan=0.0, posinf=64.0, neginf=-64.0)
+                raw_ptr_hid_i = torch.nan_to_num(raw_ptr_hid_i, nan=0.0, posinf=64.0, neginf=-64.0)
+            # Route raw backbone state to action/rolling-KV heads; apply temporal_delta
+            # strictly to the spatial pointer query so Action CE never corrupts pointer attention.
+            ptr_vecs.append(raw_ptr_hid_i.squeeze(0))
+            ptr_query_i = raw_ptr_hid_i
             if temporal_delta is not None:
-                ptr_hid_i = ptr_hid_i + temporal_delta[i : i + 1].float()
-            ptr_vecs.append(ptr_hid_i.squeeze(0))
+                ptr_query_i = ptr_query_i + temporal_delta[i : i + 1].float()
 
             with fp32_ctx:
-                attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_hid_i)
+                attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_query_i)
             attn_f = attn_i.float()
             if not torch.isfinite(attn_f).all():
                 overflow = True

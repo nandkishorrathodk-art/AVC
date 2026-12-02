@@ -1267,4 +1267,54 @@ def test_resume_checkpoint_restores_head_tensors(tmp_path):
     assert torch.allclose(dst_model.patch_proj[0].bias, torch.full_like(dst_model.patch_proj[0].bias, 0.42))
 
 
+def test_discover_verified_demo_dirs_fast_walk_and_safety_filter(tmp_path: Path):
+    import importlib.util
+    from avcs.data.lerobot_v3 import discover_verified_demo_dirs
+
+    root = tmp_path / "kaggle_input" / "dataset"
+    # Unaudited demo_01..09 and invalid missing-data dir must be excluded
+    (root / "demo_01" / "data").mkdir(parents=True)
+    (root / "demo_09" / "data").mkdir(parents=True)
+    (root / "demo_15").mkdir(parents=True)  # missing data/ subdir
+    # Valid verified dirs in scrambled order
+    for idx in (60, 17, 20, 10):
+        (root / f"demo_{idx}" / "data").mkdir(parents=True)
+        (root / f"demo_{idx}" / "videos").mkdir(parents=True)
+
+    found = discover_verified_demo_dirs(tmp_path / "kaggle_input")
+    assert [Path(p).name for p in found] == ["demo_10", "demo_17", "demo_20", "demo_60"]
+
+    runner_path = Path(__file__).resolve().parent.parent / "kaggle" / "run_step4_windows_stage2.py"
+    spec = importlib.util.spec_from_file_location("avcs_step4_runner_test", runner_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.find_verified_demo_dirs(str(tmp_path / "kaggle_input")) == found
+
+
+def test_contiguous_episode_shard_sampler_keeps_episodes_intact():
+    from avcs.data.lerobot_v3 import ContiguousEpisodeShardSampler
+
+    class _DummyDS:
+        def __init__(self) -> None:
+            self.samples = (
+                [{"episode_id": "ep_a", "step": i} for i in range(5)]
+                + [{"episode_id": "ep_b", "step": i} for i in range(3)]
+                + [{"episode_id": "ep_c", "step": i} for i in range(4)]
+                + [{"episode_id": "ep_d", "step": i} for i in range(2)]
+            )
+
+        def __len__(self) -> int:
+            return len(self.samples)
+
+    ds = _DummyDS()
+    s0 = list(ContiguousEpisodeShardSampler(ds, num_replicas=2, rank=0))
+    s1 = list(ContiguousEpisodeShardSampler(ds, num_replicas=2, rank=1))
+    assert len(s0) == len(s1) == 7
+
+    # Rank 0 gets ep_a (0..4) + ep_d (12..13); Rank 1 gets ep_b (5..7) + ep_c (8..11)
+    assert s0 == [0, 1, 2, 3, 4, 12, 13]
+    assert s1 == [5, 6, 7, 8, 9, 10, 11]
+
+
 

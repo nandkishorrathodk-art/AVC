@@ -16,7 +16,6 @@
 """
 from __future__ import annotations
 
-import glob
 import os
 import shutil
 import subprocess
@@ -37,21 +36,16 @@ def run_live(cmd: list[str], log_path: str, env: dict[str, str]) -> int:
         return proc.wait()
 
 
-def find_verified_demo_dirs() -> list[str]:
+def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
     """Discovers verified Windows demo_10..99 directories (excluding unaudited demo_01..09)."""
-    demo_dirs: list[str] = []
-    for i in range(10, 100):
-        matches = sorted(glob.glob(f"/kaggle/input/**/demo_{i}", recursive=True))
-        for m in matches:
-            if os.path.isdir(os.path.join(m, "data")):
-                demo_dirs.append(m)
-                break
-    for bad_i in range(1, 10):
-        bad_matches = glob.glob(f"/kaggle/input/**/demo_0{bad_i}", recursive=True)
-        for bm in bad_matches:
-            if bm in demo_dirs:
-                raise RuntimeError(f"Refusing unaudited demo directory: {bm}")
-    return demo_dirs
+    repo_candidate = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if os.path.isdir(os.path.join(repo_candidate, "avcs")) and repo_candidate not in sys.path:
+        sys.path.insert(0, repo_candidate)
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+    from avcs.data.lerobot_v3 import discover_verified_demo_dirs
+
+    return discover_verified_demo_dirs(input_root=input_root)
 
 
 def main() -> None:
@@ -126,7 +120,7 @@ def main() -> None:
     env["PYTHONPATH"] = repo
 
     max_pixels = os.environ.get("AVCS_STEP4_MAX_PIXELS", "752640")
-    epochs = os.environ.get("AVCS_STEP4_EPOCHS", "4")
+    epochs = os.environ.get("AVCS_STEP4_EPOCHS", "8")
     save_dir = os.path.join(repo, "runs", "checkpoints_step4_windows")
 
     train_cmd = [

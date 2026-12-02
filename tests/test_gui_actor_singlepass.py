@@ -854,8 +854,17 @@ def test_temporal_residual_head_zero_step_parity_and_nonzero_step_shift():
     assert not torch.equal(out_trained_step0["action_logits"], out_step1["action_logits"]), \
         "step>=1 action_logits must shift when temporal residual fires"
 
-    # Verify spatial gradient flows into temporal_residual_head with frozen pointer head
+    # Verify Action CE gradients do NOT leak into temporal_residual_head
     vla.train()
+    vla.zero_grad()
+    mem_act = RollingMemoryState(max_history_steps=8)
+    mem_act.step_summaries.append(torch.randn(1, 32))
+    out_act = vla([img], queries=["Click OK"], memory_state=mem_act)
+    loss_act = out_act["action_logits"].sum()
+    loss_act.backward()
+    assert out_proj_w.grad is None or float(out_proj_w.grad.abs().sum().item()) == 0.0
+
+    # Verify spatial gradient flows into temporal_residual_head with frozen pointer head
     vla.zero_grad()
     mem_grad = RollingMemoryState(max_history_steps=8)
     mem_grad.step_summaries.append(torch.randn(1, 32))

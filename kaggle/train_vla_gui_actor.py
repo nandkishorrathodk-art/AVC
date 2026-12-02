@@ -3081,11 +3081,20 @@ def run_ddp_training(
         device_ids = [local_rank] if device.type == "cuda" else None
         model = DDP(model, device_ids=device_ids, find_unused_parameters=True)
 
-    sampler = (
-        DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=not sequential_mode)
-        if is_distributed
-        else None
-    )
+    sampler: Any = None
+    if is_distributed:
+        if sequential_mode:
+            from avcs.data.lerobot_v3 import ContiguousEpisodeShardSampler
+
+            sampler = ContiguousEpisodeShardSampler(
+                train_dataset,
+                num_replicas=world_size,
+                rank=rank,
+            )
+        else:
+            sampler = DistributedSampler(
+                train_dataset, num_replicas=world_size, rank=rank, shuffle=True
+            )
     drop_last = len(train_dataset) >= batch_size
     loader_workers = 2 if (device.type == "cuda" and not is_dry_backbone and len(train_dataset) >= 16) else 0
     dataloader = DataLoader(
@@ -3202,11 +3211,15 @@ def run_ddp_training(
         if (sequential_mode and not has_ground_samples)
         else None
     )
+    # When RollingKVMemory is active with frozen pointer head, temporal_residual_head
+    # stays trainable and must still receive spatial supervision (multi_patch_pointer_head
+    # parameters stay frozen via requires_grad=False).
+    supervise_pointer_path = (not freeze_pointer_head) or use_rolling_kv
     criterion = UnifiedMultiTaskLoss(
         weight_action=(2.5 if has_windows_mix else 0.5),
-        weight_coord_l1=(0.0 if freeze_pointer_head else 10.0),
-        weight_coord_l2=(0.0 if freeze_pointer_head else 10.0),
-        weight_patch_ce=(0.0 if freeze_pointer_head else 5.0),
+        weight_coord_l1=(10.0 if supervise_pointer_path else 0.0),
+        weight_coord_l2=(10.0 if supervise_pointer_path else 0.0),
+        weight_patch_ce=(5.0 if supervise_pointer_path else 0.0),
         weight_pruner=float(weight_pruner),
         enable_scroll=enable_scroll,
         enable_flow_drag=enable_flow_drag,
@@ -3715,6 +3728,7 @@ def run_ddp_training(
                         max_samples=min(64, max(32, cov["total_steps"])),
                         balance_classes=True,
                         preserve_aspect=use_preserve_aspect,
+                        sequential_order=use_rolling_kv,
                     )
                     if win_eval_items:
                         was_train = unwrapped.training

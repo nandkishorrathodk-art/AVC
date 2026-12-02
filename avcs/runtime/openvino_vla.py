@@ -759,12 +759,15 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                     ptr_idx = torch.tensor([input_ids.shape[1] - 1], dtype=torch.long)
 
                 vis_emb_i = inputs_embeds[i][vis_idx].float()
-                ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
-                if temporal_delta is not None:
-                    ptr_hid_i = ptr_hid_i + temporal_delta[i : i + 1].float()
-                ptr_vecs.append(ptr_hid_i.squeeze(0))
+                raw_ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
+                ptr_vecs.append(raw_ptr_hid_i.squeeze(0))
+                ptr_query_i = (
+                    raw_ptr_hid_i + temporal_delta[i : i + 1].float()
+                    if temporal_delta is not None
+                    else raw_ptr_hid_i
+                )
 
-                attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_hid_i)
+                attn_i, _ = self.backbone.multi_patch_pointer_head(vis_emb_i, ptr_query_i)
                 attn_f = attn_i.float()
                 if not torch.isfinite(attn_f).all():
                     overflow = True
@@ -818,7 +821,7 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
             attn_probs = torch.stack([F.pad(a, (0, max_k - a.shape[-1]), value=0.0) for a in attn_list], dim=0)
             patch_coords = torch.stack([F.pad(c, (0, 0, 0, max_k - c.shape[0]), value=-1.0) for c in coords_list], dim=0)
 
-        attn_logits = torch.log(attn_probs.clamp_min(1e-8))
+        attn_logits = torch.log(attn_probs + 1e-12)
         target_coords = torch.stack(soft_list, dim=0)
         subpixel_coords = torch.stack(sub_list, dim=0)
         ptr_stack = torch.stack(ptr_vecs, dim=0).float()

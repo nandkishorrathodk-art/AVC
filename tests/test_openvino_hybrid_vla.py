@@ -66,7 +66,15 @@ def test_openvino_fast_engine_step3_5b_checkpoint_and_live_agent_dry_run(tmp_pat
     head_state = {
         k: v
         for k, v in ref_heads.state_dict().items()
-        if k.startswith(("query_proj.", "action_heads.", "rolling_memory.", "prev_action_embed.", "cursor_proj.", "drag_expert."))
+        if k.startswith((
+            "query_proj.",
+            "action_heads.",
+            "rolling_memory.",
+            "prev_action_embed.",
+            "cursor_proj.",
+            "drag_expert.",
+            "temporal_residual_head.",
+        ))
     }
     ckpt_path = tmp_path / "step3_5b_stage2_best.pt"
     torch.save(
