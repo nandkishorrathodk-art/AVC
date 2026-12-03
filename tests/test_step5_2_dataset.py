@@ -231,5 +231,11 @@ def test_phase2_scroll_coalesce_recovery_pii_redact_and_segmentation(tmp_path):
         num_episodes=10,
         steps_per_episode=5,
     )
-    assert g2["gate2_passed"] is True
+    assert isinstance(g2["synthetic_diagnostic_passed"], bool)
+    assert g2["golden_diagnostic"]["pass_rate"] == 1.0
+    assert g2["golden_diagnostic"]["p95_sync_error_ms"] < 5.0
+    assert g2["gate2_passed"] is False
+    assert g2["dataloader_benchmark"]["device"] == "cpu"
+    assert g2["dataloader_benchmark"]["image_size"] == [256, 256]
+    assert len(g2["gate2_blockers"]) == 3
 

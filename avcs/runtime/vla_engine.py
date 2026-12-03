@@ -89,6 +89,7 @@ class FastVLAInferenceEngine:
         openvino_dir: Optional[str] = None,
         ov_device: str = "CPU",
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
+        collect_stage_timings: bool = False,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -106,6 +107,7 @@ class FastVLAInferenceEngine:
         self.model_backend = (model_backend or "auto").strip().lower()
         self.openvino_dir = str(openvino_dir) if openvino_dir else None
         self.ov_device = (ov_device or "CPU").strip().upper()
+        self.collect_stage_timings = bool(collect_stage_timings)
         self.scroll_head_trained = bool(scroll_head_trained)
         self.flow_drag_trained = bool(flow_drag_trained)
         self.key_payload_trained = bool(key_payload_trained)
@@ -133,6 +135,7 @@ class FastVLAInferenceEngine:
                 model_backend=self.model_backend,
                 openvino_dir=self.openvino_dir,
                 ov_device=self.ov_device,
+                collect_stage_timings=self.collect_stage_timings,
             )
 
         is_qwen_actor = hasattr(self.model, "extract_features") and hasattr(self.model, "patch_proj")
@@ -224,6 +227,7 @@ class FastVLAInferenceEngine:
         openvino_dir: Optional[str] = None,
         ov_device: str = "CPU",
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
+        collect_stage_timings: bool = False,
     ) -> "FastVLAInferenceEngine":
         """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
@@ -244,6 +248,7 @@ class FastVLAInferenceEngine:
             openvino_dir=openvino_dir,
             ov_device=ov_device,
             type_text_burst_decoder=type_text_burst_decoder,
+            collect_stage_timings=collect_stage_timings,
         )
 
     def _build_default_model(
@@ -255,6 +260,7 @@ class FastVLAInferenceEngine:
         model_backend: str = "auto",
         openvino_dir: Optional[str] = None,
         ov_device: str = "CPU",
+        collect_stage_timings: bool = False,
     ) -> nn.Module:
         """Constructs single-pass GUI-Actor model (openvino_3b, gui_actor_3b, or custom) and restores checkpoint."""
         import importlib.util
@@ -336,6 +342,7 @@ class FastVLAInferenceEngine:
                 max_history_steps=self.max_history_steps,
                 enable_token_pruning=self.enable_token_pruning,
                 target_token_budget=self.target_token_budget,
+                collect_stage_timings=collect_stage_timings,
             )
             if cleaned_state is not None:
                 incompatible = model.load_state_dict(cleaned_state, strict=False)
@@ -773,6 +780,11 @@ class FastVLAInferenceEngine:
         if isinstance(out, dict) and "compiled_devices" in out:
             res["ov_device"] = out.get("ov_device", self.ov_device)
             res["compiled_devices"] = out["compiled_devices"]
+        if isinstance(out, dict) and isinstance(out.get("stage_timings_ms"), dict):
+            stage_timings = dict(out["stage_timings_ms"])
+            model_ms = float(stage_timings.get("model_forward_total_ms", dt_ms))
+            stage_timings["engine_postprocess_ms"] = round(max(0.0, dt_ms - model_ms), 3)
+            res["stage_timings_ms"] = stage_timings
         return res
 
     def clear_session(self, session_id: str) -> None:

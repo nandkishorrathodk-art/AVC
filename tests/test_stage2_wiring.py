@@ -267,6 +267,42 @@ def test_showui_token_pruner_trains_with_salience_loss_and_stays_fail_closed():
     assert eval_out["visual_token_count"] <= 40
 
 
+def test_showui_pruner_uses_same_cursor_and_indices_during_train_and_inference():
+    from PIL import Image
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+
+    model = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        backbone_hidden_dim=32,
+        query_dim=32,
+        enable_token_pruning=True,
+        train_token_pruner=True,
+        target_token_budget=40,
+        min_token_budget=16,
+    )
+    image = Image.new("RGB", (64, 48), (20, 40, 60))
+    cursor = torch.tensor([[0.18, 0.82]], dtype=torch.float32)
+    captured = []
+    original_forward = model.token_pruner.forward
+
+    def capture_forward(features, *args, **kwargs):
+        result = original_forward(features, *args, **kwargs)
+        captured.append((kwargs.get("cursor_xy"), result.indices.detach().clone()))
+        return result
+
+    model.token_pruner.forward = capture_forward
+    model.train()
+    model([image], queries=["click Save"], cursor_pre_xy=cursor)
+    model.token_pruner_weights_loaded = True
+    model.eval()
+    model([image], queries=["click Save"], cursor_pre_xy=cursor)
+
+    assert len(captured) == 2
+    assert torch.equal(captured[0][0], cursor)
+    assert torch.equal(captured[1][0], cursor)
+    assert torch.equal(captured[0][1], captured[1][1])
+
+
 def test_external_lerobot_converter_gates_and_conversion(tmp_path):
     import json
     from avcs.data.external_lerobot_converter import convert_file_to_lerobot_v3
@@ -696,8 +732,9 @@ def test_pr1_d003_phase1_gate_normalizes_ratio_vs_percent(tmp_path, monkeypatch)
     )
 
     out_json = tmp_path / "gate1.json"
-    res = phase1_gate.run_phase1_gate(config_path=str(cfg_path), output_path=str(out_json), smoke=False)
+    res = phase1_gate.run_phase1_gate(config_path=str(cfg_path), output_path=str(out_json), smoke=True)
     assert res["harness_smoke_passed"] is True
+    assert res["accuracy_gate_passed"] is False
     assert res["gate1_passed"] is False
 
 

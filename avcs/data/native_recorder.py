@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import io
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import sys
@@ -83,6 +84,10 @@ VK_BACK = 0x08
 VK_SPACE = 0x20
 VK_F12 = 0x7B
 
+# Poll static WGC state at 50 Hz to keep verified-frame freshness inside the
+# separate 25 ms operational budget without hammering a notification-driven API.
+WGC_STATIC_VERIFY_INTERVAL_S = 0.020
+
 
 @dataclass
 class CapturedFrame:
@@ -139,8 +144,9 @@ class RecorderConfig:
 
     task_instruction: str = "Complete desktop workflow cleanly"
     backend: str = "auto"  # auto, wgc, dxgi, gdi, mss, synthetic
-    target_fps: float = 120.0
-    max_sync_target_ms: float = 25.0
+    target_fps: float = 240.0
+    # Phase 2 Gate 2 is strict: an episode is clean only when sync P95 is <5 ms.
+    max_sync_target_ms: float = 5.0
     min_pre_action_margin_ns: int = 2_000_000
     jpeg_quality: int = 85
     capture_size: Optional[Tuple[int, int]] = None  # optional (W, H) resize at encode
@@ -286,8 +292,9 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
         self._latest_ns: int = 0
         self._frame_seq: int = 0
         self._lock = threading.Lock()
+        self._frame_changed = threading.Condition(self._lock)
+        self._last_grabbed_seq: int = 0
         self._event = threading.Event()
-        self._new_frame_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._control: Any = None
         self._geo: Optional[DisplayGeometry] = None
@@ -303,14 +310,14 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
             captured_ns = time.perf_counter_ns()
             self._control = capture_control
             buf = _wgc_frame_to_rgb(frame.frame_buffer)
-            with self._lock:
+            with self._frame_changed:
                 self._latest = buf
                 self._latest_ns = captured_ns
                 self._frame_seq += 1
                 if self._geo is None:
                     self._geo = DisplayGeometry(0, 0, buf.shape[1], buf.shape[0], dpi_scale, True)
+                self._frame_changed.notify_all()
             self._event.set()
-            self._new_frame_event.set()
 
         @capture.event
         def on_closed() -> None:
@@ -330,12 +337,15 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
         """Waits up to `timeout_s` for a fresh WGC callback and returns (rgb, captured_ns, seq)."""
         if self._thread is None:
             self.open()
-        if timeout_s > 0.0:
-            self._new_frame_event.wait(timeout=timeout_s)
-            self._new_frame_event.clear()
-        with self._lock:
+        with self._frame_changed:
+            if timeout_s > 0.0 and self._frame_seq <= self._last_grabbed_seq:
+                self._frame_changed.wait_for(
+                    lambda: self._frame_seq > self._last_grabbed_seq or self._latest is None,
+                    timeout=timeout_s,
+                )
             if self._latest is None:
                 raise RuntimeError("No WGC frame buffered")
+            self._last_grabbed_seq = self._frame_seq
             return self._latest, self._latest_ns, self._frame_seq
 
     def grab(self) -> np.ndarray:
@@ -1352,8 +1362,6 @@ class ZeroLagWindowsRecorder:
             self.capture = capture_adapter.open()
         else:
             self.backend_name, self.capture = select_capture_backend(self.config.backend)
-            if self.config.backend == "auto" and self.backend_name != "synthetic":
-                self.capture.open()
 
         self.geometry = self.capture.get_geometry()
         self.ring_buffer = PreActionFrameRingBuffer(
@@ -1382,7 +1390,8 @@ class ZeroLagWindowsRecorder:
             t0 = time.perf_counter()
             try:
                 if has_ts_grab:
-                    rgb, cap_ns, frame_seq = self.capture.grab_with_timestamp(timeout_s=interval_s)
+                    wait_s = max(interval_s, WGC_STATIC_VERIFY_INTERVAL_S) if self.backend_name == "wgc" else interval_s
+                    rgb, cap_ns, frame_seq = self.capture.grab_with_timestamp(timeout_s=wait_s)
                     poll_ns = time.perf_counter_ns()
                     self._capture_polls += 1
                     if frame_seq != last_seq:
@@ -1454,6 +1463,7 @@ class ZeroLagWindowsRecorder:
 
         end_ns = time.perf_counter_ns() + int(max(0.05, duration_s) * 1_000_000_000)
         start_ns = time.perf_counter_ns()
+        process_cpu_start_s = time.process_time()
         last_activity_ns = start_ns
         stop_requested = False
         raw_events_received = 0
@@ -1496,6 +1506,10 @@ class ZeroLagWindowsRecorder:
                     pass
 
         elapsed_s = max(1e-6, (time.perf_counter_ns() - start_ns) / 1_000_000_000.0)
+        process_cpu_s = max(0.0, time.process_time() - process_cpu_start_s)
+        logical_cpu_count = max(1, int(os.cpu_count() or 1))
+        cpu_overhead_pct = (process_cpu_s / (elapsed_s * logical_cpu_count)) * 100.0
+        cpu_metric_reliable = elapsed_s >= 5.0
         capture_fps = self._frames_captured / elapsed_s
 
         assembler.materialize_frames()
@@ -1577,6 +1591,11 @@ class ZeroLagWindowsRecorder:
                 "capture_backend": self.backend_name,
                 "frames_captured": self._frames_captured,
                 "capture_fps": round(capture_fps, 2),
+                "process_cpu_s": round(process_cpu_s, 6),
+                "cpu_overhead_pct_total_capacity": round(cpu_overhead_pct, 4),
+                "logical_cpu_count": logical_cpu_count,
+                "cpu_measurement_window_s": round(elapsed_s, 6),
+                "cpu_metric_reliable": cpu_metric_reliable,
                 "capture_polls": self._capture_polls,
                 "duplicate_frame_polls": self._duplicate_frame_polls,
                 "atomic_p95_sync_ms": round(atomic_p95_sync_ms, 3),
@@ -1590,13 +1609,68 @@ class ZeroLagWindowsRecorder:
                 "shard_info": shard_info,
                 "zero_title_pure_rgb": True,
             }
-            (meta_dir / "recording_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            manifest_path = meta_dir / "recording_manifest.json"
+            episode_records: List[Dict[str, Any]] = []
+            if manifest_path.is_file():
+                try:
+                    previous_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    existing_records = previous_manifest.get("episode_records", [])
+                    if isinstance(existing_records, list) and existing_records:
+                        episode_records.extend(
+                            entry for entry in existing_records
+                            if isinstance(entry, dict) and str(entry.get("episode_id")) != ep_id
+                        )
+                    elif previous_manifest.get("episode_id") and previous_manifest.get("episode_id") != ep_id:
+                        episode_records.append(previous_manifest)
+                except (OSError, json.JSONDecodeError):
+                    logger.warning("Could not read prior recording manifest; starting a fresh episode index.")
+
+            # Keep one record per episode when several recording sessions append
+            # Parquet shards to the same output directory. The legacy top-level
+            # fields remain the latest session for existing readers.
+            # Store a shallow snapshot; appending the mutable top-level mapping
+            # itself would make manifest['episode_records'] circular below.
+            current_episode_record = dict(manifest)
+            current_episode_record.pop("episode_records", None)
+            episode_records.append(current_episode_record)
+            gate2_passed = [
+                bool(
+                    entry.get("qa_report", {}).get("pass_rate", 0.0) >= 1.0
+                    and entry.get("qa_report", {}).get(
+                        "sync_within_5ms",
+                        float(entry.get("qa_report", {}).get("p95_sync_error_ms", float("inf"))) < 5.0,
+                    )
+                )
+                for entry in episode_records
+            ]
+            episode_p95s = [
+                float(entry.get("qa_report", {}).get("p95_sync_error_ms", float("inf")))
+                for entry in episode_records
+            ]
+            manifest.update({
+                "manifest_schema_version": 2,
+                "episode_records": episode_records,
+                "dataset_episode_count": len(episode_records),
+                "dataset_step_count": sum(int(entry.get("cleaned_step_count", 0)) for entry in episode_records),
+                "dataset_gate2_sync_pass": bool(episode_records) and all(gate2_passed),
+                # Maximum per-episode P95 is a conservative upper bound; it is
+                # intentionally not mislabeled as a pooled-dataset P95.
+                "dataset_max_episode_p95_sync_ms": max(episode_p95s, default=0.0),
+            })
+            manifest_tmp = manifest_path.with_suffix(".json.tmp")
+            manifest_tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            manifest_tmp.replace(manifest_path)
 
         return {
             "episode_id": ep_id,
             "capture_backend": self.backend_name,
             "frames_captured": self._frames_captured,
             "capture_fps": round(capture_fps, 2),
+            "process_cpu_s": round(process_cpu_s, 6),
+            "cpu_overhead_pct_total_capacity": round(cpu_overhead_pct, 4),
+            "logical_cpu_count": logical_cpu_count,
+            "cpu_measurement_window_s": round(elapsed_s, 6),
+            "cpu_metric_reliable": cpu_metric_reliable,
             "capture_polls": self._capture_polls,
             "duplicate_frame_polls": self._duplicate_frame_polls,
             "atomic_p95_sync_ms": round(atomic_p95_sync_ms, 3),
@@ -1624,6 +1698,116 @@ class ZeroLagWindowsRecorder:
             self.capture.close()
         except Exception:
             pass
+
+
+def run_capture_only_benchmark(
+    *,
+    duration_s: float = 30.0,
+    backend: str = "auto",
+    target_fps: float = 240.0,
+    capture_adapter: Optional[BaseCaptureAdapter] = None,
+    backend_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Measure native RGB capture without input listeners, action synthesis, or shard writes.
+
+    Only sequence-aware adapters can establish fresh-frame rate. Poll-only backends
+    report capture sample rate and leave fresh-frame rate unavailable. Event/frame
+    synchronization is explicitly outside this capture-only measurement.
+    """
+    if not math.isfinite(duration_s) or duration_s < 0.1:
+        raise ValueError("Capture benchmark duration must be finite and at least 0.1 seconds")
+    if not math.isfinite(target_fps) or target_fps <= 0:
+        raise ValueError("Capture benchmark target FPS must be finite and positive")
+    if capture_adapter is None:
+        if sys.platform != "win32":
+            raise RuntimeError("Native Windows capture benchmark requires Windows; capture was not started")
+        selected_name, capture = select_capture_backend(backend)
+    else:
+        selected_name = backend_name or backend
+        capture = capture_adapter.open()
+    if selected_name == "synthetic":
+        capture.close()
+        raise RuntimeError("Synthetic capture is not valid for the native Windows capture benchmark")
+
+    has_sequence = callable(getattr(capture, "grab_with_timestamp", None))
+    interval_ns = max(1, int(1_000_000_000 / target_fps))
+    effective_interval_ns = (
+        max(interval_ns, int(WGC_STATIC_VERIFY_INTERVAL_S * 1_000_000_000))
+        if selected_name == "wgc"
+        else interval_ns
+    )
+    samples = fresh = duplicates = errors = invalid_sequences = 0
+    last_sequence: Optional[int] = None
+    logical_cpus = max(1, int(os.cpu_count() or 1))
+    try:
+        # Warm adapter initialization before starting CPU and wall-clock accounting.
+        if has_sequence:
+            _, _, last_sequence = capture.grab_with_timestamp(timeout_s=interval_ns / 1e9)
+            if isinstance(last_sequence, bool) or not isinstance(last_sequence, (int, np.integer)):
+                raise RuntimeError("Capture backend returned a non-integer frame sequence")
+            last_sequence = int(last_sequence)
+        else:
+            capture.grab()
+
+        start_ns = time.perf_counter_ns()
+        cpu_start_s = time.process_time()
+        deadline_ns = start_ns + int(duration_s * 1e9)
+        next_poll_ns = start_ns
+        while time.perf_counter_ns() < deadline_ns:
+            now_ns = time.perf_counter_ns()
+            if now_ns < next_poll_ns:
+                time.sleep(min((next_poll_ns - now_ns) / 1e9, 0.01))
+                continue
+            try:
+                if has_sequence:
+                    _, _, sequence = capture.grab_with_timestamp(timeout_s=effective_interval_ns / 1e9)
+                    samples += 1
+                    if isinstance(sequence, bool) or not isinstance(sequence, (int, np.integer)):
+                        invalid_sequences += 1
+                    elif int(sequence) > last_sequence:
+                        fresh += 1
+                        last_sequence = int(sequence)
+                    elif int(sequence) == last_sequence:
+                        duplicates += 1
+                    else:
+                        # A reset or regression cannot prove a new desktop frame.
+                        invalid_sequences += 1
+                else:
+                    capture.grab()
+                    samples += 1
+            except Exception:
+                errors += 1
+                time.sleep(min(interval_ns / 1e9, 0.01))
+            next_poll_ns = max(next_poll_ns + effective_interval_ns, time.perf_counter_ns())
+
+        elapsed_s = max(1e-9, (time.perf_counter_ns() - start_ns) / 1e9)
+        process_cpu_s = max(0.0, time.process_time() - cpu_start_s)
+        return {
+            "benchmark": "native_windows_capture_only",
+            "capture_backend": selected_name,
+            "synthetic_backend": False,
+            "duration_s": round(elapsed_s, 6),
+            "target_poll_fps": float(target_fps),
+            "effective_max_poll_fps": round(1_000_000_000 / effective_interval_ns, 3),
+            "capture_samples": samples,
+            "capture_sample_rate_fps": round(samples / elapsed_s, 3),
+            "fresh_frame_count": fresh if has_sequence else None,
+            "fresh_frame_rate_fps": round(fresh / elapsed_s, 3) if has_sequence else None,
+            "fresh_frame_measurement": "backend_sequence" if has_sequence else "unavailable_backend_has_no_frame_sequence",
+            "duplicate_frame_samples": duplicates if has_sequence else None,
+            "invalid_sequence_samples": invalid_sequences if has_sequence else None,
+            "capture_errors": errors,
+            "process_cpu_s": round(process_cpu_s, 6),
+            "logical_cpu_count": logical_cpus,
+            "cpu_overhead_pct_total_capacity": round(process_cpu_s / (elapsed_s * logical_cpus) * 100.0, 4),
+            "cpu_metric_reliable": elapsed_s >= 5.0,
+            "event_sync_measured": False,
+            "event_sync_status": "not_measured_capture_only_no_input_listener",
+            "dataset_written": False,
+            "user_input_sent": False,
+        }
+    finally:
+        capture.close()
 
 
 def run_recorder_smoke_test(
@@ -1710,13 +1894,23 @@ def run_recorder_smoke_test(
     return res
 
 
+def _gate2_sync_passed(qa_report: Dict[str, Any]) -> bool:
+    """Return true only when every episode and aggregate sync P95 meet the strict <5ms target."""
+    return bool(
+        float(qa_report.get("pass_rate", 0.0)) >= 1.0
+        and qa_report.get("sync_within_5ms", False)
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 2: Zero-Lag Windows Native Recorder (Pure-RGB -> LeRobot v3)")
     parser.add_argument("--smoke-test", action="store_true", help="Run deterministic synthetic zero-lag recorder smoke check")
+    parser.add_argument("--capture-benchmark", "--benchmark-capture", dest="capture_benchmark", action="store_true", help="Read-only native capture/CPU benchmark; no input, actions, or shards")
+    parser.add_argument("--benchmark-duration", type=float, default=30.0, help="Read-only capture benchmark duration in seconds (default: 30)")
     parser.add_argument("--record", action="store_true", help="Start live Windows desktop Raw Input + pure-RGB capture session")
     parser.add_argument("--task", type=str, default="Perform desktop task", help="Task instruction attached to recorded steps")
     parser.add_argument("--duration", type=float, default=15.0, help="Recording duration in seconds (Ctrl+Shift+F12 stops early)")
-    parser.add_argument("--fps", type=float, default=120.0, help="Target screen capture polling FPS (default: 120)")
+    parser.add_argument("--fps", type=float, default=240.0, help="Target screen verification polling FPS (default: 240; Gate 2 needs <5ms P95)")
     parser.add_argument("--backend", type=str, default="auto", choices=["auto", "wgc", "dxgi", "gdi", "mss", "synthetic"])
     parser.add_argument("--output", type=str, default="runs/recordings/session_01", help="Output LeRobot v3 shard directory")
     parser.add_argument("--render-audit", action="store_true", help="Render spot-audit JPEG frames with click markers")
@@ -1729,6 +1923,29 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.capture_benchmark:
+        try:
+            result = run_capture_only_benchmark(
+                backend=args.backend,
+                duration_s=args.benchmark_duration,
+                target_fps=args.fps,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        print("PHASE2-CAPTURE-BENCHMARK: " + json.dumps(result, sort_keys=True))
+        if (
+            not result["cpu_metric_reliable"]
+            or result["capture_samples"] == 0
+            or result["capture_errors"]
+            or result.get("invalid_sequence_samples", 0)
+            or (
+                result.get("fresh_frame_count") is not None
+                and result.get("fresh_frame_count") <= 0
+            )
+        ):
+            raise SystemExit(2)
+        return
+
     if args.smoke_test:
         res = run_recorder_smoke_test(output_dir=args.output if "--output" in sys.argv else "runs/phase2_recorder_smoke")
         qa = res["qa_report"]
@@ -1737,9 +1954,15 @@ def main() -> None:
             f"capture_fps={res['capture_fps']:.1f}, "
             f"atomic_p95_sync_ms={res['atomic_p95_sync_ms']:.2f}ms, "
             f"p95_sync_error_ms={qa['p95_sync_error_ms']:.2f}ms, "
+            f"cpu_overhead_pct_total_capacity={res['cpu_overhead_pct_total_capacity']:.3f}%, "
+            f"cpu_window={res['cpu_measurement_window_s']:.3f}s "
+            f"(reliable={res['cpu_metric_reliable']}), "
             f"raw_steps={res['raw_step_count']}, cleaned_steps={res['cleaned_step_count']}, "
             f"reloaded_steps={res['reloaded_steps']}"
         )
+        if not _gate2_sync_passed(qa):
+            print("PHASE2-RECORDER-SMOKE: FAIL (strict <5ms sync diagnostic not met)", file=sys.stderr)
+            raise SystemExit(2)
         return
 
     if args.record:
@@ -1760,6 +1983,14 @@ def main() -> None:
                 target_fps=args.fps,
             )
             rec = ZeroLagWindowsRecorder(cfg)
+            if args.backend == "auto" and rec.backend_name == "synthetic":
+                print(
+                    "[CAPTURE-BACKEND-FAIL] No native Windows capture backend is available; "
+                    "refusing to record a synthetic screen as a real desktop demo. "
+                    "Install/fix WGC, DXGI, GDI, or MSS, or explicitly select --backend synthetic for diagnostics.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
             print(
                 f"Recording pure-RGB ({rec.backend_name}) + Raw Input for {args.duration:.1f}s "
                 f"(press Ctrl+Shift+F12 to stop early)..."
@@ -1779,9 +2010,17 @@ def main() -> None:
                 f"non_wait_p95={qa.get('non_wait_p95_sync_error_ms', 0.0):.2f}ms | "
                 f"atomic_p95_sync={res['atomic_p95_sync_ms']:.2f}ms | "
                 f"frame_age_p95={res.get('frame_age_p95_ms', 0.0):.2f}ms | "
+                f"cpu_overhead_total_capacity={res.get('cpu_overhead_pct_total_capacity', float('nan')):.3f}% | "
                 f"sync_under_25ms={qa.get('sync_within_25ms', False)} | "
                 f"sync_under_5ms={qa.get('sync_within_5ms', False)}"
             )
+            if not _gate2_sync_passed(qa):
+                print(
+                    "[GATE-2-FAIL] Episode saved for diagnosis, but must not be included "
+                    "in the Golden training corpus unless sync P95 is below 5 ms.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
         finally:
             try:
                 if rec is not None:

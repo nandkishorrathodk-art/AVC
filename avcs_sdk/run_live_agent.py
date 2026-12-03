@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import math
 import os
 from pathlib import Path
 import re
@@ -249,12 +250,19 @@ def _authorize_live_action(
 ) -> Tuple[bool, str]:
     """Enforce fail-closed CapabilityKernel policy before any physical actuation."""
     # Heuristic fallback never carries calibrated neural grounding confidence.
-    effective_peak = float(peak_probability) if source in ("local_vla", "llm") else 0.0
-    if op in ("hotkey", "press_key", "type_text", "scroll") and effective_peak < kernel.min_peak_probability:
-        return (
-            False,
-            f"non-point op '{op}' confidence {effective_peak:.3f} below floor {kernel.min_peak_probability:.2f}",
-        )
+    try:
+        raw_peak = float(peak_probability)
+    except (TypeError, ValueError, OverflowError):
+        raw_peak = float("nan")
+    effective_peak = raw_peak if source in ("local_vla", "llm") else 0.0
+    if op in ("hotkey", "press_key", "type_text", "scroll"):
+        if not math.isfinite(effective_peak):
+            return False, f"non-point op '{op}' confidence is non-finite"
+        if effective_peak < kernel.min_peak_probability:
+            return (
+                False,
+                f"non-point op '{op}' confidence {effective_peak:.3f} below floor {kernel.min_peak_probability:.2f}",
+            )
     evidence = GroundingEvidence(
         candidate_point_norm=point_norm,
         peak_probability=effective_peak,

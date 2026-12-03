@@ -11,6 +11,7 @@ Validates all Phase 1 Completion Gate criteria from the Pure-RGB VLA Roadmap:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import time
@@ -66,6 +67,28 @@ PUBLISHED_SHOWDOWN_BASELINES: List[Dict[str, Any]] = [
     {"model": "Qwen2.5-VL-72B-Instruct", "accuracy": 24.78, "latency_ms": 3790, "source": "published_vendor_report"},
     {"model": "GPT-4o", "accuracy": 5.21, "latency_ms": None, "source": "published_vendor_report"},
 ]
+
+
+class _FastVLAClientAdapter:
+    """Adapts the local checkpoint-backed VLA engine to AceAgent's VLA client contract."""
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+
+    def act(
+        self,
+        frame: Any,
+        instruction: str,
+        width: int,
+        height: int,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        return self.engine.act(
+            image=frame,
+            instruction=instruction,
+            canvas_w=width,
+            canvas_h=height,
+        )
 
 
 def verify_protocol_roundtrip() -> Dict[str, Any]:
@@ -196,6 +219,9 @@ def run_phase1_gate(
     osworld_tasks_limit: int = 30,
     smoke: bool = False,
     config_path: str = "configs/phase1_eval.yaml",
+    checkpoint_path: Optional[str] = None,
+    openvino_dir: Optional[str] = None,
+    ov_device: str = "CPU",
 ) -> Dict[str, Any]:
     """Runs complete Phase 1 Gate 1 checks and persists the baseline leaderboard artifact."""
     cfg = load_phase1_config(config_path)
@@ -204,6 +230,24 @@ def run_phase1_gate(
     sd_cfg = bench_cfg.get("showdown_clicks", {}) if isinstance(bench_cfg.get("showdown_clicks"), dict) else {}
     ss_cfg = bench_cfg.get("screenspot_pro", {}) if isinstance(bench_cfg.get("screenspot_pro"), dict) else {}
     osw_cfg = bench_cfg.get("osworld_verified", {}) if isinstance(bench_cfg.get("osworld_verified"), dict) else {}
+
+    if not smoke:
+        required_sources = {
+            "Showdown-Clicks RGB dataset": Path(str(sd_cfg.get("data_path", "data/showdown-clicks-dev/data.csv"))).is_file(),
+            "ScreenSpot-Pro annotations": any(
+                Path(str(ss_cfg.get("data_dir", "data/screenspot-pro"))).glob("*.json*")
+            ),
+            "OSWorld-Verified task manifest": any(
+                Path(str(osw_cfg.get("manifest_dir", "data/osworld-verified"))).rglob("*.json")
+            ),
+        }
+        missing_sources = [name for name, available in required_sources.items() if not available]
+        if missing_sources:
+            raise FileNotFoundError(
+                "Full Phase 1 Gate 1 requires genuine benchmark assets; missing: "
+                + ", ".join(missing_sources)
+                + ". Use --smoke only for synthetic harness diagnostics."
+            )
 
     tolerance_px = float(sd_cfg.get("tolerance_px", 15.0))
     if smoke:
@@ -220,8 +264,42 @@ def run_phase1_gate(
         use_ocr=bool(obs_cfg.get("use_ocr", False)),
     )
 
-    client = LocalVAMClient(endpoint="http://127.0.0.1:0/v1", model="phase1-offline-baseline", allow_offline_mock=True)
-    agent = AceAgent(client=client)  # type: ignore[arg-type]
+    if checkpoint_path:
+        if openvino_dir and not Path(openvino_dir).is_dir():
+            raise FileNotFoundError(f"OpenVINO IR directory not found: {openvino_dir}")
+        from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+        engine = FastVLAInferenceEngine.from_checkpoint(
+            checkpoint_path,
+            dry_run=False,
+            openvino_dir=openvino_dir,
+            ov_device=ov_device,
+        )
+        if not engine.checkpoint_loaded:
+            raise RuntimeError(f"VLA checkpoint was not loaded: {checkpoint_path}")
+        agent = AceAgent(vla_client=_FastVLAClientAdapter(engine))
+        checkpoint_sha256 = hashlib.sha256(Path(checkpoint_path).read_bytes()).hexdigest()
+        evaluation_model = {
+            "backend": engine.model_backend,
+            "mode": "trained_checkpoint",
+            "trained_vla_checkpoint_loaded": True,
+            "checkpoint_path": str(Path(checkpoint_path)),
+            "checkpoint_sha256": checkpoint_sha256,
+            "openvino_dir": openvino_dir,
+            "openvino_device": ov_device if openvino_dir else None,
+            "compiled_devices": getattr(engine.model, "compiled_devices", None),
+            "coordinate_strategy": engine.coord_strategy,
+            "scope": "local checkpoint-backed VLA inference; benchmark only, no actuation",
+        }
+    else:
+        client = LocalVAMClient(endpoint="http://127.0.0.1:0/v1", model="phase1-offline-baseline", allow_offline_mock=True)
+        agent = AceAgent(client=client)  # type: ignore[arg-type]
+        evaluation_model = {
+            "backend": "LocalVAMClient",
+            "mode": "offline_mock",
+            "trained_vla_checkpoint_loaded": False,
+            "scope": "protocol and benchmark-harness plumbing only; not a VLA baseline",
+        }
 
     showdown_csv = Path(str(sd_cfg.get("data_path", "data/showdown-clicks-dev/data.csv")))
     if showdown_csv.exists():
@@ -230,6 +308,12 @@ def run_phase1_gate(
     else:
         sd_samples = generate_synthetic_showdown_suite(count=min(showdown_limit, 50 if not smoke else 30))
         sd_source = "cleanroom_synthetic"
+    if evaluation_model["trained_vla_checkpoint_loaded"] and any(not sample.image_bytes for sample in sd_samples):
+        missing = sum(not sample.image_bytes for sample in sd_samples)
+        raise RuntimeError(
+            f"Checkpoint-backed Showdown evaluation requires local RGB images; "
+            f"{missing}/{len(sd_samples)} samples have no image bytes"
+        )
     sd_report = run_showdown_benchmark(agent=agent, samples=sd_samples, tolerance_px=tolerance_px)
     sd_report["dataset_source"] = sd_source
     sd_report.pop("results", None)
@@ -275,7 +359,22 @@ def run_phase1_gate(
     min_sd_acc = min_sd_raw * 100.0 if 0.0 < min_sd_raw <= 1.0 else min_sd_raw
     sd_strict_acc = float(sd_report.get("strict_accuracy", 0.0))
     accuracy_gate_passed = bool(sd_strict_acc >= min_sd_acc)
-    gate_passed = harness_passed if smoke else bool(harness_passed and accuracy_gate_passed)
+    gate1_blockers: List[str] = []
+    if smoke:
+        gate1_blockers.append("CI smoke mode does not satisfy the full Phase 1 benchmark gate")
+    if not evaluation_model["trained_vla_checkpoint_loaded"]:
+        gate1_blockers.append("no trained local VLA checkpoint was evaluated")
+    if sd_source == "cleanroom_synthetic":
+        gate1_blockers.append("Showdown-Clicks real dev data was unavailable")
+    if ss_source == "cleanroom_synthetic":
+        gate1_blockers.append("ScreenSpot-Pro real evaluation data was unavailable")
+    if osw_source == "cleanroom_synthetic_smoke":
+        gate1_blockers.append("OSWorld-Verified real task manifest was unavailable")
+    if not harness_passed:
+        gate1_blockers.append("one or more protocol, lifecycle, or pure-RGB harness checks failed")
+    if not accuracy_gate_passed:
+        gate1_blockers.append("Showdown accuracy did not clear the configured threshold")
+    gate_passed = not gate1_blockers
 
     out = Path(output_path)
     existing_zero_shot: Optional[Dict[str, Any]] = None
@@ -301,6 +400,8 @@ def run_phase1_gate(
         "harness_smoke_passed": harness_passed,
         "accuracy_gate_passed": accuracy_gate_passed,
         "smoke": bool(smoke),
+        "evaluation_model": evaluation_model,
+        "gate1_blockers": gate1_blockers,
         "config_path": config_path if cfg else None,
         "observation_contract": contract.to_env_flags(),
         "checks": {
@@ -325,6 +426,9 @@ def main() -> None:
     parser.add_argument("--screenspot-limit", type=int, default=30)
     parser.add_argument("--osworld-limit", type=int, default=30)
     parser.add_argument("--smoke", action="store_true", help="Run fast CI smoke sizes across all harnesses")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Evaluate an explicit trained local VLA checkpoint")
+    parser.add_argument("--openvino-dir", type=str, default=None, help="OpenVINO IR directory used with --checkpoint")
+    parser.add_argument("--ov-device", type=str, default="CPU", help="OpenVINO device (CPU, GPU, AUTO)")
     args = parser.parse_args()
 
     res = run_phase1_gate(
@@ -333,6 +437,9 @@ def main() -> None:
         screenspot_limit=args.screenspot_limit,
         osworld_tasks_limit=args.osworld_limit,
         smoke=args.smoke,
+        checkpoint_path=args.checkpoint,
+        openvino_dir=args.openvino_dir,
+        ov_device=args.ov_device,
     )
     print(f"PHASE1-GATE1: {'PASS' if res['gate1_passed'] else 'FAIL'} -> {args.output}")
 

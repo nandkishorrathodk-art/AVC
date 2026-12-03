@@ -1232,7 +1232,7 @@ class GroundingDataset(Dataset):
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
             f"[LEAKAGE GATE] {self.leakage_filtered_count} held-out records filtered; "
-            f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the 25ms sync/validity gate."
+            f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the strict <5ms Gate 2 sync/validity gate."
         )
 
     def _is_held_out_leakage(self, identifier: str) -> bool:
@@ -1404,12 +1404,12 @@ class GroundingDataset(Dataset):
                     break
                 if not ep:
                     continue
-                sync_qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=25.0)
-                if not sync_qa["valid"]:
+                sync_qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=5.0)
+                if not sync_qa["valid"] or not sync_qa.get("sync_within_5ms", False):
                     self.sync_filtered_episode_count += 1
                     logger.warning(
                         f"[LEROBOT-V3][QA] Quarantined episode {ep[0].episode_id} before training: "
-                        f"P95 sync={sync_qa['p95_sync_error_ms']:.3f}ms, "
+                        f"P95 sync={sync_qa['p95_sync_error_ms']:.3f}ms (requires <5ms), "
                         f"issues={sync_qa['issues'][:2]}"
                     )
                     continue
@@ -2106,10 +2106,9 @@ class GroundingDataset(Dataset):
         val_samples: List[Dict[str, Any]] = []
 
         if len(groups) <= 1:
-            all_items = self.samples
-            num_val = max(1, int(round(len(all_items) * val_ratio))) if len(all_items) > 2 else 0
-            val_samples = all_items[:num_val]
-            train_samples = all_items[num_val:]
+            # A screenshot is the indivisible unit. With only one image there
+            # is no independent validation sample, so keep it all in train.
+            train_samples = list(self.samples)
         else:
             n_val_target = max(1, int(round(len(self.samples) * val_ratio)))
             sorted_groups = sorted(groups.items(), key=lambda x: len(x[1]), reverse=True)
@@ -2131,11 +2130,17 @@ class GroundingDataset(Dataset):
                 else:
                     train_samples.extend(items)
 
-        # Safety fallback if eligible was empty (e.g. only 2 giant screenshots)
-        if not val_samples and len(train_samples) > 2:
-            num_val = max(1, int(round(len(train_samples) * val_ratio)))
-            val_samples = train_samples[:num_val]
-            train_samples = train_samples[num_val:]
+        # If all image groups exceed the target budget, hold out one complete
+        # smallest screenshot. A larger honest validation split is preferable
+        # to splitting one image across train and validation.
+        if not val_samples and len(groups) > 1 and len(train_samples) > 2:
+            fallback_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            for idx, sample in enumerate(train_samples):
+                image_id = sample.get("image_id") or sample.get("image_path") or f"sample_{idx}"
+                fallback_groups[str(image_id)].append(sample)
+            fallback_id = min(fallback_groups, key=lambda image_id: (len(fallback_groups[image_id]), image_id))
+            val_samples = fallback_groups.pop(fallback_id)
+            train_samples = [sample for rows in fallback_groups.values() for sample in rows]
 
         train_ds = copy.copy(self)
         train_ds.samples = train_samples
@@ -2894,12 +2899,88 @@ def _split_sequential_episode_samples(
 
 def _windows_episode_ids(samples: Sequence[Dict[str, Any]]) -> List[str]:
     """Return source Windows episode IDs, collapsing synthetic rare-replay copies."""
-    ids = {
-        str(sample.get("episode_id") or sample.get("image_id") or "ep").split("::rare_replay_", 1)[0]
-        for sample in samples
-        if bool(sample.get("is_windows", False))
-    }
+    ids = set()
+    for sample in samples:
+        if not bool(sample.get("is_windows", False)):
+            continue
+        episode_id = str(sample.get("episode_id") or sample.get("image_id") or "ep")
+        for marker in ("::rare_replay_", "::mix_cycle_"):
+            episode_id = episode_id.split(marker, 1)[0]
+        ids.add(episode_id)
     return sorted(ids)
+
+
+def _validate_grounding_replay_coverage(
+    samples: Sequence[Dict[str, Any]], min_samples: int, min_unique_images: int
+) -> Tuple[int, int]:
+    """Fail closed if requested Stage-1 grounding replay was not actually ingested."""
+    grounding = [sample for sample in samples if not bool(sample.get("is_windows", False))]
+    unique_images = {
+        str(sample.get("image_id") or sample.get("image_path") or "")
+        for sample in grounding
+        if sample.get("image_id") or sample.get("image_path")
+    }
+    if len(grounding) < int(min_samples) or len(unique_images) < int(min_unique_images):
+        raise RuntimeError(
+            "Fail-closed grounding replay gate: expected at least "
+            f"{min_samples} labeled grounding samples across {min_unique_images} screenshots; "
+            f"ingested {len(grounding)} samples across {len(unique_images)} screenshots. "
+            "Aborting before DDP/GPU training rather than silently running Windows-only."
+        )
+    return len(grounding), len(unique_images)
+
+
+def _select_windows_guard_indices(samples: Sequence[Dict[str, Any]]) -> List[int]:
+    """Use every held-out Windows step, in episode/time order, for guard scoring.
+
+    A former 64-step whole-episode cap silently skipped any validation episode
+    that would cross the cap. With seven held-out episodes this made guard
+    scores depend on episode ordering and could omit rare action classes.
+    """
+    groups: Dict[str, List[int]] = defaultdict(list)
+    for idx, sample in enumerate(samples):
+        if bool(sample.get("is_windows", False)):
+            episode_id = str(sample.get("episode_id") or sample.get("image_id") or "ep")
+            groups[episode_id].append(idx)
+    ordered = [
+        sorted(indices, key=lambda idx: int(samples[idx].get("step_index", 0)))
+        for _, indices in sorted(groups.items())
+    ]
+    return [idx for episode in ordered for idx in episode]
+
+
+def _sample_sequential_windows(
+    samples: Sequence[Dict[str, Any]], target_count: int, seed: int
+) -> List[Dict[str, Any]]:
+    """Replay whole chronological Windows episodes without round-robin shuffling steps."""
+    import random
+
+    by_episode: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for sample in samples:
+        episode_id = str(sample.get("episode_id") or sample.get("image_id") or "ep")
+        by_episode[episode_id].append(sample)
+    sequences: List[List[Dict[str, Any]]] = []
+    for episode_index, episode_id in enumerate(sorted(by_episode)):
+        episode = sorted(by_episode[episode_id], key=lambda row: int(row.get("step_index", 0)))
+        sequences.append(episode)
+        if any(int(row.get("action_idx", 0)) in (1, 2, 4, 5, 9) for row in episode):
+            replay_id = f"{episode_id}::rare_replay_{episode_index}"
+            sequences.append([{**row, "episode_id": replay_id} for row in episode])
+    random.Random(seed).shuffle(sequences)
+
+    selected: List[Dict[str, Any]] = []
+    cycle = 0
+    while sequences and len(selected) < max(1, int(target_count)):
+        for sequence in sequences:
+            if cycle == 0:
+                selected.extend(sequence)
+            else:
+                replay_id = f"{sequence[0].get('episode_id', 'ep')}::mix_cycle_{cycle}"
+                selected.extend([{**row, "episode_id": replay_id} for row in sequence])
+            if len(selected) >= target_count:
+                break
+        cycle += 1
+    return selected
 
 
 def build_mixed_train_val(
@@ -2996,11 +3077,17 @@ def build_mixed_train_val(
         if windows_samples_per_class is not None and int(windows_samples_per_class) > 0
         else max(len(win_samples), int(round((ratio / max(0.01, 1.0 - ratio)) * len(base_ground))))
     )
-    balanced_win = _sample_round_robin_windows(by_cls, target_win)
+    if sequential_episodes:
+        # Keep each episode contiguous and chronological so recurrent memory
+        # never learns from future frames or shuffled action-class samples.
+        balanced_win = _sample_sequential_windows(win_samples, target_win, seed)
+    else:
+        balanced_win = _sample_round_robin_windows(by_cls, target_win)
 
     rng = random.Random(seed)
     rng.shuffle(base_ground)
-    rng.shuffle(balanced_win)
+    if not sequential_episodes:
+        rng.shuffle(balanced_win)
 
     mixed_train: List[Dict[str, Any]] = []
     # Deterministically interleave Windows OS batches into grounding stream
@@ -3064,6 +3151,7 @@ def run_ddp_training(
     showdown_max_pixels: int = 1003520,
     target_token_budget: int = 400,
     weight_pruner: float = 1.0,
+    min_grounding_replay_samples: int = 0,
 ) -> None:
     use_preserve_aspect = (
         bool(preserve_aspect)
@@ -3074,7 +3162,7 @@ def run_ddp_training(
         logger.warning("preserve_aspect requires batch_size=1 for PyTorch default collation; falling back to uniform target_size.")
         use_preserve_aspect = False
 
-    sequential_mode = bool(use_rolling_kv and dataset_source == "lerobot_v3")
+    sequential_mode = bool(use_rolling_kv and dataset_source in ("lerobot_v3", "mixed"))
     # 1. Ingest & cache dataset BEFORE initializing NCCL / DDP so long HF streams never hit NCCL timeouts
     full_dataset = GroundingDataset(
         dataset_paths=dataset_paths,
@@ -3089,6 +3177,18 @@ def run_ddp_training(
         preserve_aspect=use_preserve_aspect,
         mouse_move_cap_per_ep=(3 if sequential_mode else 12),
     )
+    if int(min_grounding_replay_samples) > 0:
+        min_images = max(1, math.ceil(int(min_grounding_replay_samples) / max(1, max_elements_per_image)))
+        replay_sample_count, replay_image_count = _validate_grounding_replay_coverage(
+            full_dataset.samples,
+            min_samples=int(min_grounding_replay_samples),
+            min_unique_images=min_images,
+        )
+        logger.info(
+            "[GROUNDING-REPLAY-GATE] Passed: %d labeled samples across %d unique screenshots.",
+            replay_sample_count,
+            replay_image_count,
+        )
     has_ground_samples = any(not bool(s.get("is_windows", False)) for s in full_dataset.samples)
     train_dataset, val_dataset, sampled_win_items = build_mixed_train_val(
         full_dataset,
@@ -3318,13 +3418,13 @@ def run_ddp_training(
     # so apply sqrt-smoothed capped CE weights [1.0, 5.0] to prevent mouse_move from collapsing clicks.
     action_class_weights = (
         compute_windows_class_weights(
-            train_dataset.samples,
+            [s for s in train_dataset.samples if bool(s.get("is_windows", False))],
             device,
             sqrt_smoothed=True,
             min_weight=1.0,
             max_weight=5.0,
         )
-        if (sequential_mode and not has_ground_samples)
+        if sequential_mode
         else None
     )
     # When RollingKVMemory is active with frozen pointer head, temporal_residual_head
@@ -3855,25 +3955,7 @@ def run_ddp_training(
                     # Score only held-out Windows episodes. The previous code
                     # reloaded every training demo here, making the reported
                     # "guard" a train-set score and checkpoint-selection leak.
-                    win_val_indices = [
-                        i for i, sample in enumerate(val_dataset.samples)
-                        if bool(sample.get("is_windows", False))
-                    ]
-                    by_val_episode: Dict[str, List[int]] = defaultdict(list)
-                    for idx in win_val_indices:
-                        sample = val_dataset.samples[idx]
-                        by_val_episode[str(sample.get("episode_id") or sample.get("image_id") or "ep")].append(idx)
-                    ordered_val_groups = [
-                        sorted(indices, key=lambda idx: int(val_dataset.samples[idx].get("step_index", 0)))
-                        for indices in by_val_episode.values()
-                    ]
-                    selected_val_indices: List[int] = []
-                    for episode_indices in ordered_val_groups:
-                        if selected_val_indices and len(selected_val_indices) + len(episode_indices) > 64:
-                            continue
-                        selected_val_indices.extend(episode_indices)
-                    if not selected_val_indices and ordered_val_groups:
-                        selected_val_indices = ordered_val_groups[0][:64]
+                    selected_val_indices = _select_windows_guard_indices(val_dataset.samples)
 
                     win_eval_items = []
                     for idx in selected_val_indices:
@@ -3922,10 +4004,17 @@ def run_ddp_training(
                             sum((per_ok[c] / float(t)) * 100.0 for c, t in per_tot.items() if t > 0)
                             / float(max(1, len(per_tot)))
                         )
+                        class_support = ",".join(
+                            f"{ACTION_VOCAB_10[c]}:{per_ok[c]}/{per_tot[c]}"
+                            for c in sorted(per_tot)
+                        )
                         print(
-                            f"[GUARD-EVAL] Epoch {global_epoch} Windows 10-Primitive Recall: "
+                            f"[GUARD-EVAL] Epoch {global_epoch} Windows Held-Out "
+                            f"({len({str(item['episode_id']) for item in win_eval_items})} episodes, "
+                            f"all {len(win_eval_items)} steps): "
                             f"action_acc={ep_win_action_acc:.2f}% ({w_ok}/{len(win_eval_items)}), "
-                            f"macro_recall={ep_win_macro_recall:.2f}%",
+                            f"macro_recall={ep_win_macro_recall:.2f}%, "
+                            f"class_correct/support=[{class_support}]",
                             flush=True,
                         )
                     else:
@@ -4068,6 +4157,7 @@ def main():
     parser.add_argument("--head-warmup-steps", type=int, default=0, help="Optimizer steps to warm up new heads before updating pretrained LoRA/pointer weights")
     parser.add_argument("--windows-mix-ratio", type=float, default=0.18, help="Target fraction of mixed training samples from Windows LeRobot demos (default: 0.18)")
     parser.add_argument("--windows-samples-per-class", type=int, default=None, help="Optional fixed per-class round-robin samples per epoch for Windows demos (e.g. 32 -> 320/epoch)")
+    parser.add_argument("--min-grounding-replay-samples", type=int, default=0, help="Fail closed before GPU/DDP unless at least this many non-Windows grounding samples are loaded")
     parser.add_argument("--freeze-pointer-head", action="store_true", help="Freeze Qwen backbone + multi_patch_pointer_head + LoRA completely (train only query_proj + ParallelActionHeads with 0 spatial loss)")
     parser.add_argument("--enable-scroll", action="store_true", help="Supervise continuous scroll_head delta on scroll steps")
     parser.add_argument("--enable-flow-drag", action="store_true", help="Enable and supervise FlowMatchingDragExpert on drag steps")
@@ -4165,6 +4255,7 @@ def main():
         head_warmup_steps=args.head_warmup_steps,
         windows_mix_ratio=args.windows_mix_ratio,
         windows_samples_per_class=args.windows_samples_per_class,
+        min_grounding_replay_samples=args.min_grounding_replay_samples,
         freeze_pointer_head=args.freeze_pointer_head,
         enable_scroll=args.enable_scroll,
         enable_flow_drag=args.enable_flow_drag,

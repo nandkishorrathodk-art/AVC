@@ -47,6 +47,28 @@ def test_step4_runner_fails_closed_on_missing_or_overlapping_validation_provenan
             "windows_episode_split_disjoint": True,
         })
 
+    with pytest.raises(RuntimeError, match="no recorded Windows training episode IDs"):
+        runner.select_validation_demo_dirs([demo_dir], {
+            "windows_train_episode_ids": [],
+            "windows_val_episode_ids": ["ep_val"],
+            "windows_episode_split_disjoint": True,
+        })
+
+    duplicate_dir = _demo_dir(tmp_path, "demo_duplicate", "ep_train")
+    with pytest.raises(RuntimeError, match="duplicate episode_id"):
+        runner.select_validation_demo_dirs([demo_dir, duplicate_dir], {
+            "windows_train_episode_ids": ["ep_train"],
+            "windows_val_episode_ids": ["ep_val"],
+            "windows_episode_split_disjoint": True,
+        })
+
+    with pytest.raises(RuntimeError, match="duplicate Windows episode IDs"):
+        runner.select_validation_demo_dirs([demo_dir], {
+            "windows_train_episode_ids": ["ep_train", "ep_train"],
+            "windows_val_episode_ids": ["ep_val"],
+            "windows_episode_split_disjoint": True,
+        })
+
     with pytest.raises(RuntimeError, match="IDs overlap"):
         runner.select_validation_demo_dirs([demo_dir], {
             "windows_train_episode_ids": ["ep_train"],
@@ -89,3 +111,25 @@ def test_step4_training_options_reject_frozen_lora_and_zero_backbone_lr():
             "AVCS_STEP4_LORA_LAYERS": "8",
             "AVCS_STEP4_BACKBONE_LR": "0",
         })
+
+
+def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():
+    runner = _load_runner()
+    config, options = runner.build_step4_data_options({})
+    assert config == {
+        "dataset_source": "mixed",
+        "grounding_replay_samples": 1200,
+        "windows_mix_ratio": 0.4,
+        "min_grounding_replay_samples": 600,
+    }
+    assert options == [
+        "--hf-samples", "1200", "--windows-mix-ratio", "0.4",
+        "--min-grounding-replay-samples", "600",
+    ]
+
+    no_replay, no_replay_options = runner.build_step4_data_options({
+        "AVCS_STEP4_GROUNDING_REPLAY_SAMPLES": "0",
+    })
+    assert no_replay["dataset_source"] == "lerobot_v3"
+    assert no_replay["min_grounding_replay_samples"] == 0
+    assert no_replay_options == []

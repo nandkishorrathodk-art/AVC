@@ -14,6 +14,7 @@ import functools
 import inspect
 import logging
 import math
+import re
 import os
 from pathlib import Path
 import shutil
@@ -1106,10 +1107,28 @@ class MSGUIActorSinglePassVLA(nn.Module):
         for index, action in enumerate(action_names):
             if action != "type_text":
                 continue
+            # This helper is shared by single-frame and batched forwards. Reject
+            # malformed state explicitly instead of indexing a scalar, empty,
+            # non-finite, or non-CPU context and handing it to a decoder.
+            if (
+                not torch.is_tensor(pointer_states)
+                or pointer_states.ndim != 2
+                or index >= pointer_states.shape[0]
+                or pointer_states.shape[1] == 0
+            ):
+                statuses[index] = "invalid_context"
+                continue
+            pointer_state = pointer_states[index].detach().float()
+            if pointer_state.device.type != "cpu" or not bool(torch.isfinite(pointer_state).all()):
+                statuses[index] = "invalid_context"
+                continue
             instruction = queries[index] if index < len(queries) else ""
+            if not isinstance(instruction, str) or not instruction.strip():
+                statuses[index] = "invalid_instruction"
+                continue
             result = self.type_text_burst.decode_if_needed(
                 action,
-                pointer_states[index].detach().float(),
+                pointer_state,
                 instruction,
             )
             payloads[index] = result.text
@@ -1128,17 +1147,32 @@ class MSGUIActorSinglePassVLA(nn.Module):
 
     @torch.inference_mode()
     def _decode_local_type_text_burst(self, _pointer_state: torch.Tensor, instruction: str) -> str:
-        """Generate a short typing payload with the same local VLA language model."""
+        """Generate a literal-only typing payload using the local CPU language model.
+
+        Free-form text inferred from a screen is deliberately unsupported here:
+        this bounded path accepts only a quoted string attached to an explicit
+        typing verb in the user instruction, then verifies generation against it.
+        """
+        expected_text = self._explicit_type_text_literal(instruction)
+        if expected_text is None:
+            return ""
         tokenizer = getattr(self.processor, "tokenizer", None)
         if tokenizer is None or not hasattr(self.backbone, "generate"):
             raise RuntimeError("local text generation is unavailable")
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError("type_text requires a non-empty instruction")
+        model_device = next(self.backbone.parameters()).device
+        if model_device.type != "cpu":
+            raise RuntimeError("type_text burst generation is CPU-only")
         prompt = (
-            "Return only the exact text the user wants typed. If no exact text is "
-            "specified, return an empty string.\nInstruction: "
-            f"{instruction}\nText:"
+            "Copy the exact quoted literal after TEXT. Output only that literal, "
+            "with no quotes or explanation.\nTEXT: "
+            f"{expected_text}\nOUTPUT:"
         )
         encoded = tokenizer(prompt, return_tensors="pt")
-        model_device = next(self.backbone.parameters()).device
+        input_ids = encoded.get("input_ids") if isinstance(encoded, dict) else None
+        if not torch.is_tensor(input_ids) or input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:
+            raise ValueError("tokenizer returned invalid input_ids")
         encoded = {key: value.to(model_device) for key, value in encoded.items() if torch.is_tensor(value)}
         self.generate_calls += 1
         generated = self.backbone.generate(
@@ -1148,8 +1182,39 @@ class MSGUIActorSinglePassVLA(nn.Module):
             use_cache=True,
         )
         prompt_length = int(encoded["input_ids"].shape[-1])
+        if (
+            not torch.is_tensor(generated)
+            or generated.ndim != 2
+            or generated.shape[0] != 1
+            or generated.shape[1] <= prompt_length
+            or not torch.equal(generated[:, :prompt_length], encoded["input_ids"])
+        ):
+            raise ValueError("local generator returned an invalid or empty continuation")
         new_tokens = generated[0, prompt_length:]
-        return tokenizer.decode(new_tokens, skip_special_tokens=True)
+        decoded_value = tokenizer.decode(new_tokens, skip_special_tokens=True)
+        if not isinstance(decoded_value, str):
+            raise ValueError("tokenizer returned a non-string payload")
+        decoded = decoded_value.strip()
+        return decoded if decoded == expected_text else ""
+
+    @staticmethod
+    def _explicit_type_text_literal(instruction: str) -> Optional[str]:
+        """Return only a short quoted literal explicitly requested for typing."""
+        if not isinstance(instruction, str):
+            return None
+        match = re.search(
+            r"\b(?:type|enter|write|input|insert|paste)\s+"
+            r"[^\"'\r\n]{0,80}(?:\"(?P<double>[^\"\r\n]*)\"|"
+            r"'(?P<single>[^'\r\n]*)')(?=$|[\s.,!?;:)])",
+            instruction,
+            flags=re.IGNORECASE,
+        )
+        if match is None:
+            return None
+        literal = match.group("double") if match.group("double") is not None else match.group("single")
+        if not literal or not literal.strip() or len(literal) > 256:
+            return None
+        return literal
 
     def _forward_dry(
         self,
@@ -1213,7 +1278,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
             for i in range(b):
                 pruned = self.token_pruner(
                     patch_feats[i : i + 1],
-                    cursor_xy=(cursor_pre_xy[i : i + 1] if (cursor_pre_xy is not None and not self.training) else None),
+                    cursor_xy=(cursor_pre_xy[i : i + 1] if cursor_pre_xy is not None else None),
                     target_budget=self.target_token_budget,
                     grid_hw=(gh, gw),
                 )
@@ -1425,7 +1490,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
                             f"ShowUI sequence pruning expected {gh * gw} visual tokens, found {vis_idx.numel()}"
                         )
                     cursor_i = None
-                    if cursor_pre_xy is not None and not self.training:
+                    if cursor_pre_xy is not None:
                         cursor_i = cursor_pre_xy[i : i + 1] if cursor_pre_xy.ndim > 1 else cursor_pre_xy.unsqueeze(0)
                     vis_feats_i = inputs_embeds[i, vis_idx].unsqueeze(0)
                     # Guardrail (M-001): detach frozen backbone embeddings when LoRA is off so

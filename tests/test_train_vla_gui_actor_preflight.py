@@ -42,6 +42,40 @@ setup_distributed = train_vla_module.setup_distributed
 run_overfit_sanity = train_vla_module.run_overfit_sanity
 
 
+def test_windows_guard_evaluates_all_held_out_steps_in_temporal_order():
+    samples = [
+        {"is_windows": True, "episode_id": "ep_b", "step_index": 1},
+        {"is_windows": True, "episode_id": "ep_a", "step_index": 2},
+        {"is_windows": False, "episode_id": "ground", "step_index": 0},
+        {"is_windows": True, "episode_id": "ep_a", "step_index": 1},
+        {"is_windows": True, "episode_id": "ep_b", "step_index": 0},
+    ]
+
+    selected = train_vla_module._select_windows_guard_indices(samples)
+
+    assert selected == [3, 1, 4, 0]
+    assert len(selected) == 4  # no episode-order-dependent 64-step truncation
+
+
+def test_grounding_replay_coverage_gate_fails_closed_on_missing_or_narrow_data():
+    rows = [
+        {"is_windows": True, "image_id": f"win_{i}"}
+        for i in range(10)
+    ]
+    with pytest.raises(RuntimeError, match="silently running Windows-only"):
+        train_vla_module._validate_grounding_replay_coverage(rows, 5, 2)
+
+    narrow_grounding = [{"is_windows": False, "image_id": "one.jpg"} for _ in range(5)]
+    with pytest.raises(RuntimeError, match="across 2 screenshots"):
+        train_vla_module._validate_grounding_replay_coverage(narrow_grounding, 5, 2)
+
+    diverse_grounding = [
+        {"is_windows": False, "image_id": f"ground_{i}.jpg"}
+        for i in range(5)
+    ]
+    assert train_vla_module._validate_grounding_replay_coverage(diverse_grounding, 5, 2) == (5, 5)
+
+
 # --------------------------------------------------------------------------- #
 # 1. Auto-Torchrun Launcher Tests
 # --------------------------------------------------------------------------- #
@@ -491,6 +525,27 @@ def test_split_train_val_prevents_inversion_on_skewed_screenshots():
     val_ids = {s["image_id"] for s in val_ds.samples}
     assert len(train_ids.intersection(val_ids)) == 0
     assert "synth_desktop_canvas.jpg" in train_ids
+
+
+def test_split_train_val_never_splits_a_screenshot_for_validation_fallback():
+    ds = GroundingDataset(dataset_source="synthetic", max_samples=10, allow_synthetic_fallback=True)
+
+    ds.samples = [{"image_id": "only.jpg", "step": i} for i in range(6)]
+    train_ds, val_ds = ds.split_train_val(val_ratio=0.1, seed=7)
+    assert len(train_ds) == 6
+    assert len(val_ds) == 0
+
+    ds.samples = [
+        {"image_id": image_id, "step": step}
+        for image_id in ("large_a.jpg", "large_b.jpg")
+        for step in range(6)
+    ]
+    train_ds, val_ds = ds.split_train_val(val_ratio=0.1, seed=7)
+    train_ids = {sample["image_id"] for sample in train_ds.samples}
+    val_ids = {sample["image_id"] for sample in val_ds.samples}
+    assert train_ids and val_ids
+    assert train_ids.isdisjoint(val_ids)
+    assert len(val_ds) == 6  # holds out a whole image despite target budget=1
 
 
 def test_unified_multitask_loss_multi_positive_bbox_and_components_sum():

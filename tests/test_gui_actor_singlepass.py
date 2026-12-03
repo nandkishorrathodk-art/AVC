@@ -138,6 +138,7 @@ def test_local_type_text_burst_uses_same_backbone_generator_only_when_selected()
 
         def generate(self, input_ids, attention_mask, **kwargs):
             self.generation_calls += 1
+            assert input_ids.device.type == "cpu"
             assert kwargs == {"max_new_tokens": 64, "do_sample": False, "use_cache": True}
             return torch.cat([input_ids, torch.tensor([[21, 22]])], dim=-1)
 
@@ -153,13 +154,162 @@ def test_local_type_text_burst_uses_same_backbone_generator_only_when_selected()
     assert non_typing["type_text_payload"] is None
 
     typing = model._attach_type_text_burst(
-        {"action_names": ["type_text"]}, torch.zeros(1, 32), ["type the title"]
+        {"action_names": ["type_text"]}, torch.zeros(1, 32), ['type the title "Quarterly plan"']
     )
     assert model.backbone.generation_calls == 1
     assert typing["type_text_payload"] == "Quarterly plan"
     assert typing["type_text_status"] == "ok"
     assert typing["type_text_decoder_calls"] == 1
     assert typing["generate_calls"] == 1
+
+
+def test_type_text_burst_fails_closed_for_invalid_payloads_and_context():
+    attempts = []
+
+    def invalid_decoder(_context, instruction):
+        attempts.append(instruction)
+        return "  "
+
+    model = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        query_dim=16,
+        backbone_hidden_dim=32,
+        type_text_burst_decoder=invalid_decoder,
+    )
+    context = torch.zeros(2, 32)
+    invalid = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, context, ["type \"hello\""]
+    )
+    assert invalid["type_text_payload"] is None
+    assert invalid["type_text_status"] == "empty_output"
+    assert invalid["type_text_decoder_calls"] == 1
+
+    no_instruction = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, context, [""]
+    )
+    assert no_instruction["type_text_payload"] is None
+    assert no_instruction["type_text_status"] == "invalid_instruction"
+    assert no_instruction["type_text_decoder_calls"] == 0
+
+    no_context = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, torch.zeros(0, 32), ["type \"hello\""]
+    )
+    assert no_context["type_text_payload"] is None
+    assert no_context["type_text_status"] == "invalid_context"
+    assert no_context["type_text_decoder_calls"] == 0
+    assert attempts == ['type "hello"']
+
+
+def test_type_text_burst_rejects_nonfinite_or_non_cpu_pointer_context():
+    calls = []
+    model = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        query_dim=16,
+        backbone_hidden_dim=32,
+        type_text_burst_decoder=lambda context, instruction: calls.append((context, instruction)) or "ok",
+    )
+    for context in (torch.tensor([[float("nan"), 0.0]]), torch.empty((1, 0)), torch.empty((1, 2), device="meta")):
+        result = model._attach_type_text_burst(
+            {"action_names": ["type_text"]}, context, ['type "ok"']
+        )
+        assert result["type_text_payload"] is None
+        assert result["type_text_status"] == "invalid_context"
+        assert result["type_text_decoder_calls"] == 0
+    assert calls == []
+
+
+def test_local_type_text_burst_rejects_malformed_generation_prefix():
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    class Tokenizer:
+        def __call__(self, _prompt, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[11, 12]])}
+
+        def decode(self, tokens, skip_special_tokens=True):
+            return "hello"
+
+    class MalformedBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = nn.Parameter(torch.zeros(()))
+
+        def generate(self, input_ids, **_kwargs):
+            # A generator must return the original prompt followed by new ids.
+            return torch.tensor([[99, 12, 21]])
+
+    model = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    model.backbone = MalformedBackbone()
+    model.processor = SimpleNamespace(tokenizer=Tokenizer())
+    model.type_text_burst.decoder = model._decode_local_type_text_burst
+
+    result = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, torch.zeros(1, 32), ['type "hello"']
+    )
+    assert result["type_text_payload"] is None
+    assert result["type_text_status"] == "decoder_error"
+    assert result["type_text_decoder_calls"] == 1
+
+
+def test_local_type_text_burst_fails_closed_without_literal_or_on_non_cpu():
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    class Tokenizer:
+        def __call__(self, _prompt, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[11, 12]]), "attention_mask": torch.ones(1, 2, dtype=torch.long)}
+
+        def decode(self, _tokens, skip_special_tokens=True):
+            return "unrequested text"
+
+    class LocalBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = nn.Parameter(torch.zeros(()))
+            self.generation_calls = 0
+
+        def generate(self, input_ids, attention_mask, **kwargs):
+            self.generation_calls += 1
+            return torch.cat([input_ids, torch.tensor([[21]])], dim=-1)
+
+    model = MSGUIActorSinglePassVLA(dry_run=True, query_dim=16, backbone_hidden_dim=32)
+    model.backbone = LocalBackbone()
+    model.processor = SimpleNamespace(tokenizer=Tokenizer())
+    model.type_text_burst.decoder = model._decode_local_type_text_burst
+
+    missing_literal = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, torch.zeros(1, 32), ["type the title from the screen"]
+    )
+    assert model.backbone.generation_calls == 0
+    assert missing_literal["type_text_payload"] is None
+    assert missing_literal["type_text_status"] == "empty_output"
+
+    mismatched = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, torch.zeros(1, 32), ['type "safe literal"']
+    )
+    assert model.backbone.generation_calls == 1
+    assert mismatched["type_text_payload"] is None
+    assert mismatched["type_text_status"] == "empty_output"
+
+    # The local decoder refuses a non-CPU backbone before invoking generation.
+    model.backbone.to("meta")
+    non_cpu = model._attach_type_text_burst(
+        {"action_names": ["type_text"]}, torch.zeros(1, 32), ['type "safe literal"']
+    )
+    assert model.backbone.generation_calls == 1
+    assert non_cpu["type_text_payload"] is None
+    assert non_cpu["type_text_status"] == "decoder_error"
+
+
+def test_local_type_text_literal_requires_explicit_typing_verb_and_full_short_literal():
+    extract = MSGUIActorSinglePassVLA._explicit_type_text_literal
+    assert extract('Please type "Quarterly plan" into the title field') == "Quarterly plan"
+    assert extract("Enter 'O'Reilly'") is None  # unmatched delimiter is ambiguous
+    assert extract('Open the folder named "Quarterly plan"') is None
+    assert extract('Type "x" and then paste "y"') == "x"
+    assert extract('type "' + ("x" * 257) + '"') is None
+    assert extract('type "   "') is None
+    assert extract(None) is None
 
 
 def test_train_ddp_dry_run_with_gui_actor_3b_backend(tmp_path: Path):
@@ -973,6 +1123,18 @@ def test_sequential_mixed_grounding_split_holds_out_windows_episodes():
     assert all(s.get("is_windows") for s in val_ds.samples)
     for episode_id in val_ids:
         assert sum(s["episode_id"] == episode_id for s in val_ds.samples) == 4
+
+    # Mixed training must replay whole Windows sequences, not class-round-robin
+    # rows that place later states ahead of earlier states in RollingKVMemory.
+    steps_by_episode = {}
+    for sample in train_ds.samples:
+        if sample.get("is_windows"):
+            steps_by_episode.setdefault(sample["episode_id"], []).append(sample["step_index"])
+    assert all(steps == sorted(steps) for steps in steps_by_episode.values())
+    assert mod._windows_episode_ids(train_ds.samples) == sorted({
+        episode_id.split("::rare_replay_", 1)[0].split("::mix_cycle_", 1)[0]
+        for episode_id in train_ids
+    })
 
 
 def test_sequential_sqrt_class_weights_and_mouse_move_cap(tmp_path: Path):

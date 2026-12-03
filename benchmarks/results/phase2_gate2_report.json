@@ -1,6 +1,12 @@
 {
   "phase": "phase2_gate2",
-  "gate2_passed": true,
+  "gate2_passed": false,
+  "synthetic_diagnostic_passed": true,
+  "gate2_blockers": [
+    "500 real manually audited Golden episodes have not been verified by this synthetic runner",
+    "native recorder CPU overhead is not measured by this synthetic runner",
+    "target-GPU 1080p compressed-shard decode throughput is not measured by this 256x256 CPU benchmark"
+  ],
   "golden_diagnostic": {
     "total_episodes": 500,
     "passed_episodes": 500,
@@ -9,8 +15,13 @@
   },
   "dataloader_benchmark": {
     "decoded_frames": 5000,
-    "elapsed_s": 1.775,
-    "frames_per_sec": 2817.2
+    "elapsed_s": 0.983,
+    "frames_per_sec": 5086.1,
+    "device": "cpu",
+    "image_size": [
+      256,
+      256
+    ]
   },
   "lerobot_patches_verified": true,
   "visual_audit_frames_written": [

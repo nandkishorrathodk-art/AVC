@@ -51,8 +51,20 @@ def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
 
 def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict) -> list[str]:
     """Fail closed unless checkpoint metadata identifies disjoint Windows validation episodes."""
-    train_ids = {str(value) for value in checkpoint_metadata.get("windows_train_episode_ids", [])}
-    val_ids = {str(value) for value in checkpoint_metadata.get("windows_val_episode_ids", [])}
+    raw_train_ids = checkpoint_metadata.get("windows_train_episode_ids", [])
+    raw_val_ids = checkpoint_metadata.get("windows_val_episode_ids", [])
+    if not isinstance(raw_train_ids, (list, tuple)) or not isinstance(raw_val_ids, (list, tuple)):
+        raise RuntimeError("Fail-closed evaluation: checkpoint Windows episode IDs must be explicit lists")
+    train_ids = [str(value).strip() for value in raw_train_ids]
+    val_id_list = [str(value).strip() for value in raw_val_ids]
+    if any(not value or value == "None" for value in train_ids + val_id_list):
+        raise RuntimeError("Fail-closed evaluation: checkpoint contains an empty Windows episode ID")
+    if len(train_ids) != len(set(train_ids)) or len(val_id_list) != len(set(val_id_list)):
+        raise RuntimeError("Fail-closed evaluation: checkpoint contains duplicate Windows episode IDs")
+    train_ids = set(train_ids)
+    val_ids = set(val_id_list)
+    if not train_ids:
+        raise RuntimeError("Fail-closed evaluation: checkpoint has no recorded Windows training episode IDs")
     if not val_ids:
         raise RuntimeError("Fail-closed evaluation: checkpoint has no held-out Windows episode IDs")
     if not checkpoint_metadata.get("windows_episode_split_disjoint", False) or train_ids & val_ids:
@@ -66,8 +78,14 @@ def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict)
         with open(manifest_path, "r", encoding="utf-8") as manifest_file:
             manifest = json.load(manifest_file)
         episode_id = str(manifest.get("episode_id") or "")
-        if episode_id:
-            id_to_dir[episode_id] = demo_dir
+        if not episode_id:
+            raise RuntimeError(f"Fail-closed evaluation: manifest has no episode_id at {manifest_path}")
+        if episode_id in id_to_dir:
+            raise RuntimeError(
+                "Fail-closed evaluation: duplicate episode_id in mounted demos: "
+                f"{episode_id!r} ({id_to_dir[episode_id]} and {demo_dir})"
+            )
+        id_to_dir[episode_id] = demo_dir
 
     missing_ids = sorted(val_ids - set(id_to_dir))
     if missing_ids:
@@ -106,6 +124,32 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         "freeze_pointer_head": freeze_pointer_head,
     }
     return config, options
+
+
+def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, list[str]]:
+    """Configure Stage-1 grounding replay alongside sequential Windows episodes."""
+    source = os.environ if env is None else env
+    replay_samples = int(source.get("AVCS_STEP4_GROUNDING_REPLAY_SAMPLES", "1200"))
+    windows_mix_ratio = float(source.get("AVCS_STEP4_WINDOWS_MIX_RATIO", "0.40"))
+    if replay_samples < 0:
+        raise ValueError("Grounding replay sample count must be nonnegative")
+    if not 0.05 <= windows_mix_ratio <= 0.45:
+        raise ValueError("Windows mix ratio must be between 0.05 and 0.45")
+    dataset_source = "mixed" if replay_samples else "lerobot_v3"
+    options = []
+    min_replay_samples = min(600, replay_samples)
+    if replay_samples:
+        options.extend([
+            "--hf-samples", str(replay_samples),
+            "--windows-mix-ratio", str(windows_mix_ratio),
+            "--min-grounding-replay-samples", str(min_replay_samples),
+        ])
+    return {
+        "dataset_source": dataset_source,
+        "grounding_replay_samples": replay_samples,
+        "windows_mix_ratio": windows_mix_ratio,
+        "min_grounding_replay_samples": min_replay_samples,
+    }, options
 
 
 def main() -> None:
@@ -182,6 +226,7 @@ def main() -> None:
     max_pixels = os.environ.get("AVCS_STEP4_MAX_PIXELS", "752640")
     epochs = os.environ.get("AVCS_STEP4_EPOCHS", "8")
     training_config, training_options = build_step4_training_options()
+    data_config, data_options = build_step4_data_options()
     lora_layers = training_config["lora_layers"]
     lora_r = training_config["lora_r"]
     learning_rate = training_config["learning_rate"]
@@ -193,7 +238,8 @@ def main() -> None:
         f"Training config: lora_layers={lora_layers}, lora_r={lora_r}, "
         f"pointer_frozen={freeze_pointer_head}, lr={learning_rate:.2e}, "
         f"backbone_lr={'trainer default' if backbone_lr is None else f'{backbone_lr:.2e}'}, "
-        f"epochs={epochs}, max_pixels={max_pixels}; token pruning OFF",
+        f"epochs={epochs}, max_pixels={max_pixels}; token pruning OFF; "
+        f"data={data_config}",
         flush=True,
     )
 
@@ -204,7 +250,7 @@ def main() -> None:
         "--model-backend",
         "gui_actor_3b",
         "--dataset-source",
-        "lerobot_v3",
+        data_config["dataset_source"],
         "--dataset-paths",
         *demo_dirs,
         "--enable-rolling-kv",
@@ -227,6 +273,7 @@ def main() -> None:
         save_dir,
     ]
     train_cmd.extend(training_options)
+    train_cmd.extend(data_options)
     print("\nStep 4-Train: Sequential Stage 2 LoRA + pointer training (Token Pruning OFF)...", flush=True)
     rc = run_live(train_cmd, "/kaggle/working/step4_train.log", env)
     if rc != 0:

@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import threading
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -376,6 +377,7 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         target_token_budget: int = 400,
         min_token_budget: int = 64,
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
+        collect_stage_timings: bool = False,
     ) -> None:
         super().__init__()
         import openvino as ov
@@ -394,6 +396,7 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
             raise ValueError(f"Unsupported OpenVINO device '{ov_device}'; expected one of {SUPPORTED_OV_DEVICES}")
         self.ov_device = req_dev
         self.max_pixels = int(max_pixels)
+        self.collect_stage_timings = bool(collect_stage_timings)
         self.enable_rolling_kv = bool(enable_rolling_kv)
         self.enable_flow_drag = bool(enable_flow_drag)
         self.max_history_steps = int(max_history_steps)
@@ -626,6 +629,13 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         prev_actions: Optional[torch.Tensor] = None,
         cursor_pre_xy: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
+        timing_start = time.perf_counter() if self.collect_stage_timings else 0.0
+        stage_timings_ms: Dict[str, float] = {}
+
+        def _mark_stage(name: str, started: float) -> None:
+            if self.collect_stage_timings:
+                stage_timings_ms[name] = round((time.perf_counter() - started) * 1000.0, 3)
+
         if isinstance(queries, str):
             batch_queries = [queries]
         elif queries is None:
@@ -633,13 +643,17 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         else:
             batch_queries = list(queries)
 
+        stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
         pil_images = _standardize_pil_batch(images)
         b = len(pil_images)
         while len(batch_queries) < b:
             batch_queries.append("Click the target UI element")
         batch_queries = batch_queries[:b]
+        _mark_stage("rgb_normalization_ms", stage_start)
 
+        stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
         inputs = self._prepare_inputs(pil_images, batch_queries)
+        _mark_stage("preprocessing_ms", stage_start)
         input_ids = inputs["input_ids"].long()
         attention_mask = inputs.get("attention_mask")
         if attention_mask is None:
@@ -648,10 +662,18 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         image_grid_thw = inputs.get("image_grid_thw")
 
         with torch.no_grad(), self._ov_lock:
-            emb_np = self._run_ov(self._ov_embed, {"input_ids": input_ids.cpu().numpy().astype(np.int64)})
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
+            embed_feed = {"input_ids": input_ids.cpu().numpy().astype(np.int64)}
+            _mark_stage("embedding_input_transfer_ms", stage_start)
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
+            emb_np = self._run_ov(self._ov_embed, embed_feed)
+            _mark_stage("embedding_graph_ms", stage_start)
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
             inputs_embeds = torch.from_numpy(emb_np).float()
+            _mark_stage("embedding_output_transfer_ms", stage_start)
 
             if pixel_values is not None and image_grid_thw is not None:
+                stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
                 vis_dyn = compute_qwen25vl_vision_dynamic_inputs(
                     image_grid_thw,
                     spatial_merge_size=self.spatial_merge_size,
@@ -669,11 +691,17 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                     "full_attn_mask": vis_dyn["full_attn_mask"].numpy(),
                     "win_attn_mask": vis_dyn["win_attn_mask"].numpy(),
                 }
+                _mark_stage("visual_input_build_and_transfer_ms", stage_start)
+                stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
                 img_emb_np = self._run_ov(self._ov_visual, vis_feed)
+                _mark_stage("visual_graph_ms", stage_start)
+                stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
                 img_emb = torch.from_numpy(img_emb_np).to(dtype=inputs_embeds.dtype)
                 img_mask = (input_ids == self.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
                 inputs_embeds = inputs_embeds.masked_scatter(img_mask, img_emb)
+                _mark_stage("visual_output_scatter_ms", stage_start)
 
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
             pos_ids = compute_qwen25vl_text_rope_index(
                 input_ids,
                 image_grid_thw=image_grid_thw,
@@ -728,17 +756,23 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
                 inputs_embeds = compressed.inputs_embeds
                 attention_mask = compressed.attention_mask
                 pos_ids = compressed.position_ids
+            _mark_stage("lm_input_build_ms", stage_start)
 
-            lm_np = self._run_ov(
-                self._ov_lm,
-                {
-                    "inputs_embeds": inputs_embeds.numpy().astype(np.float32),
-                    "attention_mask": attention_mask.cpu().numpy().astype(np.int64),
-                    "position_ids": pos_ids.cpu().numpy().astype(np.int64),
-                },
-            )
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
+            lm_feed = {
+                "inputs_embeds": inputs_embeds.numpy().astype(np.float32),
+                "attention_mask": attention_mask.cpu().numpy().astype(np.int64),
+                "position_ids": pos_ids.cpu().numpy().astype(np.int64),
+            }
+            _mark_stage("language_model_input_transfer_ms", stage_start)
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
+            lm_np = self._run_ov(self._ov_lm, lm_feed)
+            _mark_stage("language_model_graph_ms", stage_start)
+            stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
             last_hidden = torch.from_numpy(lm_np).float()
+            _mark_stage("language_model_output_transfer_ms", stage_start)
 
+        stage_start = time.perf_counter() if self.collect_stage_timings else 0.0
         overflow = bool(not torch.isfinite(inputs_embeds).all() or not torch.isfinite(last_hidden).all())
         if overflow:
             inputs_embeds = torch.nan_to_num(inputs_embeds, nan=0.0, posinf=64.0, neginf=-64.0)
@@ -866,6 +900,10 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
             out["type_text_payload"] = burst.text
             out["type_text_status"] = burst.status
             out["type_text_decoder_calls"] = self.type_text_burst.calls
+        _mark_stage("pointer_action_decode_ms", stage_start)
+        if self.collect_stage_timings:
+            stage_timings_ms["model_forward_total_ms"] = round((time.perf_counter() - timing_start) * 1000.0, 3)
+            out["stage_timings_ms"] = stage_timings_ms
         return out
 
 

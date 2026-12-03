@@ -153,6 +153,26 @@ def test_run_live_agent_dry_run_overlay_and_fail_closed_payload_guards(tmp_path,
     assert any("left_click_drag_noop" in p.name for p in overlays)
 
 
+@pytest.mark.parametrize("op", ["type_text", "hotkey", "press_key", "scroll"])
+@pytest.mark.parametrize("confidence", [float("nan"), float("inf"), float("-inf")])
+def test_non_point_actions_reject_non_finite_confidence(op, confidence):
+    from avcs.control.capability import CapabilityKernel
+
+    kernel = CapabilityKernel(granted_ops=[op], min_peak_probability=0.75)
+    allowed, reason = run_live_agent._authorize_live_action(
+        kernel,
+        op=op,
+        query="target",
+        source="local_vla",
+        peak_probability=confidence,
+        point_norm=None,
+        frame=None,
+        arguments={"text": "hello", "key": "ENTER", "delta": 1},
+    )
+    assert allowed is False
+    assert "non-finite" in reason
+
+
 def test_pr2_safety_failsafe_property_and_instance_isolation():
     """D-001 & D-006: is_kill_switch_pressed reads HandMotor property cleanly and respects instance failsafe."""
     from avcs_sdk.hand_motor import CornerBreakoutFailSafe, HandMotor

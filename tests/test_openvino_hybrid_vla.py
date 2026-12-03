@@ -105,6 +105,7 @@ def test_openvino_fast_engine_step3_5b_checkpoint_and_live_agent_dry_run(tmp_pat
         openvino_dir=str(ir_dir),
         ov_device="CPU",
         max_pixels=501760,
+        collect_stage_timings=True,
     )
     assert eng.model_backend == "openvino_3b"
     assert eng.coord_strategy == "subpixel"
@@ -121,6 +122,20 @@ def test_openvino_fast_engine_step3_5b_checkpoint_and_live_agent_dry_run(tmp_pat
     assert out1["model_backend"] == "openvino_3b"
     assert out1["ov_device"] == "CPU"
     assert "language_model.xml" in out1["compiled_devices"]
+    stage_timings = out1["stage_timings_ms"]
+    assert stage_timings["model_forward_total_ms"] >= 0.0
+    assert stage_timings["preprocessing_ms"] >= 0.0
+    assert stage_timings["embedding_input_transfer_ms"] >= 0.0
+    assert stage_timings["embedding_graph_ms"] >= 0.0
+    assert stage_timings["embedding_output_transfer_ms"] >= 0.0
+    assert stage_timings["visual_input_build_and_transfer_ms"] >= 0.0
+    assert stage_timings["visual_graph_ms"] >= 0.0
+    assert stage_timings["visual_output_scatter_ms"] >= 0.0
+    assert stage_timings["lm_input_build_ms"] >= 0.0
+    assert stage_timings["language_model_input_transfer_ms"] >= 0.0
+    assert stage_timings["language_model_graph_ms"] >= 0.0
+    assert stage_timings["language_model_output_transfer_ms"] >= 0.0
+    assert stage_timings["pointer_action_decode_ms"] >= 0.0
     assert 0 <= out1["coordinate"][0] < 640
     assert 0 <= out1["coordinate"][1] < 360
     assert len(eng.session_memories["ov_sess_1"].step_summaries) == 2

@@ -1,5 +1,57 @@
 # Step 4 Windows Stage 2 run audit
 
+## Provenance correction (2026-12-03)
+
+This file's older 8-epoch results below describe the extracted checkpoint with
+SHA-256 `857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66`.
+They are not the later 3-epoch Kaggle run on commit `3111d19`. The later run's
+independent held-out Gate 3 result is 13.50% action accuracy, 24.50% sharp bbox,
+and 25.83% subpixel bbox; the local results ZIP is 0 bytes and does not verify
+its checkpoint. Do not attribute the 8-epoch checkpoint or its 66%/42.39%
+metrics to that later run. The 8-epoch checkpoint is used only for labeled
+local diagnostics, including the 20-sample Showdown report documented in
+`docs/PHASE1_EVAL_STATUS.md`.
+
+The local Phase 3 overfit checker now hashes any requested checkpoint, fails
+closed for missing/unloadable checkpoints, records explicit run metadata, and
+separates evaluation episode IDs from the checkpoint's recorded train/validation
+IDs. It reports a held-out validation pass only when the evaluated episode set
+is exactly contained in the checkpoint's declared disjoint validation split,
+the checkpoint loaded, and the evaluation data was not used for training. A
+mutable path or filename containing `latest` does not establish freshness;
+reports mark freshness unverified unless run provenance proves otherwise.
+Focused Phase 3 regression tests pass; this verifier improvement does not
+change the completed Kaggle run or its held-out scores.
+
+### Phase 3 evaluator provenance contract (2026-12-03)
+
+`avcs.train.overfit_check` now treats the checkpoint file itself as the
+identity of the evaluated model: each report records its resolved path and
+SHA-256, plus available run ID, epoch, step, commit, and recorded Windows split
+IDs. It hashes before loading and checks the hash again before writing results;
+a changed file invalidates the report. A requested missing, unreadable, or
+backend-incompatible checkpoint now aborts instead of silently evaluating a
+random/dry-run initialization.
+
+Held-out status is fail-closed. The report records checkpoint train and
+validation episode IDs, train/validation overlap, evaluated IDs, and
+train/evaluation overlap. `held_out_validation_passed` requires a loaded
+checkpoint, inference-only execution, nonempty training IDs, zero evaluation
+overlap, an explicit `windows_split_disjoint=true` declaration with disjoint
+nonempty ID lists, and evaluation of the complete recorded validation episode
+set (an arbitrary subset is not labeled a full validation pass). Missing split
+evidence or any overlap leaves the status false and lists the blocker. A directory or
+filename such as `step4_results_latest` is only a mutable path alias: reports
+set `freshness_status=unverified` and `latest_status=not_asserted`; only an
+explicit run ID is used as the run label. No latest-run claim is inferred from
+an artifact location or modification time.
+
+These checks establish provenance and split integrity, not model quality. The
+existing eight-epoch checkpoint remains historical even when stored beneath a
+`latest` directory. The later three-epoch Kaggle run still has no locally
+verified checkpoint artifact; its recorded evaluation metrics do not acquire
+checkpoint-hash provenance from this code change.
+
 ## Latest Kaggle run (completed 2026-12-02)
 
 Artifacts were downloaded to `runs/step4_results_latest/` and the output ZIP
@@ -162,7 +214,7 @@ regressed from the earlier 85.71% sharp/subpixel baseline to 0% subpixel on the
 600-step trial. The coverage metric and regression assertion remain in the
 CPU harness. At that point, the affected Gate 3 and single-pass VLA suites
 passed (**24 passed**); the later patch-conditioned update is verified below.
-This is a diagnostic, not a Gate 3 pass; no GPU run was launched.
+This is a diagnostic, not a Gate 3 pass; no GPU run had been launched at this diagnostic point.
 
 ## Patch-conditioned subpixel head diagnostic (2026-12-02)
 
@@ -194,13 +246,359 @@ Python compilation and `git diff --check` clean.
 
 An inference-only evaluation of `local_gate3_patch_local_offset_v2_seed20261202_600.pt` on `demo_60` produced 16.67% action accuracy (4/24, all four correct predictions were `wait`) and 0/14 sharp or subpixel bbox hits. The report was `runs/step4_results_latest/local_gate3_patch_offset_eval_demo60_seed20261202.json`. This is not held-out evidence: the checkpoint metadata omitted training episode IDs, while its training report lists `ep_595a4dbfb8`, matching the evaluated episode ID. The report therefore correctly scopes itself as checkpoint inference only, not independent validation.
 
-A fresh CPU-only dry-run diagnostic trained on `demo_56..59` (IDs `ep_6ce37809a2`, `ep_ccf8123bf0`, `ep_355ecd5bb8`, and `ep_6b1de44f8b`) and saved provenance in both its report and checkpoint. `demo_60` is `ep_595a4dbfb8`; the report verifies no overlap and `evaluation_independence=held_out_episodes`. Training-set metrics were 29.17% action, 41.67% sharp bbox, and 66.67% subpixel bbox (12 spatial samples; same-sample diagnostic). On held-out `demo_60`, action accuracy was 16.67% (4/24, all four correct predictions were `wait`), with 0/14 sharp and 0/14 subpixel bbox hits. Reports: `runs/step4_results_latest/local_gate3_cross_episode_train56_59_seed20261202_600.json` and `runs/step4_results_latest/local_gate3_cross_episode_eval_demo60_seed20261202.json`; checkpoint: `runs/step4_results_latest/local_gate3_cross_episode_train56_59_seed20261202_600.pt`. This uses the synthetic dry-run model, not the actual Step 4 checkpoint, so it does not pass real Gate 3. Kaggle GPU training remains parked pending explicit user approval.
+A fresh CPU-only dry-run diagnostic trained on `demo_56..59` (IDs `ep_6ce37809a2`, `ep_ccf8123bf0`, `ep_355ecd5bb8`, and `ep_6b1de44f8b`) and saved provenance in both its report and checkpoint. `demo_60` is `ep_595a4dbfb8`; the report verifies no overlap and `evaluation_independence=held_out_episodes`. Training-set metrics were 29.17% action, 41.67% sharp bbox, and 66.67% subpixel bbox (12 spatial samples; same-sample diagnostic). On held-out `demo_60`, action accuracy was 16.67% (4/24, all four correct predictions were `wait`), with 0/14 sharp and 0/14 subpixel bbox hits. Reports: `runs/step4_results_latest/local_gate3_cross_episode_train56_59_seed20261202_600.json` and `runs/step4_results_latest/local_gate3_cross_episode_eval_demo60_seed20261202.json`; checkpoint: `runs/step4_results_latest/local_gate3_cross_episode_train56_59_seed20261202_600.pt`. This uses the synthetic dry-run model, not the actual Step 4 checkpoint, so it does not pass real Gate 3. At this earlier diagnostic point Kaggle GPU training remained parked; the later user-approved run is recorded in the final-result section.
 
 
-## Corrected follow-on Kaggle runner (prepared, not launched)
+## Corrected follow-on Kaggle runner (prepared before the approved rerun)
 
 The previous Step 4 run froze the pointer and disabled LoRA (`pointer_frozen=true`, `lora_layers=0`, `backbone_lr=0`), so it did not test the planned Stage 2 adaptation. The local runner now defaults to top-8 LoRA (rank 16) plus a trainable pointer, with the trainer's conservative default backbone/pointer-LoRA LR; ShowUI pruning remains off. Legacy frozen mode is explicit and incompatible configurations fail closed.
 
 The trainer now records Windows train/validation episode IDs and their disjointness in each checkpoint. The Kaggle runner reads those IDs and evaluates only matching held-out demo directories from their recording manifests; absent IDs, missing dirs, or overlap abort the final evaluation. `overfit_check` propagates checkpoint train episode IDs into its evaluation report so it can distinguish held-out checkpoint evaluation from in-sample inference. Focused checks: Python compilation passed; combined `tests/test_gui_actor_singlepass.py tests/test_phase3_overfit_check.py tests/test_stage2_wiring.py tests/test_kaggle_step4_runner.py` => **51 passed**.
 
-The user has approved syncing these changes and launching one GPU run. `run_step4_windows_stage2.py` clones the remote branch, so the tested code is being pushed before Kaggle can use it; no new GPU job has launched yet. The attached Kaggle dataset currently contains 40 demo directories, including `demo_56..60`; this run will not satisfy the separate 500-episode Phase 2 scale gate.
+At the time of this planning note, the user had approved syncing the changes and launching one GPU run. Version 5 was subsequently launched and completed; see the final Kaggle result section above. The attached dataset had 40 demo directories, including `demo_56..60`, so it did not satisfy the separate 500-episode Phase 2 scale gate.
+
+## Kaggle Step 4 run progress (user-supplied log, 2026-12-02)
+
+Version 5 is running on two NVIDIA T4 GPUs using commit `3111d19`, with 40
+verified Windows demo directories, 1,644 training samples, and 93 held-out
+validation samples across seven held-out episodes. Configuration: 3 epochs,
+top-8 LoRA (rank 16), trainable pointer, token pruning off. The model has
+3.79B total parameters; 38.36M are trainable (3.15M action heads and 35.21M
+LoRA/pointer parameters); original backbone weights remain frozen.
+
+At epoch 1, step 160/413, the user-supplied log reports loss 13.55 (epoch mean
+15.41), patch CE 1.28, patch accuracy 32.5% on the latest step / 19.7% epoch
+average, coordinate L1 0.018, zero NaN skips, and peak VRAM 8.21 GiB. These
+are optimization diagnostics only; no held-out validation or final checkpoint
+metrics are available in this snapshot. Gate 3 remains open until the final
+held-out report and desktop runtime gates are verified. Kaggle GPU training
+was explicitly approved by the user.
+
+### Progress update (user-supplied log, 2026-12-02)
+
+Epoch 1 reached step 380/413. At step 380, loss was 12.4163 and epoch mean
+12.9273; patch CE 1.3859 and patch accuracy 17.5% for the latest step / 22.8%
+epoch mean; coordinate L1 0.0244; NaN skips 0; step time 6.08s; peak VRAM
+8.21 GiB; logged ETA 3.3 minutes. Relative to step 160, epoch-mean loss fell
+15.4117 to 12.9273. Patch accuracy remains noisy. This is training telemetry,
+not held-out performance; validation and final checkpoint results are pending.
+
+## Latency is a release gate
+
+The roadmap requires end-to-end policy-loop P95 below 350 ms and evaluation of
+latency together with pointer/action accuracy, memory, hardware, pixel budget,
+and timing boundaries. Current laptop results miss this target: warm Intel GPU
+P50/P95 13.33/15.50 seconds on 10 real frames; a separate 112-token reduced
+budget result is 2.457/2.677 seconds. These are different protocols and must
+not be blended. The active Kaggle training run does not measure inference
+latency. No ACE parity claim is supported until both systems are benchmarked
+under matching conditions. See `docs/VLA_LATENCY_GATE.md`.
+
+### Kaggle run update: epoch 1 validation and epoch 2 (user-supplied log, 2026-12-02)
+
+Epoch 1 completed all 413 steps in 2,442.74s with total loss 13.1206, train
+patch accuracy 24.7%, and no NaN skips. Validation reported strict pointer
+accuracy 73.40% (69/94), subpixel 73.40% (69/94), patch accuracy 30.9%, and
+loss 20.8513. The separate 10-primitive Windows guard was much weaker:
+action accuracy 27.42% (17/62), macro recall 8.50%. The best checkpoint was
+updated from epoch 1 using the 8.50% guard score; this is a low score, not a
+Gate 3 pass.
+
+The user-supplied log then shows epoch 2 at step 80/413: step loss 9.5323,
+epoch mean 8.2498, patch accuracy 40.0% latest / 23.8% epoch mean, coordinate
+L1 0.0046, zero NaN skips, peak VRAM 8.21 GiB, and logged ETA 34.0 minutes.
+The training loss improvement does not yet establish a Windows action or
+held-out task improvement. Await later guard/validation epochs and final
+reports before evaluating the checkpoint.
+
+### Kaggle run update: epoch 2 training complete (user-supplied log, 2026-12-02)
+
+Epoch 2 completed 413/413 steps in 2,426.58s: total loss 8.7374, train patch
+accuracy 29.5%, raw patch CE 0.8026, raw coordinate L1 0.0096, and zero NaN
+skips. Peak VRAM remained 8.21 GiB. Compared with epoch 1, training loss fell
+13.1206 to 8.7374 and training patch accuracy rose 24.7% to 29.5%. The supplied
+snippet does not include epoch 2 validation or Windows guard metrics; do not
+infer generalization from the training trend. Await validation before judging
+whether the epoch-1 checkpoint (guard score 8.50%) is superseded.
+
+### Pasted log continuation: epoch 2 validation and epoch 3 training (2026-12-02)
+
+The attached log continues past the prior snapshot. Epoch 2 validation: strict
+pointer 74.47% (70/94), subpixel 73.40% (69/94), patch accuracy 30.9%, loss
+22.0396. Windows 10-primitive guard did not improve: action accuracy remained
+27.42% (17/62), macro recall 8.50%; the best checkpoint was updated from epoch
+2 with the same guard score. Thus pointer validation is roughly stable, while
+the Windows action guard remains poor.
+
+Epoch 3 training has now completed 413/413 steps: total loss 7.0064, train
+patch accuracy 33.7%, raw patch CE 0.5838, raw coordinate L1 0.0060, zero NaN
+skips, and peak VRAM 8.21 GiB. This snippet ends before epoch 3 validation,
+Windows guard, Showdown evaluation, and artifact packaging. The run is not yet
+fully audited; await those results before selecting or deploying a checkpoint.
+
+### Final Kaggle run result (kernel COMPLETE; final log fetched 2026-12-02)
+
+The Kaggle kernel status is `COMPLETE`. Full remote log was fetched through the
+Kaggle output API without downloading the large artifact. Epoch 3 validation:
+strict pointer 73.40% (69/94), subpixel 71.28% (67/94), patch accuracy 29.8%,
+loss 21.5748. The Windows 10-primitive guard reached action accuracy 30.65%
+(19/62), macro recall 10.29%; this is a small gain over epochs 1-2 (27.42% /
+8.50%), but remains far below reliable multi-step operation. Best checkpoint
+was updated from epoch 3 at guard score 10.29%.
+
+The final sequential Gate 3 overfit evaluation reports **FAIL**: action
+accuracy 13.50% (macro 13.54%), sharp bbox 24.50%, subpixel bbox 25.83%.
+Primitive results include left click 25% (5/20), right click 0/1, double click
+0/2, mouse_move 0/125, drag_start 0/3, scroll 1/3, wait 21/42, and stop 0/4.
+Payload sample counts are too small to establish scroll/drag/HID reliability.
+
+On the 100-sample held-out Showdown evaluation, subpixel argmax was 23/100
+(23.00%, Wilson 95% CI 15.84-32.15%), 15px hit rate 29%; sharpened centroid
+21% (28% within 15px), soft centroid 10% (14% within 15px). Latency was
+1,806.77 ms per step (P50 1,797.18 ms, P90 1,867.32 ms). The 65% pointer gate
+is pending/failed. Training loss improved across epochs, but did not translate
+to acceptable action or pointer metrics. Do not use this checkpoint for live
+autonomous actuation; Gate 3 remains open.
+
+Artifact caveat: the Kaggle kernel output ZIP is about 572 MB. Two direct
+Kaggle CLI downloads ended with `IncompleteRead`; the local ZIP is incomplete
+and must not be treated as valid. The full Kaggle execution log was retrieved
+successfully and contains the final evaluation above. The model checkpoint and
+ZIP CRC have not yet been locally verified.
+
+## Follow-up root-cause audit: held-out guard truncation (2026-12-02)
+
+Fetched the standalone Kaggle `step4_eval_windows.log` and
+`step4_eval_showdown_100.log`, avoiding the ~572 MB ZIP. This confirms the
+previous final metrics. A checkpoint-selection flaw was found in
+`kaggle/train_vla_gui_actor.py`: the epoch guard accumulated whole validation
+episodes only while the total stayed at or below 64 steps. If an episode
+crossed the cap, it skipped that whole episode, making guard coverage depend
+on episode ordering. In this run, the dataset split had 93 held-out Windows
+samples across 7 episodes, but the guard evaluated only 62. This can omit
+classes and makes the 10-primitive macro recall/checkpoint choice unreliable.
+The post-training evaluator separately loaded up to 200 steps, so its metrics
+were not the same slice as the epoch guard.
+
+Fixed the guard to evaluate every held-out Windows sample, sorted by episode
+and chronological step. It now logs the number of episodes and exact step
+count. Added a regression test for complete coverage and temporal ordering:
+`tests/test_train_vla_gui_actor_preflight.py::test_windows_guard_evaluates_all_held_out_steps_in_temporal_order`
+passes (1 passed); `py_compile` and `git diff --check` pass.
+
+This corrects future validation/checkpoint selection only. It cannot change
+this completed run's checkpoint, retroactively repair the reported 10.29%
+macro recall, or make Gate 3 pass. Do not launch another GPU run without fresh
+explicit approval; next evidence should use the corrected full-coverage guard
+and log per-class support/confusion alongside the independent episode-level
+report.
+
+## Stage 2 follow-up: preserve temporal order with grounding replay
+
+A deeper code-path check found that `build_mixed_train_val(..., sequential_episodes=True)` split Windows episodes correctly but then passed their training rows through round-robin action-class sampling and a shuffle. That invalidates RollingKVMemory's temporal inputs (and can present future steps before past steps) whenever Stage-1 grounding data is mixed in. The current completed run used pure LeRobot data, so this specific mixed-mode defect did not cause its failure; it would have broken the planned grounding-replay follow-up.
+
+Fixed mixed sequential sampling to repeat complete episodes, keep each episode chronological, assign replay cycles distinct episode IDs, and keep class shuffling off for Windows sequences. Sequential mode now also applies the capped square-root action weights to Windows samples even when grounding replay is present. The Kaggle runner now defaults to a bounded 1,200-sample ShowUI Desktop grounding replay with a 0.40 Windows mix; setting `AVCS_STEP4_GROUNDING_REPLAY_SAMPLES=0` retains Windows-only mode. This is intended to reduce catastrophic pointer forgetting while preserving stateful training order. It has not been trained or benchmarked yet; HF data access/license/config and resulting generalization must be verified in the next authorized run.
+
+Regression coverage: mixed-mode per-episode chronological order, disjoint whole-episode validation, guard full coverage/order, and runner replay defaults/opt-out. Focused command => **8 passed**. Both Kaggle scripts compile and `git diff --check` passes. These fixes have not been GPU-trained; the prior one-run approval has been used.
+
+### Replay-source and future guard contract verification
+
+Verified the new default replay source against the implementation: `mixed`
+mode ingests the configured Windows LeRobot directories plus
+`showlab/ShowUI-desktop` and OS-Atlas under the repo's fail-closed
+`DATA_PROVENANCE.yaml` gate. Grounding rows carry `action_loss_mask=0` and
+`spatial_loss_mask=1`, so they preserve the pointer objective without teaching
+an artificial `left_click` action label. The Stage 2 trainer now reports
+per-class correct/support counts with every full-coverage Windows guard score,
+so absent/rare action support is visible rather than hidden in one macro number.
+Focused tests remain **8 passed**, both runner/trainer compile, and whitespace
+validation passes. No remote training was launched.
+
+## Grounding validation split edge-case fix
+
+The mixed replay audit found a second data-integrity edge case in
+`GroundingDataset.split_train_val`: with exactly one unique screenshot, it split
+annotation rows across train and validation; when every screenshot group was
+larger than the target validation budget, its fallback also sliced rows from a
+screenshot. Both paths violated the method's screenshot-level split contract.
+The splitter now keeps a single-image corpus entirely in train (no independent
+validation is claimed) and, when multiple oversized groups exist, holds out the
+smallest whole screenshot even if that exceeds the nominal ratio. Regression
+tests cover both cases and the existing skewed 151-image case. Focused data,
+runner, and sequential-replay checks: **8 passed**; compilation and diff checks
+pass. This prevents grounding-image leakage in the planned replay run; it does
+not replace Windows episode holdout or prove model performance.
+
+## Grounding replay fail-closed ingestion gate
+
+The HF clean-corpus iterator intentionally catches source/network errors and
+continues, which could leave a nonempty Windows dataset and silently skip the
+requested replay. The Stage 4 runner now requires at least 600 ingested
+non-Windows grounding annotations across at least 50 unique screenshots before
+DDP/GPU initialization (bounded automatically if a smaller replay is configured).
+If the source is unavailable, the run aborts with observed counts instead of
+repeating Windows-only training. The check is configurable through
+`--min-grounding-replay-samples`; explicit Windows-only mode sets it to zero.
+Coverage-gate, replay config, screenshot split, and episode chronology tests:
+**8 passed**. Compilation and diff checks pass. This is a launch preflight,
+not evidence of model improvement; another GPU launch still needs new explicit
+approval.
+
+## Full local regression verification after replay and split gates
+
+The complete affected policy/training suites pass: `tests/test_gui_actor_singlepass.py`,
+`tests/test_kaggle_step4_runner.py`, and `tests/test_train_vla_gui_actor_preflight.py`
+=> **69 passed in 47.05s**. Stage 2 wiring and native recorder/LeRobot schema
+suites (`tests/test_stage2_wiring.py`, `tests/test_phase2_native_recorder.py`)
+=> **39 passed in 11.15s**. Both Kaggle entrypoints compile and `git diff --check`
+passes. These are local code/data-contract results only; no new Kaggle training
+run or runtime performance claim is included.
+
+Latest rerun after the grounding replay fail-closed check and screenshot-split fallback changes: affected VLA/trainer suites **69 passed in 43.38s**. Both Kaggle scripts compile and `git diff --check` passes.
+
+## Current-turn follow-up: artifact, safety, and pruning parity
+
+Revalidated the local OpenVINO bundle on 2026-12-02: the 3,241,517,004-byte ZIP
+has 12 entries and `ZipFile.testzip()` reports no CRC failure. Each of its 11
+file members byte-matches the extracted files by SHA-256. The ZIP SHA-256 is
+`5af107b63fe9f2fc051b051edf46039839631eb53b4a5585191436c5d0784395`. This
+does not change the older checkpoint's pointer failures or 13.3-second iGPU
+P50 latency; see `docs/VLA_LATENCY_GATE.md` for the scoped n=20 Showdown and
+30-frame Windows replay numbers.
+
+Fixed two local wiring defects found during review. Live non-point actions now
+reject NaN/infinite confidence before the capability kernel, which previously
+could let NaN bypass a less-than threshold comparison. Training-time ShowUI
+pruning now receives the same supplied cursor coordinates as inference; a
+regression compares selected token indices in training and inference for the
+same frame/cursor. The pruner stays disabled in the Step 4 runner, and no
+pruner-training GPU run was started. The decoder audit also confirmed the
+current PyTorch `type_text` burst uses instruction text only; it is not yet
+screen-conditioned, and the OpenVINO export still lacks LM-head/KV decode
+artifacts. `docs/STAGE2_WIRING.md` now states this boundary.
+
+Verification: the full affected set (`test_gui_actor_singlepass`, runner,
+trainer preflight, Stage 2 wiring, recorder, SDK live agent, and capability
+kernel) passes **154 tests in 51.93s** using a workspace-local pytest temp
+directory. The same set first hit a Windows PyTorch FileStore permission error
+under the sandbox-managed temp path; the isolated failing test passed when
+rerun with `--basetemp=runs/pytest_tmp`. No Kaggle run or push was started.
+
+
+## Runner option ownership cleanup
+
+Removed positional slicing of replay CLI arguments. The dataset source is now owned by the main command construction, and the replay helper emits only replay-specific flags. This makes mixed/Windows-only selection explicit and covered by `tests/test_kaggle_step4_runner.py`. Latest focused VLA/trainer suite: **69 passed in 42.31s**; both Kaggle entrypoints compile and `git diff --check` passes. No push or remote run was started.
+
+## Recorder Gate 2 and local demo inventory audit
+
+Audited the local recording tree with the LeRobot v3 loader without decoding video frames. It contains 60 demo directories: 54 have both Parquet and MP4, six are incomplete, and 55 episode shards load to 4,389 rows. `demo_13` has two episode shards (91 rows total) while its root manifest says 46, so old single-session manifests cannot be trusted as a complete dataset index. Of the 55 loaded episodes, 0 meet the strict `<5 ms` synchronization gate and 40 meet the previous `<=25 ms` diagnostic threshold; the median per-episode P95 is 18.78 ms and the maximum is 533.65 ms. The 40 episodes selected for the prior Kaggle upload are exactly those 40 under the 25 ms diagnostic gate. Their labels include only six `stop` events, so stop behavior remains weakly represented. These are local audit findings, not a claim that the demos pass Gate 2.
+
+The recorder defaults now match the strict collection target: 240 Hz polling and a 5 ms synchronization threshold. Smoke-test and recording CLI paths return a failure status when the strict Gate 2 QA does not pass, while keeping the captured episode for diagnosis. The root manifest now stores a schema-versioned episode index, aggregate episode/step counts, a dataset-wide Gate 2 boolean, and a conservative maximum of per-episode P95 values; writes use a temporary file plus atomic replace. This prevents future appends from silently hiding earlier episodes, including when upgrading a legacy single-session manifest.
+
+The synthetic recorder smoke check on Python 3.14 passed its strict QA: `pass_rate=1.00`, capture rate 201.2 FPS, and 2.00 ms atomic and P95 sync error (6 cleaned rows). This validates recorder plumbing only; it is not live Windows capture evidence. The real corpus still fails the strict `<5 ms` Gate 2 and must be re-recorded with the corrected settings before scaling or training.
+
+## Roadmap Gate 2 admission aligned with Stage 2 and Gate 3
+
+A final cross-check found that Kaggle's LeRobot ingestion and the Gate 3
+trajectory coverage audit still admitted episodes at the generic 25 ms
+freshness budget. This contradicted the roadmap's strict `<5 ms` P95 Gate 2 for
+Golden human episodes. Both admission paths now require the explicit
+`sync_within_5ms` result in addition to the other QA checks; exactly 5.0 ms is
+rejected. The generic 25 ms freshness figure remains a diagnostic and does not
+qualify a Golden episode. Regression coverage verifies an 8 ms episode is
+quarantined even though it was within the old 25 ms threshold. Current local
+recordings remain ineligible: the audited corpus had 0/55 episodes under the
+strict gate, so fresh qualifying Windows demonstrations are still required.
+
+## Synthetic Gate 2 runner scope correction
+
+The existing `run_phase2_gate2()` harness generated synthetic episodes and
+measured 256x256 CPU loading, but exposed that result as `gate2_passed`. That
+was broader than its evidence and could falsely close the roadmap gate. The
+report now keeps `synthetic_diagnostic_passed` separate and always leaves the
+roadmap Gate 2 open from this synthetic-only path; it explicitly records the
+missing real Golden audit, recorder CPU overhead measurement, and target-GPU
+1080p compressed-shard throughput. The loader telemetry now names its CPU
+execution and 256x256 resolution. Regression coverage asserts that synthetic
+plumbing can pass while the actual roadmap gate remains open.
+
+Live recording sessions now measure process CPU time over the capture interval
+and normalize it by the host's logical processor count (`process_cpu_s /
+wall_s / logical_cpu_count * 100`). The metric is saved in every session's
+return value and recording manifest. `--record` now fails episode admission if
+sync is not strictly below 5 ms, CPU overhead is not finite, or normalized
+recorder CPU is at least 2%. Synthetic smoke prints the CPU estimate only; it
+does not assert the real Windows CPU budget. This adds episode-level telemetry,
+not proof of the full Gate 2 corpus or target-GPU decode requirements.
+
+Recorder CPU telemetry was refined after the synthetic smoke run stopped after
+about 30 ms: it reports the measurement window and marks windows under five
+seconds unreliable. The `<2%` CPU budget remains open until a sustained live
+Windows capture benchmark is measured; short single-episode values are
+informational and do not decide dataset admission.
+
+## Sustained synthetic recorder and backend-selection audit
+
+Ran no-file, 6-second recorder sessions with the synthetic backend to validate
+CPU telemetry over a reliable-length window. At a 240 Hz target, two runs
+reported 9.32% / 9.38% total logical CPU capacity and 5.40 ms / 7.51 ms sync
+P95; a 500 Hz run reported 9.39% CPU and 9.53 ms sync P95. All missed the strict
+limits. These numbers measure the synthetic adapter only; its RGB generation
+and JPEG path are not WGC/DXGI/MSS, so they do not establish live Windows
+performance. Raising polling from 240 to 500 Hz did not improve this synthetic
+result; keep the setting provisional pending a sustained real-backend capture
+benchmark.
+
+Backend review found that `select_capture_backend()` already opened native
+adapters, then `ZeroLagWindowsRecorder` opened them a second time for `auto`.
+That duplicate open is removed. Also, `auto` could silently return the
+synthetic adapter when all native backends failed, allowing a live recording
+command to save synthetic frames under a desktop-task label. `--record` now
+fails before capture in that case; synthetic capture remains available when
+explicitly requested for diagnostics. Regression checks cover one native open
+and fail-closed auto fallback. Recorder suite: **23 passed**; compile and diff
+checks pass.
+
+## Gate 3 evaluation provenance hardening
+
+`avcs/train/overfit_check.py` now records the evaluated QA-eligible episode IDs,
+the checkpoint SHA-256, and any embedded run ID/epoch/step/commit metadata. A
+checkpoint filename is never treated as evidence that it belongs to the latest
+training run: if its payload has no run identifier, the report says
+`unspecified_run`. Held-out validation is marked passed only for an actually
+loaded checkpoint evaluated without optimizer training, with non-empty recorded
+checkpoint training episode IDs and zero overlap with the evaluated episode
+IDs. Missing IDs, overlap, training on the evaluation data, or a checkpoint
+that was not loaded produces explicit blockers. Overfit/memorization metrics
+remain labeled separately; this provenance status does not relabel an overfit
+run as held-out validation.
+
+Regression coverage verifies both sides: a synthetic checkpoint trained on a
+distinct episode is hash-pinned and eligible as a held-out *diagnostic*, while
+same-episode overfit and dry-run initialization cannot claim held-out status.
+This does not establish Step 4 model performance or validate the artifact from
+the latest Kaggle run; that checkpoint still requires verified artifact
+retrieval and matching hash/run metadata before it can be called the latest.
+
+## Cross-gate audit fixes (2026-12-03)
+
+An independent review found the trainer writes `windows_episode_split_disjoint`
+while the Gate 3 checker previously recognized only `windows_split_disjoint`.
+The checker now accepts the trainer's emitted key and records the claim, while
+still requiring non-empty train/validation IDs with no overlap and exact
+evaluation coverage of the declared validation episodes. Checkpoint-backed
+inference evaluation now ensures the capped sample set covers every eligible
+episode, and fails clearly if `max_samples` cannot do so.
+
+The capture-only CLI now fails if a sequence-aware backend returns samples but
+no fresh frame sequences. Repeated recorder-session manifests now store
+episode-level entries without recursively copying earlier `episode_records`.
+
+Full Phase 1 evaluation is also fail-closed when genuine benchmark assets are
+missing: only explicit `--smoke` mode may use synthetic fixtures. The local
+ScreenSpot-Pro and OSWorld-Verified assets/VM remain absent, so Gate 1 remains
+open. The OSWorld runner still uses its deterministic mock environment; a real
+VM adapter and official task verifier must be connected even after assets are
+provided. Regression evidence for these corrections: 46 Phase 2/3 tests passed;
+the added evaluation-coverage tests passed (2/2), and the full Gate 1 preflight
+plus explicit smoke tests passed (2/2).

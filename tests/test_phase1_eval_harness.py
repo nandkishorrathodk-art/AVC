@@ -23,6 +23,35 @@ from avcs.eval import (
 )
 from avcs.models import LocalVAMClient
 from avcs.runtime.agent import AceAgent
+from avcs.eval.phase1_gate import _FastVLAClientAdapter
+
+
+def test_fast_vla_checkpoint_adapter_forwards_rgb_and_canvas_contract():
+    class FakeEngine:
+        def __init__(self):
+            self.kwargs = None
+
+        def act(self, **kwargs):
+            self.kwargs = kwargs
+            return {"action": "left_click", "coordinate": [12, 34], "authorized": True}
+
+    engine = FakeEngine()
+    frame = Image.new("RGB", (1280, 800))
+    result = _FastVLAClientAdapter(engine).act(
+        frame=frame,
+        instruction="click the target",
+        width=1280,
+        height=800,
+        session_id="ignored-by-single-sample-eval",
+    )
+
+    assert result["coordinate"] == [12, 34]
+    assert engine.kwargs == {
+        "image": frame,
+        "instruction": "click the target",
+        "canvas_w": 1280,
+        "canvas_h": 800,
+    }
 
 
 def _offline_agent() -> AceAgent:
@@ -121,9 +150,30 @@ def test_osworld_pure_rgb_contract_and_30_task_smoke(tmp_path: Path):
 def test_phase1_gate_runner_outputs_leaderboard(tmp_path: Path):
     out_file = tmp_path / "leaderboard.json"
     leaderboard = run_phase1_gate(output_path=str(out_file), smoke=True)
-    assert leaderboard["gate1_passed"] is True
+    assert leaderboard["gate1_passed"] is False
+    assert leaderboard["harness_smoke_passed"] is True
+    assert leaderboard["smoke"] is True
+    assert leaderboard["evaluation_model"]["mode"] == "offline_mock"
+    assert leaderboard["evaluation_model"]["trained_vla_checkpoint_loaded"] is False
+    assert "CI smoke mode does not satisfy the full Phase 1 benchmark gate" in leaderboard["gate1_blockers"]
     assert out_file.exists()
     loaded = json.loads(out_file.read_text(encoding="utf-8"))
     assert loaded["checks"]["protocol_roundtrip"]["primitives_verified"] == 10
     assert loaded["measured_local"]["osworld_verified_smoke"]["task_count"] == 30
     assert len(loaded["published_literature_baselines"]) >= 5
+
+
+def test_full_gate_refuses_missing_real_benchmark_assets(tmp_path: Path):
+    config = tmp_path / "missing_assets.yaml"
+    config.write_text(
+        "benchmarks:\n"
+        "  showdown_clicks:\n"
+        f"    data_path: '{tmp_path / 'missing.csv'}'\n"
+        "  screenspot_pro:\n"
+        f"    data_dir: '{tmp_path / 'missing_screenspot'}'\n"
+        "  osworld_verified:\n"
+        f"    manifest_dir: '{tmp_path / 'missing_osworld'}'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="genuine benchmark assets"):
+        run_phase1_gate(config_path=str(config), smoke=False, output_path=str(tmp_path / "out.json"))

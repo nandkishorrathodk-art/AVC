@@ -1,18 +1,37 @@
 # Phase 2 recorder and dataset quality
 
-## 60 Hz Calibrated Sync & Static-Screen Freshness Gate
+## Roadmap Gate 2: strict synchronization for Golden episodes
 
-Real Windows 60 Hz display capture (`Windows.Graphics.Capture`) delivers compositor frames at `16.67 ms` intervals when animating and suppresses redundant callbacks (`on_frame_arrived`) when the screen is static. An impossible `5 ms` P95 gate rejected every healthy 60 Hz capture (`17.86 ms` active P95 at 56 FPS; `418.77 ms` on static screens).
+Real Windows 60 Hz display capture (`Windows.Graphics.Capture`) delivers compositor frames at `16.67 ms` intervals when animating and suppresses redundant callbacks (`on_frame_arrived`) when the screen is static. Earlier capture-path measurements exceeded the strict 5 ms target (`17.86 ms` active P95 at 56 FPS; `418.77 ms` on static screens); these are evidence those tested paths failed the target, not grounds to waive it.
 
-The Phase 2 gate enforces two separate invariants:
+The roadmap's Gate 2 acceptance requirement is **P95 frame-to-event sync below
+5 ms** for Golden human demonstrations. The 25 ms freshness budget below is a
+separate operational diagnostic; passing it does not qualify an episode for
+the roadmap Gate 2, Stage 2 Windows training, or Gate 3 overfit checks.
+
+The recorder and production-data admission enforce two separate invariants:
 
 1. **Strict Pre-Action Causality (Zero Tolerance):** `frame_present_ns <= action_event_ns - 2 ms`. A post-action frame can never bind to a prior action.
-2. **Observation Freshness Budget (`<= 25.0 ms` P95, nearest-rank):**
+2. **Strict Golden Episode Sync (`< 5.0 ms` P95, nearest-rank) and recorder cost:**
+   - Recorder final QA, Kaggle LeRobot Windows ingestion, and Gate 3 coverage
+     audit require `sync_within_5ms`; exactly 5.0 ms does not pass.
+   - Recorder sessions report process CPU time normalized by total logical CPU
+     capacity. Samples shorter than 5 seconds are marked unreliable; a single
+     episode does not close the `<2%` recorder-overhead gate. Use a sustained
+     live Windows capture benchmark for that gate. Synthetic smoke is not CPU
+     overhead evidence.
+   - A failed recording remains saved for diagnosis but must be re-recorded
+     before it can be admitted as a Golden trajectory or used for Stage 2.
+3. **Operational Observation Freshness Budget (`<= 25.0 ms` P95):**
    - When WGC polls detect an unchanged `frame_seq`, duplicate pixel frames are still skipped, and the latest stored frame's `last_verified_ns` (`frame_verified_ns`) advances to `poll_ns` (clamped to `<= action_event_ns - 2 ms`).
    - Staleness is measured against `frame_verified_ns` (while raw pixel age `action_event_ns - frame_present_ns` is tracked separately as `frame_age_p95_ms`).
-   - `25.0 ms` P95 covers one 60 Hz frame interval (`16.67 ms`) + `2 ms` causality margin + OS scheduler jitter.
+   - `25.0 ms` P95 is useful for live freshness diagnostics and generic imported
+     data triage. It does not waive the stricter Golden episode gate.
 
-LeRobot training ingestion re-runs `QADoctor.validate_episode(..., max_p95_sync_error_ms=25.0)` and quarantines episodes that fail strict causality or exceed `25.0 ms` P95 staleness (`sync_filtered_episode_count`). Historical manifests are never trusted directly.
+LeRobot Stage 2 ingestion and Gate 3 coverage re-run `QADoctor` against the
+strict `<5 ms` threshold and quarantine episodes that fail strict causality or
+freshness. Historical manifests are never trusted directly. Other generic
+diagnostics may still report the separate 25 ms freshness budget.
 
 Recorder manifests and the Phase 2 Gate 2 report compute nearest-rank P95 percentiles, reporting `atomic_p95_sync_ms`, `all_p95_sync_ms`, and `frame_age_p95_ms`. Five synthetic smoke runs measured QA P95 at `2.000009 ms` (atomic `2.0 ms`) and preserved the exact typed string `hi` in LeRobot v3 Parquet+MP4.
 
@@ -22,6 +41,9 @@ Recorder manifests and the Phase 2 Gate 2 report compute nearest-rank P95 percen
   4.558 ms; 5,000 frames decoded at 5,790.9 frames/s in the refreshed run.
   This verifies the synthetic data/loader gate only; it is not human-demo
   quality or VLA overfit evidence.
+  The current runner uses 256x256 tensors and CPU loading; its old
+  `gate2_passed` result was therefore renamed to `synthetic_diagnostic_passed`
+  and cannot close the real-human / target-GPU roadmap Gate 2.
 - Existing `runs/recordings/demo_01..demo_29`: 0/29 episodes pass strict
   5 ms validation when recomputed from their saved Parquet steps. Their prior
   manifests are not sufficient to admit them into training. Per-episode data is
@@ -46,6 +68,72 @@ Recorder manifests and the Phase 2 Gate 2 report compute nearest-rank P95 percen
   counted duplicate polling iterations and is not a valid capture-rate result.
 - A real recording session still needs capture-backend timing and visual QA.
   The smoke results do not certify Windows.Graphics.Capture or the old demos.
+
+The canonical `benchmarks/results/phase2_gate2_report.json` was regenerated
+on 2026-12-03 because its previous copy still contained the stale
+`gate2_passed: true` field. The refreshed report records 500/500 synthetic
+episodes and a 5,086.1 FPS 256x256 CPU loader diagnostic, with
+`synthetic_diagnostic_passed: true` and `gate2_passed: false`.
+
+### Native capture-only measurement
+
+`python -m avcs.data.native_recorder --capture-benchmark --backend auto
+--benchmark-duration 30 --fps 240` measures a sustained Windows capture path
+without registering input listeners, generating actions, or writing demo
+shards. It reports backend identity, poll/sample rate, sequence-verified fresh
+frame rate when the backend exposes a frame sequence, capture errors, and
+normalized process CPU overhead. A backend without sequence IDs reports its
+sample rate while leaving fresh-frame rate unavailable; it cannot claim fresh
+display FPS. Sequence-aware backends must return integer, monotonically
+increasing IDs to count a fresh frame; duplicate IDs count as repeated polls,
+and invalid/regressing IDs are reported and fail the CLI benchmark. The command
+refuses a synthetic backend and fails for a short or errored capture run.
+
+This measurement deliberately reports `event_sync_measured: false`: without
+recorded human input events it cannot certify frame-to-action synchronization
+or the `<5 ms` Golden episode requirement. It is a necessary live-capture/CPU
+diagnostic, not a substitute for a strict-synced episode dataset.
+
+Live Windows capture-only run (2026-12-03): 6.01 s on WGC at a requested 240
+polls/s produced 467 polls/samples (77.70/s), 159 unique WGC frame sequences
+(26.45 fresh FPS), and 308 duplicate polls. The desktop was not deliberately
+animated, so this is an idle-state sample, not the backend's maximum rate under
+continuous screen change. Process CPU overhead was 5.5891%
+of 10 logical CPUs over a reliable 6.01 s window, so it fails the `<2%` target.
+There were no capture errors, no input events, and no dataset writes. Event sync
+was not measured. Canonical report: `runs/phase2_native_capture_6s_20261203.json`;
+raw CLI output: `runs/phase2_native_capture_6s_20261203.jsonl`.
+
+Follow-up after monotonic-sequence validation (2026-12-03): 6.0015 s on WGC
+produced 566 samples (94.31/s), 223 unique frames (37.157/s), 343 repeated
+polls, and zero invalid sequences or capture errors. Normalized process CPU
+overhead was 5.9621% across 10 logical CPUs. A later 6.0041 s sample recorded
+548 samples (91.27/s), 247 unique frames (41.14/s), 301 duplicate polls, and
+8.1455% normalized process CPU. Both are idle-screen measurements; event sync
+was not measured, and no input was sent or dataset written. The latter confirms
+the prior synchronization change did not demonstrate a CPU improvement; both
+samples miss the `<2%` CPU target.
+
+### WGC notification wait improvement (2026-12-03)
+
+The WGC adapter now waits on a condition variable tied to the frame sequence.
+The previous `Event.wait(); Event.clear()` ordering could erase a callback
+notification delivered between the return from `wait()` and `clear()`, forcing
+the capture loop to wait for its next timeout despite a newer frame already
+being available. The condition predicate (`frame_seq > last_grabbed_seq`)
+avoids lost wakeups and returns the latest RGB frame with its original callback
+timestamp. The recorder and capture-only diagnostic now wait at least 20 ms
+between static WGC freshness checks (50 Hz), while new callbacks still wake
+the condition wait immediately. This targets the separate 25 ms freshness
+diagnostic and lowers unnecessary polling compared with the requested 240 Hz
+loop. The first run after changing only the recorder loop still used the
+diagnostic's old 240 Hz schedule; its 5.7511% CPU result is not evidence for
+this full change. After updating both paths, a 6.0065 s WGC run at requested
+240 Hz reported 251 samples (41.79/s), 161 fresh frames (26.80 FPS), 90
+duplicates, 0 invalid sequences/errors, and 6.6854% normalized CPU across 10
+logical CPUs. This idle desktop sample still misses `<2%`; event sync was not
+measured. A synthetic diagnostic smoke run after the change reports strict sync
+P95 2.000009 ms, but it does not certify Windows WGC. No Gate 2 pass is claimed.
 
 Do not scale Stage 2 training from the archived demos until clean new Windows
 episodes pass the strict gate and visual audit. No Kaggle GPU training has been

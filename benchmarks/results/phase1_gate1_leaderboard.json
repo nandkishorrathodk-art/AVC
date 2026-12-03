@@ -1,7 +1,7 @@
 {
   "phase": "phase1_gate1",
   "timestamp_utc": "2026-11-26T10:45:12Z",
-  "gate1_passed": true,
+  "gate1_passed": false,
   "config_path": "configs/phase1_eval.yaml",
   "observation_contract": {
     "observation_type": "screenshot",
@@ -194,5 +194,20 @@
       "latency_ms": null,
       "source": "published_vendor_report"
     }
-  ]
+  ],
+  "harness_smoke_passed": true,
+  "accuracy_gate_passed": false,
+  "evaluation_model": {
+    "backend": "LocalVAMClient",
+    "mode": "offline_mock",
+    "trained_vla_checkpoint_loaded": false,
+    "scope": "harness-only; not a VLA performance evaluation"
+  },
+  "gate1_blockers": [
+    "Showdown-Clicks recorded accuracy is 0.0%;",
+    "ScreenSpot-Pro source is cleanroom_synthetic, not the real benchmark split.",
+    "OSWorld-Verified source is cleanroom_synthetic_smoke, not real verified task runs.",
+    "No trained local VLA checkpoint was loaded for this evaluation."
+  ],
+  "artifact_note": "Corrected 2026-12-03: the previous gate1_passed=true contradicted the recorded metrics and source metadata. Measurements are preserved as historical diagnostics; smoke success does not close Gate 1."
 }

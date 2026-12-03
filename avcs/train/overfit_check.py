@@ -9,6 +9,7 @@ without hidden normalization, frame-index, or coordinate bugs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections import Counter
 import json
 import math
@@ -16,6 +17,15 @@ from pathlib import Path
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+
+def _sha256_file(path: Union[str, Path]) -> str:
+    """Hash a checkpoint without loading its full contents into memory."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 import numpy as np
 import torch
@@ -46,6 +56,7 @@ def audit_recorded_coverage(
     counts: Counter[str] = Counter()
     qa_passed = 0
     per_dir_summary: List[Dict[str, Any]] = []
+    episode_sources: Dict[str, str] = {}
 
     for p_raw in dataset_paths:
         p = Path(p_raw)
@@ -64,17 +75,30 @@ def audit_recorded_coverage(
             for ep in loaded:
                 if not ep:
                     continue
+                episode_id = str(ep[0].episode_id or "").strip()
+                if not episode_id:
+                    raise RuntimeError(f"Fail-closed Gate 3: episode has no stable episode_id in {root}")
+                if episode_id in episode_sources:
+                    raise RuntimeError(
+                        "Fail-closed Gate 3: duplicate episode_id makes provenance ambiguous: "
+                        f"{episode_id!r} in {episode_sources[episode_id]} and {root}"
+                    )
+                episode_sources[episode_id] = str(root)
                 if min_dpi_scale is not None and float(ep[0].dpi_scale) < float(min_dpi_scale):
                     continue
-                qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=25.0)
-                if not qa["valid"]:
+                qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=5.0)
+                if not qa["valid"] or not qa.get("sync_within_5ms", False):
                     per_dir_summary.append({
                         "source": str(root),
                         "episode_id": ep[0].episode_id,
                         "steps": len(ep),
                         "dpi_scale": float(ep[0].dpi_scale),
                         "qa_valid": False,
-                        "qa_errors": list(qa.get("errors", [])),
+                        "qa_errors": list(qa.get("errors", [])) + (
+                            [] if qa.get("sync_within_5ms", False) else [
+                                f"P95 sync {qa.get('p95_sync_error_ms', float('inf')):.3f}ms must be <5ms"
+                            ]
+                        ),
                         "actions": {},
                         "included_in_gate3": False,
                     })
@@ -115,6 +139,7 @@ def _extract_training_samples(
     balance_classes: bool = True,
     preserve_aspect: bool = False,
     sequential_order: bool = False,
+    require_episode_coverage: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts stratified pure-RGB training samples across all present primitives."""
     import io
@@ -202,6 +227,27 @@ def _extract_training_samples(
 
     if not balance_classes:
         out: List[Dict[str, Any]] = []
+        covered_episode_ids: set[str] = set()
+        if require_episode_coverage:
+            eligible_episode_pairs: List[Tuple[LeRobotV3TrajectoryEpisode, int]] = []
+            for ep in episodes:
+                prev_act = len(ACTION_VOCAB_10)
+                candidates: List[Tuple[LeRobotV3TrajectoryEpisode, int]] = []
+                for step in ep:
+                    if step.action_kind in (0, 1, 2, 4, 5, 6, 7, 9):
+                        candidates.append((step, prev_act))
+                    prev_act = int(step.action_kind) if 0 <= int(step.action_kind) < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
+                if not candidates and ep:
+                    candidates = [(step, len(ACTION_VOCAB_10)) for step in ep[:4]]
+                if candidates:
+                    eligible_episode_pairs.append(candidates[0])
+            if len(eligible_episode_pairs) > max_samples:
+                raise ValueError(
+                    f"max_samples={max_samples} cannot cover all {len(eligible_episode_pairs)} evaluation episodes"
+                )
+            for step, previous_action in eligible_episode_pairs:
+                out.append(_pack_step(step, previous_action))
+                covered_episode_ids.add(str(step.episode_id))
         for ep in episodes:
             chosen_pairs: List[Tuple[LeRobotV3TrajectoryEpisode, int]] = []
             prev_act = len(ACTION_VOCAB_10)
@@ -215,9 +261,12 @@ def _extract_training_samples(
                     chosen_pairs.append((s, p_a))
                     p_a = int(s.action_kind)
             for s, prev_act in chosen_pairs:
+                if str(s.episode_id) in covered_episode_ids and require_episode_coverage:
+                    continue
                 if len(out) >= max_samples:
                     break
                 out.append(_pack_step(s, prev_act))
+                covered_episode_ids.add(str(s.episode_id))
             if len(out) >= max_samples:
                 break
         return out
@@ -260,6 +309,39 @@ def _extract_training_samples(
                 break
         if not progressed:
             break
+
+    if require_episode_coverage:
+        counts_by_episode: Dict[str, int] = {}
+        for step, _ in selected:
+            episode_id = str(step.episode_id)
+            counts_by_episode[episode_id] = counts_by_episode.get(episode_id, 0) + 1
+        episode_candidates: Dict[str, Tuple[LeRobotV3TrajectoryEpisode, int]] = {}
+        for step, previous_action in annotated_steps:
+            if int(step.action_kind) in (0, 1, 2, 4, 5, 6, 7, 9):
+                episode_candidates.setdefault(str(step.episode_id), (step, previous_action))
+        if len(episode_candidates) > max_samples:
+            raise ValueError(
+                f"max_samples={max_samples} cannot cover all {len(episode_candidates)} evaluation episodes"
+            )
+        for episode_id, candidate in episode_candidates.items():
+            if counts_by_episode.get(episode_id, 0):
+                continue
+            replace_at = next(
+                (i for i in range(len(selected) - 1, -1, -1)
+                 if counts_by_episode.get(str(selected[i][0].episode_id), 0) > 1),
+                None,
+            )
+            if len(selected) < max_samples:
+                selected.append(candidate)
+            elif replace_at is not None:
+                removed_id = str(selected[replace_at][0].episode_id)
+                counts_by_episode[removed_id] -= 1
+                selected[replace_at] = candidate
+            else:
+                raise ValueError(
+                    f"max_samples={max_samples} cannot preserve balanced actions and cover all evaluation episodes"
+                )
+            counts_by_episode[episode_id] = 1
 
     if sequential_order:
         selected.sort(key=lambda pair: (str(pair[0].episode_id), int(pair[0].step_index)))
@@ -374,26 +456,53 @@ def run_phase3_overfit_check(
     checkpoint_loaded = False
     loaded_dry_run_checkpoint = False
     checkpoint_training_episode_ids: List[str] = []
+    checkpoint_validation_episode_ids: List[str] = []
+    checkpoint_metadata: Dict[str, Any] = {}
+    checkpoint_sha256: Optional[str] = None
+    if checkpoint_path and not Path(checkpoint_path).is_file():
+        raise FileNotFoundError(f"Requested Phase 3 checkpoint does not exist: {checkpoint_path}")
     if checkpoint_path and Path(checkpoint_path).is_file():
+        checkpoint_sha256 = _sha256_file(checkpoint_path)
         try:
             raw_meta = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-            if isinstance(raw_meta, dict):
-                sd_keys = raw_meta.get("model_state_dict", raw_meta)
-                raw_episode_ids = raw_meta.get("windows_train_episode_ids") or raw_meta.get("training_episode_ids") or []
-                if isinstance(raw_episode_ids, (list, tuple, set)):
-                    checkpoint_training_episode_ids = sorted({str(value) for value in raw_episode_ids if str(value)})
-                ckpt_rolling_kv = bool(
-                    raw_meta.get("rolling_kv_enabled")
-                    or (isinstance(sd_keys, dict) and any(str(k).startswith("rolling_memory.") for k in sd_keys))
+            if not isinstance(raw_meta, dict):
+                raise ValueError("checkpoint payload must be a metadata dictionary")
+            checkpoint_metadata = {
+                key: raw_meta.get(key)
+                for key in (
+                    "run_id", "training_run_id", "epoch", "global_step", "created_at", "git_commit",
+                    "windows_split_disjoint", "windows_episode_split_disjoint",
+                    "windows_train_episode_ids", "windows_val_episode_ids",
                 )
-                ckpt_flow_drag = bool(
-                    raw_meta.get("flow_drag_trained")
-                    or (isinstance(sd_keys, dict) and any(str(k).startswith("drag_expert.") for k in sd_keys))
-                )
-                ckpt_scroll = bool(raw_meta.get("scroll_head_trained"))
-                ckpt_key_payload = bool(raw_meta.get("key_payload_trained"))
-        except Exception:
-            pass
+                if raw_meta.get(key) is not None
+            }
+            sd_keys = raw_meta.get("model_state_dict", raw_meta)
+            raw_episode_ids = raw_meta.get("windows_train_episode_ids") or raw_meta.get("training_episode_ids") or []
+            raw_val_ids = raw_meta.get("windows_val_episode_ids") or raw_meta.get("validation_episode_ids") or []
+            for split_name, raw_ids in (("training", raw_episode_ids), ("validation", raw_val_ids)):
+                if not isinstance(raw_ids, (list, tuple)):
+                    raise ValueError(f"checkpoint {split_name} episode IDs must be an explicit list")
+                normalized_ids = [str(value).strip() for value in raw_ids]
+                if any(not value or value == "None" for value in normalized_ids):
+                    raise ValueError(f"checkpoint {split_name} episode IDs contain an empty value")
+                if len(normalized_ids) != len(set(normalized_ids)):
+                    raise ValueError(f"checkpoint {split_name} episode IDs contain duplicates")
+            checkpoint_training_episode_ids = sorted(str(value).strip() for value in raw_episode_ids)
+            checkpoint_validation_episode_ids = sorted(str(value).strip() for value in raw_val_ids)
+            ckpt_rolling_kv = bool(
+                raw_meta.get("rolling_kv_enabled")
+                or (isinstance(sd_keys, dict) and any(str(k).startswith("rolling_memory.") for k in sd_keys))
+            )
+            ckpt_flow_drag = bool(
+                raw_meta.get("flow_drag_trained")
+                or (isinstance(sd_keys, dict) and any(str(k).startswith("drag_expert.") for k in sd_keys))
+            )
+            ckpt_scroll = bool(raw_meta.get("scroll_head_trained"))
+            ckpt_key_payload = bool(raw_meta.get("key_payload_trained"))
+        except Exception as exc:
+            raise ValueError(
+                f"Could not verify requested checkpoint metadata: {checkpoint_path}: {exc}"
+            ) from exc
 
     samples = _extract_training_samples(
         episodes,
@@ -403,6 +512,7 @@ def run_phase3_overfit_check(
         balance_classes=class_balanced,
         preserve_aspect=use_preserve_aspect,
         sequential_order=ckpt_rolling_kv,
+        require_episode_coverage=bool(checkpoint_loaded and int(steps) == 0),
     )
     if not samples:
         raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
@@ -438,6 +548,11 @@ def run_phase3_overfit_check(
                     checkpoint_training_episode_ids = sorted({str(value) for value in restored_episode_ids if str(value)})
                 checkpoint_loaded = True
                 loaded_dry_run_checkpoint = True
+            else:
+                raise ValueError(
+                    "Requested checkpoint was not loaded: dry-run evaluation only accepts a matching "
+                    "diagnostic checkpoint (dry_run=true and matching model_backend)."
+                )
     elif use_dry:
         model = QwenGUIActorModel(
             dry_run=True,
@@ -455,6 +570,9 @@ def run_phase3_overfit_check(
         if checkpoint_path:
             load_checkpoint_into_model(model, checkpoint_path)
             checkpoint_loaded = True
+
+    if checkpoint_path and not checkpoint_loaded:
+        raise ValueError(f"Requested checkpoint was not loaded by backend={model_backend!r} dry_run={use_dry}.")
 
     model.to(device)
     model.train()
@@ -792,6 +910,57 @@ def run_phase3_overfit_check(
         evaluation_independence = "dry_run_initialization_inference_only"
         metric_scope = "inference_only_not_overfit"
 
+    checkpoint_train_validation_overlap = sorted(
+        set(checkpoint_training_episode_ids) & set(checkpoint_validation_episode_ids)
+    )
+    declared_split_disjoint = bool(
+        checkpoint_training_episode_ids
+        and checkpoint_validation_episode_ids
+        and not checkpoint_train_validation_overlap
+        and (
+            checkpoint_metadata.get("windows_split_disjoint") is True
+            or checkpoint_metadata.get("windows_episode_split_disjoint") is True
+        )
+    )
+    held_out_validation_passed = bool(
+        checkpoint_loaded
+        and not training_performed
+        and bool(report_training_episode_ids)
+        and not episode_overlap
+        and declared_split_disjoint
+        and bool(evaluated_episode_ids)
+        and set(evaluated_episode_ids) == set(checkpoint_validation_episode_ids)
+    )
+    checkpoint_file = Path(checkpoint_path) if checkpoint_path else None
+    checkpoint_hash_after_eval = _sha256_file(checkpoint_file) if checkpoint_file and checkpoint_file.is_file() else None
+    if checkpoint_sha256 is not None and checkpoint_hash_after_eval != checkpoint_sha256:
+        raise RuntimeError("Checkpoint contents changed during evaluation; refusing to emit provenance report.")
+    checkpoint_provenance = {
+        "path": str(checkpoint_file.resolve()) if checkpoint_file else None,
+        "sha256": checkpoint_sha256,
+        "loaded": bool(checkpoint_loaded),
+        "run_metadata": checkpoint_metadata,
+        "freshness_status": "unverified",
+        "latest_status": "not_asserted",
+        # A directory or filename containing "latest" is a mutable alias, not run provenance.
+        "run_label": str(checkpoint_metadata.get("run_id") or checkpoint_metadata.get("training_run_id") or "unspecified_run"),
+    }
+    split_provenance = {
+        "split_name": "checkpoint_recorded_windows_train_vs_evaluation_episodes",
+        "checkpoint_training_episode_ids": checkpoint_training_episode_ids,
+        "checkpoint_validation_episode_ids": checkpoint_validation_episode_ids,
+        "checkpoint_train_validation_overlap": checkpoint_train_validation_overlap,
+        "checkpoint_split_disjoint": declared_split_disjoint,
+        "evaluation_episode_ids": evaluated_episode_ids,
+        "evaluation_train_overlap": episode_overlap,
+        "evaluation_validation_overlap": sorted(set(evaluated_episode_ids) & set(checkpoint_validation_episode_ids)),
+        "held_out_from_checkpoint_training": bool(checkpoint_loaded and checkpoint_training_episode_ids and not episode_overlap),
+        "checkpoint_split_claim": checkpoint_metadata.get(
+            "windows_split_disjoint", checkpoint_metadata.get("windows_episode_split_disjoint")
+        ),
+        "held_out_validation_verified": held_out_validation_passed,
+    }
+
     sampled_action_counts = {
         ACTION_VOCAB_10[k]: int(v) for k, v in sorted(sampled_counts.items()) if 0 <= k < len(ACTION_VOCAB_10)
     }
@@ -916,6 +1085,8 @@ def run_phase3_overfit_check(
         "model_backend": model_backend,
         "dry_run": use_dry,
         "checkpoint": checkpoint_path,
+        "checkpoint_provenance": checkpoint_provenance,
+        "split_provenance": split_provenance,
         "checkpoint_loaded": checkpoint_loaded,
         "seed": int(seed) if seed is not None else None,
         "saved_model_path": None,
@@ -929,6 +1100,7 @@ def run_phase3_overfit_check(
         "flow_drag_enabled": bool(ckpt_flow_drag),
         "micro_batch_size": mb,
         "episode_count": coverage["episode_count"],
+        "qa_eligible_episode_ids": sorted({str(ep[0].episode_id) for ep in episodes if ep}),
         "qa_passed_episodes": coverage["qa_passed_episodes"],
         "action_counts": coverage["action_counts"],
         "sampled_action_counts": sampled_action_counts,
@@ -940,6 +1112,21 @@ def run_phase3_overfit_check(
         "evaluation_episode_ids": evaluated_episode_ids,
         "train_eval_episode_overlap": episode_overlap,
         "evaluation_independence": evaluation_independence,
+        "held_out_validation_passed": held_out_validation_passed,
+        "held_out_validation_blockers": [
+            reason for condition, reason in (
+                (not checkpoint_loaded, "checkpoint_not_loaded"),
+                (training_performed, "evaluation_dataset_also_used_for_training"),
+                (not bool(report_training_episode_ids), "checkpoint_training_episode_ids_missing"),
+                (bool(episode_overlap), "training_evaluation_episode_overlap"),
+                (not declared_split_disjoint, "checkpoint_train_validation_split_not_verified_disjoint"),
+                (
+                    not bool(evaluated_episode_ids)
+                    or set(evaluated_episode_ids) != set(checkpoint_validation_episode_ids),
+                    "evaluation_episodes_not_in_checkpoint_validation_split",
+                ),
+            ) if condition
+        ],
         "metric_scope": metric_scope,
         "spatial_bbox_samples": spatial_samples,
         "spatial_supervision_samples": int(spatial_loss_mask_all.sum().item()),

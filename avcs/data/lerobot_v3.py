@@ -1758,7 +1758,7 @@ def run_phase2_gate2(
         and QADoctor.patch_lerobot_3080(105, 100, 10) == 5
     )
 
-    gate_passed = bool(
+    synthetic_diagnostic_passed = bool(
         audit["pass_rate"] == 1.0
         and audit["p95_sync_error_ms"] < 5.0
         and frames_per_sec > 120.0
@@ -1768,7 +1768,16 @@ def run_phase2_gate2(
 
     report = {
         "phase": "phase2_gate2",
-        "gate2_passed": gate_passed,
+        # This runner creates synthetic episodes and times 256x256 CPU tensor
+        # loading. It cannot certify the roadmap's real-human-demo, recorder
+        # CPU-overhead, or target-GPU 1080p decode requirements.
+        "gate2_passed": False,
+        "synthetic_diagnostic_passed": synthetic_diagnostic_passed,
+        "gate2_blockers": [
+            "500 real manually audited Golden episodes have not been verified by this synthetic runner",
+            "native recorder CPU overhead is not measured by this synthetic runner",
+            "target-GPU 1080p compressed-shard decode throughput is not measured by this 256x256 CPU benchmark",
+        ],
         "golden_diagnostic": {
             "total_episodes": audit["total_episodes"],
             "passed_episodes": audit["passed_episodes"],
@@ -1779,6 +1788,8 @@ def run_phase2_gate2(
             "decoded_frames": decoded_frames,
             "elapsed_s": round(elapsed_s, 3),
             "frames_per_sec": round(frames_per_sec, 1),
+            "device": "cpu",
+            "image_size": list(ds.target_size),
         },
         "lerobot_patches_verified": idx_patch_ok,
         "visual_audit_frames_written": [str(p) for p in sample_audit_files],
@@ -1799,7 +1810,12 @@ def main() -> None:
     args = parser.parse_args()
 
     res = run_phase2_gate2(output_path=args.output, num_episodes=args.episodes)
-    print(f"PHASE2-GATE2: {'PASS' if res['gate2_passed'] else 'FAIL'} ({res['dataloader_benchmark']['frames_per_sec']} fps) -> {args.output}")
+    print(
+        f"PHASE2-SYNTHETIC-DIAGNOSTIC: "
+        f"{'PASS' if res['synthetic_diagnostic_passed'] else 'FAIL'} "
+        f"({res['dataloader_benchmark']['frames_per_sec']} CPU fps); "
+        f"ROADMAP-GATE2=OPEN -> {args.output}"
+    )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,131 @@
+# VLA latency acceptance gate
+
+Latency is a first-class roadmap requirement alongside task accuracy. A model
+that clicks correctly but reacts too slowly does not pass the real-time desktop
+agent gate.
+
+## Target
+
+- End-to-end policy loop: **P95 below 350 ms** for a captured RGB frame through
+  model inference and action decision, excluding physical UI settling time.
+- Report warm steady-state P50 and P95, plus cold-start/compile latency
+  separately. Include device, precision, input resolution/pixel budget, action
+  path, batch size, and whether timing includes capture, preprocessing, decoding,
+  and safety checks.
+- Pair every latency result with action accuracy and pointer hit rate on the
+  same checkpoint and evaluation slice. A speed optimization passes only if it
+  preserves the declared accuracy floor.
+- Keep peak process RSS and minimum available system RAM in the report.
+
+## Current measured evidence
+
+The OpenVINO forward path now has opt-in per-stage instrumentation. Enable it
+with `FastVLAInferenceEngine.from_checkpoint(...,
+collect_stage_timings=True)`; the action result contains `stage_timings_ms` for
+RGB normalization, preprocessing, embedding input transfer/graph/output,
+visual input construction/transfer/graph/output scatter, LM input construction,
+LM input transfer/graph/output transfer, pointer/action decode, and full model
+forward. It is disabled by default so normal inference
+does not collect stage timestamps. The engine adds `engine_postprocess_ms` as
+the nonnegative remainder between total `latency_ms` and model-forward timing.
+The Showdown report records each sample's timing, visual-token count, pixel
+budget, and compiled devices. This is instrumentation only; it does not change
+inference policy or imply a latency improvement. Pair the stage report with
+end-to-end `latency_ms`, device, and accuracy for the same samples.
+
+The Showdown evaluator exposes the same opt-in path for a repeatable local
+slice, for example:
+
+```powershell
+python benchmarks/eval_qwen_showdown.py `
+  --csv-path data/showdown-clicks-dev/data.csv `
+  --cache-dir data/showdown-clicks-dev `
+  --checkpoint runs/step4_results_latest/extracted/runs/checkpoints_step4_windows/gui_actor_step6_2_best.pt `
+  --openvino-dir runs/ov_export_output --ov-device GPU `
+  --collect-stage-timings --limit 10 `
+  --output runs/showdown_stage_timing_10.json
+```
+
+Use a dedicated run with no other model/test workload when publishing latency;
+the current full accuracy run overlapped with CPU-side checks and its observed
+latency is consequently provisional.
+
+These measurements are not directly interchangeable because they use different
+checkpoints, input budgets, and benchmark slices:
+
+- OpenVINO export, 10 distinct warm real frames on the laptop Intel GPU:
+  P50 **13,333 ms**, P95 **15,500 ms**, peak RSS **5.48 GiB**. The same audit
+  used max_pixels=501,760, had a 17,869 ms cold first action, and left only
+  1.10 GiB available RAM on the 15.54 GiB laptop. It evaluated 20 Showdown
+  frames at the same 1280x800 resolution: hit **50%**, within 15 px **70%**,
+  inference P50 **12,657 ms**; mean peak probability was 0.792 and exceeded
+  0.75 on 13/20 frames. Thirty recorded Windows demo frames scored **0/30 exact
+  point hits** and **1/30 within 15 px** despite mean peak probability 0.851
+  (0.75 or higher on 21/30); that replay is diagnostic, not held-out
+  generalization. These numbers came from the older
+  `gui_actor_step6_2_best.pt` checkpoint (SHA-256 recorded in
+  `runs/ov_export_output/warm_gpu_real_frame_audit.json`), before sequential
+  class-weight and mouse-move-cap training. See
+  `runs/ov_export_output/warm_gpu_real_frame_audit.md` for protocol and
+  limitations.
+- A separate reduced visual-token budget comparison reported P50
+  **2,457 ms** and P95 **2,677 ms** at its 112-token setting. This is the best
+  reported laptop setting in that comparison, but remains about 7x above the
+  350 ms P95 target; its reduced budget must be stated when quoting it. See
+  `runs/ov_export_output/pointer_pixel_budget_comparison.json`.
+- Step 4 Showdown report: P50 **1,776 ms**, P90 **1,832 ms** for 100 samples.
+  This is another checkpoint/evaluation path and does not establish laptop
+  end-to-end real-time performance. See `docs/STEP4_RUN_AUDIT.md`.
+- Full checkpoint-backed Showdown evaluation (557 samples, Step 4 8-epoch
+  checkpoint SHA-256 `857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66`):
+  **50.81% strict (283/557)**, **61.76% within 15 px (344/557)**, latency P50
+  **13,080.5 ms**, P95 **17,104.2 ms**, mean **17,404.3 ms**, P99 **31,363.8 ms**.
+  The report identifies `engine_device=cpu` (the PyTorch host), while all three
+  OpenVINO graphs report `compiled_devices=GPU`; the graph timing probe confirms
+  the very slow graph calls dominate latency. Report:
+  `runs/phase1_showdown_step4_checkpoint_557_20261203.json`.
+- Ten-sample stage timing and process-tree RSS audit on the same checkpoint and
+  OpenVINO bundle (first sample excluded as the warm-up; 9 steady-state
+  samples): end-to-end P50 **13,352.6 ms** on the full 10-sample report; warm
+  model-forward P50 **13,322.3 ms**. Per-stage warm P50: RGB normalization
+  **2.1 ms**, preprocessing **50.3 ms**, embedding graph **8.2 ms**, visual input
+  build/transfer **39.4 ms**, visual graph **10,232.6 ms**, LM graph **2,613.6
+  ms**, pointer/action decode **287.2 ms**, engine postprocess **7.3 ms**.
+  Median visual-token count was **640** at `max_pixels=501,760`. Peak process
+  tree RSS was **5.70 GiB**. Minimum available system RAM was not sampled, so
+  this is process RSS only, not a peak-system-memory measurement. The 10-sample slice scored
+  70% strict / 80% within 15 px, too small to replace the 557-sample accuracy
+  result. Reports: `runs/phase1_showdown_stage_timing_10_20261203.json` and
+  `runs/phase1_showdown_step4_checkpoint_557_20261203.json`.
+- CPU comparison on the **same ten examples**, checkpoint, pixel budget, and
+  OpenVINO IR (CPU compiled all three graphs to CPU): accuracy stayed 7/10
+  strict / 8/10 within 15 px. End-to-end P50/P95/mean were **56,652.8 /
+  76,240.1 / 58,558.6 ms**; warm model-forward P50 was **56,433.1 ms**. CPU
+  visual graph P50 was **39,862.2 ms**, language graph **16,249.7 ms**, and
+  pointer/action decode **251.3 ms**. Peak process-tree RSS was **8.33 GiB**.
+  Relative to the GPU run's 10-sample P50 13,352.6 ms / P95 14,709.7 ms / peak
+  RSS 5.70 GiB, the CPU run was **4.24x slower at P50**, **5.18x slower at P95**,
+  and used **2.63 GiB more process RSS**. The 10-sample accuracy remains a
+  small diagnostic, not the full-set score. CPU report:
+  `runs/phase1_showdown_stage_timing_cpu_10_20261203.json`.
+
+These timings miss the roadmap's P95 <350 ms target by roughly 49x. The visual
+encoder dominates at about 10.2 s/frame, followed by the language graph at
+about 2.6 s. Token pruning remains disabled and the available checkpoint's
+accuracy is not sufficient for autonomous actuation. Do not present the 10-frame
+accuracy or speed as a Gate 1 pass.
+
+The local OpenVINO ZIP was revalidated on 2026-12-02: 3,241,517,004 bytes,
+12 archive entries, `ZipFile.testzip()` returned no CRC failure, and all 11
+file members byte-matched the extracted bundle by SHA-256. ZIP SHA-256:
+`5af107b63fe9f2fc051b051edf46039839631eb53b4a5585191436c5d0784395`.
+This verifies the export artifact only; it does not make the older checkpoint
+safe for actuation or close the accuracy/latency gates.
+
+## Comparing against another agent
+
+A claim that this model matches ACE latency requires a like-for-like run:
+same machine and accelerator, task/input resolution, warm-up policy, timing
+boundaries, batch size, and percentile. Record both systems' P50/P95 and task
+accuracy. No comparable ACE timing result is currently recorded here, so no
+latency-parity claim is supported.

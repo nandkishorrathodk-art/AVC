@@ -72,6 +72,105 @@ def test_minimize_terminal_refuses_to_start_if_window_remains_visible(monkeypatc
         minimize_console_for_recording()
 
 
+def test_recorder_default_matches_strict_phase2_gate2_sync_target():
+    cfg = RecorderConfig()
+    assert cfg.target_fps == 240.0
+    assert cfg.max_sync_target_ms == 5.0
+    assert native_recorder._gate2_sync_passed({"pass_rate": 1.0, "sync_within_5ms": True})
+    assert not native_recorder._gate2_sync_passed({"pass_rate": 1.0, "sync_within_5ms": False})
+    assert not native_recorder._gate2_sync_passed({"pass_rate": 0.9, "sync_within_5ms": True})
+
+
+def test_recorder_cli_returns_failure_when_episode_sync_gate_is_missed(monkeypatch, tmp_path):
+    calls = []
+
+    class FakeRecorder:
+        backend_name = "test"
+
+        def __init__(self, _config):
+            pass
+
+        def record_session(self, **_kwargs):
+            return {
+                "qa_report": {"pass_rate": 0.0, "p95_sync_error_ms": 7.2, "sync_within_5ms": False},
+                "shard_info": {"format": "parquet+mp4"},
+                "capture_backend": "test",
+                "capture_fps": 60.0,
+                "raw_events_received": 1,
+                "cleaned_step_count": 1,
+                "atomic_p95_sync_ms": 7.2,
+                "frame_age_p95_ms": 7.2,
+                "cpu_overhead_pct_total_capacity": 1.0,
+            }
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(native_recorder, "ZeroLagWindowsRecorder", FakeRecorder)
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--record", "--output", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        native_recorder.main()
+    assert exc.value.code == 2
+    assert calls == ["closed"]
+
+
+def test_recorder_auto_backend_fails_closed_instead_of_recording_synthetic(monkeypatch, tmp_path):
+    calls = []
+
+    class SyntheticFallbackRecorder:
+        backend_name = "synthetic"
+
+        def __init__(self, _config):
+            pass
+
+        def record_session(self, **_kwargs):
+            pytest.fail("auto backend must not record a synthetic fallback")
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(native_recorder, "ZeroLagWindowsRecorder", SyntheticFallbackRecorder)
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--record", "--backend", "auto", "--output", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        native_recorder.main()
+    assert exc.value.code == 2
+    assert calls == ["closed"]
+
+
+def test_recorder_auto_backend_opens_native_adapter_once(monkeypatch):
+    from avcs.data.native_recorder import ZeroLagWindowsRecorder
+
+    class CountingAdapter:
+        def __init__(self):
+            self.open_calls = 0
+
+        def open(self):
+            self.open_calls += 1
+            return self
+
+        def get_geometry(self):
+            return DisplayGeometry(0, 0, 64, 64, 1.0, True)
+
+        def close(self):
+            pass
+
+        def supported_modes(self):
+            return ["test"]
+
+    adapter = CountingAdapter()
+    monkeypatch.setattr(
+        native_recorder,
+        "select_capture_backend",
+        lambda backend: ("wgc", adapter.open()) if backend == "auto" else pytest.fail("unexpected backend"),
+    )
+    recorder = ZeroLagWindowsRecorder(RecorderConfig(backend="auto"), use_os_raw_input=False)
+    try:
+        assert recorder.backend_name == "wgc"
+        assert adapter.open_calls == 1
+    finally:
+        recorder.close()
+
+
 def test_minimize_terminal_happens_before_first_recorded_frame(monkeypatch, tmp_path):
     """CLI ordering guarantees the console is minimized before record_session captures Frame 0."""
     calls = []
@@ -94,6 +193,7 @@ def test_minimize_terminal_happens_before_first_recorded_frame(monkeypatch, tmp_
                 "cleaned_step_count": 0,
                 "atomic_p95_sync_ms": 0.0,
                 "frame_age_p95_ms": 0.0,
+                "cpu_overhead_pct_total_capacity": 1.0,
             }
 
         def close(self):
@@ -199,6 +299,11 @@ def test_smoke_recorder_exports_clean_lerobot_v3_shards_and_manifest(tmp_path):
 
     assert res["capture_backend"] == "synthetic"
     assert res["qa_report"]["pass_rate"] == 1.0
+    assert res["process_cpu_s"] >= 0.0
+    assert res["logical_cpu_count"] >= 1
+    assert np.isfinite(res["cpu_overhead_pct_total_capacity"])
+    assert res["cpu_measurement_window_s"] < 5.0
+    assert res["cpu_metric_reliable"] is False
     assert res["atomic_p95_sync_ms"] < 35.0
     assert res["capture_fps"] >= 30.0
     assert res["cleaned_step_count"] >= 4
@@ -208,6 +313,7 @@ def test_smoke_recorder_exports_clean_lerobot_v3_shards_and_manifest(tmp_path):
 
     manifest = json.loads((out_dir / "meta" / "recording_manifest.json").read_text(encoding="utf-8"))
     assert manifest["zero_title_pure_rgb"] is True
+    assert manifest["cpu_metric_reliable"] is (manifest["cpu_measurement_window_s"] >= 5.0)
     assert manifest["qa_report"]["pass_rate"] == 1.0
 
     reloaded = load_lerobot_v3_shards(out_dir)
@@ -236,9 +342,21 @@ def test_win_key_mapping_and_non_overwriting_shards(tmp_path):
     out_dir = tmp_path / "append_shards"
     r1 = run_recorder_smoke_test(output_dir=out_dir, episode_id="ep_first")
     r2 = run_recorder_smoke_test(output_dir=out_dir, episode_id="ep_second")
+    r3 = run_recorder_smoke_test(output_dir=out_dir, episode_id="ep_third")
     reloaded = load_lerobot_v3_shards(out_dir)
-    assert len(reloaded) == 2
+    assert len(reloaded) == 3
     assert r1["shard_info"]["shards"][0] != r2["shard_info"]["shards"][0]
+    manifest = json.loads((out_dir / "meta" / "recording_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["manifest_schema_version"] == 2
+    assert manifest["dataset_episode_count"] == 3
+    assert manifest["dataset_step_count"] == sum(
+        item["cleaned_step_count"] for item in (r1, r2, r3)
+    )
+    assert {row["episode_id"] for row in manifest["episode_records"]} == {
+        "ep_first", "ep_second", "ep_third"
+    }
+    assert all("episode_records" not in row for row in manifest["episode_records"])
+    assert manifest["dataset_gate2_sync_pass"] is True
 
     # Verify true LeRobot v3.0 parquet+mp4 separation when cv2 & pyarrow are available
     try:
@@ -267,7 +385,9 @@ def test_grounding_dataset_ingests_lerobot_v3_mp4_shards(tmp_path):
     bad_episode = copy.deepcopy(smoke["steps"])
     for step in bad_episode:
         step.episode_id = "ep_bad_sync"
-        step.frame_present_ns -= 40_000_000
+        # 8ms is valid under the old 25ms diagnostic budget but must be
+        # quarantined before Stage 2 because it misses the roadmap's <5ms gate.
+        step.frame_present_ns -= 8_000_000
         step.frame_verified_ns = 0
     save_lerobot_v3_shards([bad_episode], rec_dir, start_file_index=1)
 
@@ -420,6 +540,7 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
         def __init__(self):
             self.calls = 0
             self.stop_event = None
+            self.timeouts = []
             self.rgb = np.zeros((16, 16, 3), dtype=np.uint8)
 
         def open(self):
@@ -429,6 +550,7 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
             return DisplayGeometry(0, 0, 16, 16, 1.0, True)
 
         def grab_with_timestamp(self, timeout_s=0.0):
+            self.timeouts.append(timeout_s)
             self.calls += 1
             if self.calls == 6:
                 self.stop_event.set()
@@ -442,7 +564,7 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
     recorder = ZeroLagWindowsRecorder(
         RecorderConfig(backend="synthetic", target_fps=1000.0),
         capture_adapter=capture,
-        backend_name="test_wgc",
+        backend_name="wgc",
         use_os_raw_input=False,
     )
     capture.stop_event = recorder._stop_event
@@ -454,6 +576,7 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
     assert recorder._capture_polls == 6
     assert recorder._frames_captured == 2
     assert recorder._duplicate_frame_polls == 4
+    assert all(timeout >= native_recorder.WGC_STATIC_VERIFY_INTERVAL_S for timeout in capture.timeouts)
     latest = recorder.ring_buffer.latest_frame()
     assert latest is not None and latest.seq == 2
     assert latest.present_ns == 4_000_000

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -304,13 +305,16 @@ def run_evaluation(
     max_samples: Optional[int] = None,
     model_name: str = "Qwen/Qwen2.5-VL-3B-Instruct",
     allow_remote_dataset: bool = False,
+    evaluation_type: str = "zero_shot_baseline",
+    checkpoint_path: Optional[str] = None,
+    inference_metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Runs zero-shot benchmark loop across samples."""
     if max_samples and max_samples > 0:
         samples = samples[:max_samples]
 
     total = len(samples)
-    logger.info(f"Starting {model_name} Zero-Shot Evaluation on {total} held-out samples...")
+    logger.info(f"Starting {model_name} ({evaluation_type}) evaluation on {total} held-out samples...")
 
     results: List[EvalResult] = []
     latencies: List[float] = []
@@ -400,7 +404,14 @@ def run_evaluation(
     report = {
         "model": model_name,
         "benchmark": "generalagents/showdown-clicks-dev",
-        "evaluation_type": "zero_shot_baseline",
+        "evaluation_type": evaluation_type,
+        "checkpoint_path": checkpoint_path,
+        "checkpoint_sha256": (
+            hashlib.sha256(Path(checkpoint_path).read_bytes()).hexdigest()
+            if checkpoint_path and Path(checkpoint_path).is_file()
+            else None
+        ),
+        "runtime_metadata": dict(inference_metadata or {}),
         "total_samples": total,
         # PRIMARY METRIC: STRICT 0px IN-BBOX
         "primary_metric": "strict_0px_in_bbox",
@@ -433,11 +444,25 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="Maximum number of samples to evaluate (0 for all)")
     parser.add_argument("--tolerance-px", type=float, default=15.0, help="Diagnostic tolerance distance in pixels")
     parser.add_argument("--server-url", type=str, default="", help="Optional AVCS VLA server endpoint URL")
+    parser.add_argument("--checkpoint", type=str, default="", help="Trained local VLA checkpoint to evaluate")
+    parser.add_argument("--openvino-dir", type=str, default="", help="OpenVINO IR directory used with --checkpoint")
+    parser.add_argument("--ov-device", type=str, default="CPU", help="OpenVINO device (CPU, GPU, AUTO)")
+    parser.add_argument(
+        "--collect-stage-timings",
+        action="store_true",
+        help="Collect opt-in OpenVINO per-stage timings in runtime_metadata (checkpoint mode only)",
+    )
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct", help="Baseline VLM identifier (e.g. Qwen/Qwen2.5-VL-3B-Instruct, Qwen/Qwen3-VL-4B-Instruct, microsoft/GUI-Actor-3B-Qwen2.5-VL)")
     parser.add_argument("--phase1-leaderboard", type=str, default="", help="Optional path to merge baseline metrics into phase1_gate1_leaderboard.json")
     parser.add_argument("--output", type=str, default="showdown_qwen_eval_results.json", help="Path to write JSON evaluation report")
     parser.add_argument("--allow-remote-dataset", action="store_true", help="Allow downloading missing dataset images from HuggingFace if absent on local disk.")
     args = parser.parse_args()
+    if args.server_url and args.checkpoint:
+        parser.error("Choose either --server-url or --checkpoint for inference, not both")
+    if args.openvino_dir and not args.checkpoint:
+        parser.error("--openvino-dir requires --checkpoint")
+    if args.collect_stage_timings and not args.openvino_dir:
+        parser.error("--collect-stage-timings requires --openvino-dir and --checkpoint")
 
     repo_root = str(Path(__file__).resolve().parent.parent)
     if repo_root not in sys.path:
@@ -462,15 +487,37 @@ def main() -> None:
     if args.server_url:
         from avcs.runtime.vla_client import VLAClient
         client = VLAClient(server_url=args.server_url)
+        runtime_metadata: Dict[str, Any] = {"backend": "local_server", "endpoint": args.server_url}
 
         def server_inference(image: Image.Image, instruction: str, w: int, h: int) -> str:
             res = client.act(image, instruction=instruction, width=w, height=h)
+            runtime_metadata.update({k: res[k] for k in ("model_backend", "ov_device", "compiled_devices", "latency_ms") if k in res})
             return res.get("raw_response", "")
 
         inference_fn = server_inference
     else:
         from avcs.runtime.vla_engine import FastVLAInferenceEngine
-        engine = FastVLAInferenceEngine()
+        if args.checkpoint:
+            engine = FastVLAInferenceEngine.from_checkpoint(
+                args.checkpoint,
+                dry_run=False,
+                openvino_dir=args.openvino_dir or None,
+                ov_device=args.ov_device,
+                collect_stage_timings=args.collect_stage_timings,
+            )
+            if not engine.checkpoint_loaded:
+                raise RuntimeError(f"VLA checkpoint was not loaded: {args.checkpoint}")
+        else:
+            engine = FastVLAInferenceEngine()
+        runtime_metadata = {
+            "backend": engine.model_backend,
+            "engine_device": str(engine.device),
+            "requested_openvino_device": args.ov_device if args.openvino_dir else None,
+            "checkpoint_loaded": engine.checkpoint_loaded,
+            "compiled_devices": getattr(engine.model, "compiled_devices", None),
+            "stage_timings_enabled": bool(args.collect_stage_timings),
+            "stage_timings_samples_ms": [],
+        }
 
         def local_vla_inference(image: Image.Image, instruction: str, w: int, h: int) -> str:
             resized_h, resized_w = smart_resize(h, w)
@@ -480,6 +527,16 @@ def main() -> None:
                 canvas_w=resized_w,
                 canvas_h=resized_h,
             )
+            runtime_metadata.update({k: res[k] for k in ("model_backend", "ov_device", "compiled_devices", "precision") if k in res})
+            if "stage_timings_ms" in res:
+                runtime_metadata["stage_timings_samples_ms"].append(
+                    {
+                        "timings_ms": res["stage_timings_ms"],
+                        "visual_token_count": res.get("token_count"),
+                        "max_pixels": res.get("max_pixels"),
+                        "compiled_devices": res.get("compiled_devices"),
+                    }
+                )
             return str(res.get("raw_response", ""))
 
         inference_fn = local_vla_inference
@@ -493,6 +550,9 @@ def main() -> None:
         max_samples=max_samples,
         model_name=args.model_id,
         allow_remote_dataset=args.allow_remote_dataset,
+        evaluation_type="trained_checkpoint" if args.checkpoint else ("local_server" if args.server_url else "zero_shot_baseline"),
+        checkpoint_path=args.checkpoint or None,
+        inference_metadata=runtime_metadata,
     )
 
     out_file = Path(args.output)
@@ -502,7 +562,12 @@ def main() -> None:
         if lb_path.exists():
             lb_data = json.loads(lb_path.read_text(encoding="utf-8"))
             measured = lb_data.setdefault("measured_local", {})
-            zs = measured.setdefault("zero_shot_baselines", {})
+            bucket_name = (
+                "zero_shot_baselines"
+                if not args.checkpoint and not args.server_url
+                else "trained_checkpoint_runs" if args.checkpoint else "local_server_runs"
+            )
+            zs = measured.setdefault(bucket_name, {})
             summary = {k: v for k, v in report.items() if k != "results"}
             zs[args.model_id] = summary
             lb_path.write_text(json.dumps(lb_data, indent=2), encoding="utf-8")
