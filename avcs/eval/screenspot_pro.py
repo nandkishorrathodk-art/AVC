@@ -61,12 +61,27 @@ def _is_small_target(bbox: Tuple[int, int, int, int], max_px: int = 24) -> bool:
     return max(w, h) <= max_px
 
 
+def _extract_label(val: Any) -> str:
+    if isinstance(val, dict):
+        return str(val.get("label") or "").strip()
+    return str(val or "").strip()
+
+
+def _has_annotation_bbox(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if "bbox" in obj or "target_bbox" in obj:
+        return True
+    act_det = obj.get("action_detection")
+    return isinstance(act_det, dict) and isinstance(act_det.get("bounding_box"), (list, tuple))
+
+
 def load_screenspot_pro(
     data_dir: str = "data/screenspot-pro",
     limit: Optional[int] = None,
     small_icon_max_px: int = 24,
 ) -> List[ScreenSpotProSample]:
-    """Loads local ScreenSpot-Pro JSON/JSONL annotations with pure-RGB images."""
+    """Loads local ScreenSpot-Pro JSON/JSONL or FiftyOne samples.json with pure-RGB images."""
     root = Path(data_dir)
     if not root.exists():
         raise FileNotFoundError(f"ScreenSpot-Pro directory not found: {root}")
@@ -84,7 +99,7 @@ def load_screenspot_pro(
                 for line in f:
                     if line.strip():
                         obj = json.loads(line)
-                        if isinstance(obj, dict) and ("bbox" in obj or "target_bbox" in obj):
+                        if _has_annotation_bbox(obj):
                             records_with_ctx.append((obj, ann_file))
         else:
             with open(ann_file, "r", encoding="utf-8") as f:
@@ -95,7 +110,7 @@ def load_screenspot_pro(
                     else (loaded.get("samples") if isinstance(loaded, dict) and isinstance(loaded.get("samples"), list) else [])
                 )
                 for obj in items:
-                    if isinstance(obj, dict) and ("bbox" in obj or "target_bbox" in obj):
+                    if _has_annotation_bbox(obj):
                         records_with_ctx.append((obj, ann_file))
 
     if not records_with_ctx:
@@ -106,11 +121,18 @@ def load_screenspot_pro(
         if limit is not None and limit > 0 and len(samples) >= limit:
             break
 
-        img_rel = str(rec.get("img_filename") or rec.get("image_path") or rec.get("image") or "").strip()
+        img_rel = str(
+            rec.get("img_filename")
+            or rec.get("image_path")
+            or rec.get("filepath")
+            or rec.get("image")
+            or ""
+        ).strip()
         img_path = Path(img_rel) if (img_rel and Path(img_rel).is_absolute()) else (root / img_rel)
         if img_rel and not img_path.exists():
             for candidate in (
                 root / "images" / img_rel,
+                root / "data" / Path(img_rel).name,
                 ann_file.parent / img_rel,
                 ann_file.parent.parent / "images" / img_rel,
             ):
@@ -119,6 +141,12 @@ def load_screenspot_pro(
                     break
         img_bytes: Optional[bytes] = None
         sw, sh = 1920, 1080
+        meta = rec.get("metadata")
+        if isinstance(meta, dict) and meta.get("width") and meta.get("height"):
+            sw, sh = int(meta["width"]), int(meta["height"])
+        elif isinstance(rec.get("img_size"), (list, tuple)) and len(rec["img_size"]) >= 2:
+            sw, sh = int(rec["img_size"][0]), int(rec["img_size"][1])
+
         if img_rel and img_path.exists():
             with Image.open(img_path) as pil_img:
                 rgb = pil_img.convert("RGB")
@@ -126,21 +154,31 @@ def load_screenspot_pro(
                 buf = io.BytesIO()
                 rgb.save(buf, format="JPEG", quality=90)
                 img_bytes = buf.getvalue()
-        elif isinstance(rec.get("img_size"), (list, tuple)) and len(rec["img_size"]) >= 2:
-            sw, sh = int(rec["img_size"][0]), int(rec["img_size"][1])
 
-        raw_bbox = rec.get("bbox") or rec.get("target_bbox") or [0, 0, 20, 20]
-        vals = [float(v) for v in raw_bbox[:4]]
-        if max(abs(v) for v in vals) <= 1.0:
-            bx1, by1, bx2, by2 = vals[0] * sw, vals[1] * sh, vals[2] * sw, vals[3] * sh
-        elif rec.get("bbox_format") == "xywh" or (
-            len(raw_bbox) == 4 and (vals[2] < vals[0] or vals[3] < vals[1]) and not rec.get("bbox_is_xyxy", False)
-        ):
-            # Treat explicit xywh or ambiguous tiny third/fourth components as [x, y, w, h]
-            bx1, by1 = vals[0], vals[1]
-            bx2, by2 = vals[0] + vals[2], vals[1] + vals[3]
+        act_det = rec.get("action_detection")
+        is_fiftyone_xywh = isinstance(act_det, dict) and isinstance(act_det.get("bounding_box"), (list, tuple))
+        if is_fiftyone_xywh:
+            vals = [float(v) for v in act_det["bounding_box"][:4]]
+            bx1 = vals[0] * sw
+            by1 = vals[1] * sh
+            bx2 = (vals[0] + vals[2]) * sw
+            by2 = (vals[1] + vals[3]) * sh
         else:
-            bx1, by1, bx2, by2 = vals[0], vals[1], vals[2], vals[3]
+            raw_bbox = rec.get("bbox") or rec.get("target_bbox") or [0, 0, 20, 20]
+            vals = [float(v) for v in raw_bbox[:4]]
+            if max(abs(v) for v in vals) <= 1.0:
+                if rec.get("bbox_format") == "xywh":
+                    bx1, by1, bx2, by2 = vals[0] * sw, vals[1] * sh, (vals[0] + vals[2]) * sw, (vals[1] + vals[3]) * sh
+                else:
+                    bx1, by1, bx2, by2 = vals[0] * sw, vals[1] * sh, vals[2] * sw, vals[3] * sh
+            elif rec.get("bbox_format") == "xywh" or (
+                len(raw_bbox) == 4 and (vals[2] < vals[0] or vals[3] < vals[1]) and not rec.get("bbox_is_xyxy", False)
+            ):
+                # Treat explicit xywh or ambiguous tiny third/fourth components as [x, y, w, h]
+                bx1, by1 = vals[0], vals[1]
+                bx2, by2 = vals[0] + vals[2], vals[1] + vals[3]
+            else:
+                bx1, by1, bx2, by2 = vals[0], vals[1], vals[2], vals[3]
 
         bbox = (
             int(round(min(bx1, bx2))),
@@ -148,11 +186,18 @@ def load_screenspot_pro(
             int(round(max(bx1, bx2))),
             int(round(max(by1, by2))),
         )
+        cat_label = (
+            _extract_label(rec.get("application"))
+            or _extract_label(rec.get("category"))
+            or _extract_label(rec.get("group"))
+            or ann_file.stem
+            or "desktop"
+        )
         samples.append(
             ScreenSpotProSample(
-                id=str(rec.get("id") or f"sspro_{idx:04d}"),
+                id=str(rec.get("id") or rec.get("ui_id") or f"sspro_{idx:04d}"),
                 instruction=str(rec.get("instruction") or rec.get("query") or ""),
-                app_category=str(rec.get("application") or rec.get("category") or rec.get("group") or ann_file.stem or "desktop"),
+                app_category=cat_label,
                 target_bbox=bbox,
                 target_center=((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2),
                 screen_size=(sw, sh),

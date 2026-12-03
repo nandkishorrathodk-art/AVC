@@ -538,3 +538,41 @@ def test_phase1_gate_cli_integrate_showdown_report_and_canonical_leaderboard(
     assert canonical["measured_local"]["showdown_clicks"]["strict_hits"] == 283
     assert canonical["measured_local"]["showdown_clicks"]["sample_count"] == 557
     assert canonical["historical_offline_mock_diagnostics"]["evaluation_model"]["mode"] == "offline_mock"
+
+
+def test_load_screenspot_pro_fiftyone_format(tmp_path: Path) -> None:
+    from PIL import Image
+    from avcs.eval.screenspot_pro import load_screenspot_pro
+
+    data_dir = tmp_path / "ss_pro"
+    (data_dir / "data").mkdir(parents=True)
+    img_path = data_dir / "data" / "shot_01.png"
+    Image.new("RGB", (2000, 1000), color=(30, 35, 45)).save(img_path, format="PNG")
+
+    payload = {
+        "samples": [
+            {
+                "filepath": "data/shot_01.png",
+                "ui_id": "word_macos_0",
+                "instruction": "create a new list",
+                "application": {"_cls": "Classification", "label": "word"},
+                "group": {"_cls": "Classification", "label": "Office"},
+                "action_detection": {
+                    "_cls": "Detection",
+                    "bounding_box": [0.25, 0.20, 0.01, 0.02],
+                },
+                "metadata": {"width": 2000, "height": 1000},
+            }
+        ]
+    }
+    (data_dir / "samples.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_screenspot_pro(str(data_dir))
+    assert len(loaded) == 1
+    s = loaded[0]
+    assert s.id == "word_macos_0"
+    assert s.app_category == "word"
+    assert s.screen_size == (2000, 1000)
+    assert s.target_bbox == (500, 200, 520, 220)
+    assert s.is_small_icon is True
+    assert s.image_bytes is not None and len(s.image_bytes) > 0
