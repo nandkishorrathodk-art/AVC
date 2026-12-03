@@ -80,6 +80,7 @@ class FastVLAInferenceEngine:
         max_pixels: int = 560 * 896,
         coord_strategy: Optional[str] = None,
         temperature: float = 0.05,
+        confidence_temperature: float = 1.0,
         min_peak_probability: float = 0.75,
         fail_closed_wait: bool = True,
         model_backend: str = "auto",
@@ -111,7 +112,10 @@ class FastVLAInferenceEngine:
         self.scroll_head_trained = bool(scroll_head_trained)
         self.flow_drag_trained = bool(flow_drag_trained)
         self.key_payload_trained = bool(key_payload_trained)
+        if isinstance(confidence_temperature, bool) or not math.isfinite(float(confidence_temperature)) or float(confidence_temperature) <= 0.0:
+            raise ValueError("confidence_temperature must be a finite positive float")
         self.temperature = float(temperature)
+        self.confidence_temperature = float(confidence_temperature)
         self.min_peak_probability = float(min_peak_probability)
         self.fail_closed_wait = bool(fail_closed_wait)
 
@@ -220,6 +224,7 @@ class FastVLAInferenceEngine:
         enable_rolling_kv: bool = True,
         coord_strategy: Optional[str] = None,
         temperature: float = 0.05,
+        confidence_temperature: float = 1.0,
         min_peak_probability: float = 0.75,
         fail_closed_wait: bool = True,
         model_backend: str = "auto",
@@ -241,6 +246,7 @@ class FastVLAInferenceEngine:
             enable_rolling_kv=enable_rolling_kv,
             coord_strategy=coord_strategy,
             temperature=temperature,
+            confidence_temperature=confidence_temperature,
             min_peak_probability=min_peak_probability,
             fail_closed_wait=fail_closed_wait,
             model_backend=model_backend,
@@ -634,18 +640,22 @@ class FastVLAInferenceEngine:
             action_names = out.get("action_names") or out.get("action_types")
             action_logits = out.get("action_logits")
             attn_logits = out.get("attn_logits")
+            attn_probs_raw = out.get("attn_probs")
             patch_coords = out.get("patch_coords")
             subpixel_coords = out.get("subpixel_coords")
             soft_coords = out.get("target_coords")
             single_action_type = out.get("action_type")
+            grid_hw_out = out.get("grid_hw")
         else:
             action_names = getattr(out, "action_types", None) or getattr(out, "action_names", None)
             action_logits = getattr(out, "action_logits", None)
             attn_logits = getattr(out, "attn_logits", None)
+            attn_probs_raw = getattr(out, "attn_probs", None)
             patch_coords = getattr(out, "patch_coords", None)
             subpixel_coords = getattr(out, "subpixel_coords", None)
             soft_coords = getattr(out, "target_coords", None)
             single_action_type = getattr(out, "action_type", None)
+            grid_hw_out = getattr(out, "grid_hw", None)
 
         if action_names and len(action_names) > 0:
             act_name = action_names[0]
@@ -658,11 +668,58 @@ class FastVLAInferenceEngine:
             act_name = "left_click"
 
         peak_probability = 1.0
+        raw_peak_probability: Optional[float] = None
+        sharpened_peak_probability: Optional[float] = None
+        cluster_3x3_probability: Optional[float] = None
+        entropy_certainty: Optional[float] = None
         sharpened_coords = None
         if attn_logits is not None:
             logits_2d = attn_logits.squeeze(1) if (attn_logits.dim() == 3 and attn_logits.shape[1] == 1) else attn_logits.view(attn_logits.shape[0], -1)
-            probs = F.softmax(logits_2d.float() / max(self.temperature, 1e-4), dim=-1)
-            peak_probability = float(probs[0].max().item())
+            logits_f = logits_2d.float()
+            # Keep coordinate sharpening temperature separate from calibrated gate confidence
+            # so low T (e.g. 0.05) never inflates diffuse background noise past >= 0.75.
+            probs = F.softmax(logits_f / max(self.temperature, 1e-4), dim=-1)
+            sharpened_peak_probability = float(probs[0].max().item())
+
+            if (
+                attn_probs_raw is not None
+                and torch.is_tensor(attn_probs_raw)
+                and attn_probs_raw.numel() == logits_f.numel()
+                and bool(torch.isfinite(attn_probs_raw).all())
+            ):
+                unsharpened_probs = attn_probs_raw.reshape(logits_f.shape).float()
+                row_sums = unsharpened_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                unsharpened_probs = unsharpened_probs / row_sums
+            else:
+                unsharpened_probs = F.softmax(logits_f, dim=-1)
+
+            if abs(self.confidence_temperature - 1.0) <= 1e-6:
+                conf_probs = unsharpened_probs
+            else:
+                conf_probs = F.softmax(logits_f / max(self.confidence_temperature, 1e-4), dim=-1)
+
+            raw_peak_val = float(unsharpened_probs[0].max().item())
+            conf_peak_val = float(conf_probs[0].max().item())
+            raw_peak_probability = raw_peak_val if math.isfinite(raw_peak_val) else 0.0
+            peak_probability = conf_peak_val if math.isfinite(conf_peak_val) else 0.0
+
+            p0 = unsharpened_probs[0]
+            n_patches = int(p0.numel())
+            if n_patches >= 2:
+                ent = float(-(p0 * torch.log(p0.clamp_min(1e-12))).sum().item())
+                cert = 1.0 - ent / max(math.log(n_patches), 1e-6)
+                if math.isfinite(cert):
+                    entropy_certainty = float(max(0.0, min(1.0, cert)))
+            if isinstance(grid_hw_out, (tuple, list)) and len(grid_hw_out) == 2:
+                g_h, g_w = int(grid_hw_out[0]), int(grid_hw_out[1])
+                if g_h > 0 and g_w > 0 and g_h * g_w == n_patches:
+                    best_idx = int(p0.argmax().item())
+                    by, bx = divmod(best_idx, g_w)
+                    grid_2d = p0.reshape(g_h, g_w)
+                    c_mass = float(grid_2d[max(0, by - 1) : min(g_h, by + 2), max(0, bx - 1) : min(g_w, bx + 2)].sum().item())
+                    if math.isfinite(c_mass):
+                        cluster_3x3_probability = float(max(0.0, min(1.0, c_mass)))
+
             if patch_coords is not None:
                 pcoords_3d = patch_coords.unsqueeze(0).expand(logits_2d.shape[0], -1, -1) if patch_coords.dim() == 2 else patch_coords
                 sharpened_coords = torch.bmm(probs.unsqueeze(1), pcoords_3d.float()).squeeze(1)
@@ -758,6 +815,10 @@ class FastVLAInferenceEngine:
             "keys": keys_val,
             "normalized_xy": [round(nx, 6), round(ny, 6)],
             "peak_probability": round(peak_probability, 6) if math.isfinite(peak_probability) else 0.0,
+            "raw_peak_probability": round(raw_peak_probability, 6) if raw_peak_probability is not None else None,
+            "sharpened_peak_probability": round(sharpened_peak_probability, 6) if sharpened_peak_probability is not None else None,
+            "cluster_3x3_probability": round(cluster_3x3_probability, 6) if cluster_3x3_probability is not None else None,
+            "entropy_certainty": round(entropy_certainty, 6) if entropy_certainty is not None else None,
             "authorized": authorized,
             "coord_strategy": self.coord_strategy,
             "checkpoint_loaded": self.checkpoint_loaded,

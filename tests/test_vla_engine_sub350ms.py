@@ -520,6 +520,65 @@ class TestDeploymentSpecAndTensorRT(unittest.TestCase):
         self.assertTrue(res_hi["authorized"])
         self.assertGreaterEqual(res_hi["peak_probability"], 0.75)
 
+    def test_diffuse_640_patch_logits_not_inflated_by_coordinate_sharpening(self):
+        """Diffuse 5.5% patch probs must stay unconfident under T=1.0 even while T=0.05 centroid sharpening runs."""
+        import torch
+        from avcs.eval.pointer_calibration import evaluate_pointer_calibration
+
+        class DiffusePatchModel(torch.nn.Module):
+            def forward(self, images, **kwargs):
+                b = images.shape[0]
+                # Reproduce 640-patch diffuse OOD demo distribution: top1 ~ 0.055, top2 ~ 0.038,
+                # rest spread thinly across remaining 638 patches.
+                probs = torch.full((b, 640), (1.0 - 0.055 - 0.038) / 638.0, dtype=torch.float32)
+                probs[:, 100] = 0.055
+                probs[:, 101] = 0.038
+                logits = torch.log(probs)
+                pcoords = torch.zeros((640, 2), dtype=torch.float32)
+                pcoords[:, 0] = 0.25
+                pcoords[:, 1] = 0.75
+                act_logits = torch.tensor([[10.0] + [-10.0] * 9] * b, dtype=torch.float32)
+                return {
+                    "action_logits": act_logits,
+                    "attn_logits": logits,
+                    "attn_probs": probs,
+                    "grid_hw": (20, 32),
+                    "patch_coords": pcoords,
+                }
+
+        eng = FastVLAInferenceEngine(
+            model=DiffusePatchModel(),
+            precision="fp32",
+            temperature=0.05,
+            confidence_temperature=1.0,
+            fail_closed_wait=True,
+            min_peak_probability=0.75,
+        )
+        res = eng.act(np.zeros((200, 320, 3), dtype=np.uint8), instruction="Click File")
+        self.assertGreater(res["sharpened_peak_probability"], 0.75)
+        self.assertAlmostEqual(res["raw_peak_probability"], 0.055, places=3)
+        self.assertAlmostEqual(res["peak_probability"], 0.055, places=3)
+        self.assertIsNotNone(res["cluster_3x3_probability"])
+        self.assertLess(res["cluster_3x3_probability"], 0.25)
+        self.assertIsNotNone(res["entropy_certainty"])
+        self.assertLess(res["entropy_certainty"], 0.30)
+        self.assertFalse(res["authorized"])
+        self.assertEqual(res["action"], "wait")
+
+        calib = evaluate_pointer_calibration(
+            [
+                {"hit": True, "raw_peak_probability": 0.24, "sharpened_peak_probability": 0.50},
+                {"hit": True, "raw_peak_probability": 0.48, "sharpened_peak_probability": 0.99},
+                {"hit": False, "raw_peak_probability": 0.055, "sharpened_peak_probability": 0.999},
+                {"hit": False, "raw_peak_probability": 0.032, "sharpened_peak_probability": 0.935},
+            ],
+            score_key="raw_peak_probability",
+            threshold=0.20,
+        )
+        self.assertEqual(calib["auroc"], 1.0)
+        self.assertEqual(calib["true_pass_rate"], 1.0)
+        self.assertEqual(calib["false_authorization_rate"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
