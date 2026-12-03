@@ -1317,3 +1317,34 @@ def test_audit_recording_corpus_corrupt_parquet_nested_shards_duplicates_and_sch
     with pytest.raises(ValueError):
         audit_recording_corpus(root, max_cpu_overhead_pct=True)  # type: ignore[arg-type]
 
+
+def test_export_passing_lerobot_v3_corpus_isolates_clean_episodes(tmp_path):
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+    from avcs.data.native_recorder import audit_recording_corpus, export_passing_lerobot_v3_corpus
+
+    src_root = tmp_path / "raw_recordings"
+    mixed = src_root / "mixed_shard"
+    ep_good = _make_audit_episode("ep_good_1", [ACTION_LEFT_CLICK, ACTION_RIGHT_CLICK], sync_ns=3_000_000)
+    ep_bad = _make_audit_episode("ep_bad_1", [ACTION_DRAG, ACTION_STOP], sync_ns=8_000_000)
+    save_lerobot_v3_shards([ep_good, ep_bad], mixed, video_mp4=False)
+
+    dest = tmp_path / "golden_clean"
+    out = export_passing_lerobot_v3_corpus(
+        corpus_root=src_root,
+        dest_dir=dest,
+        target_golden_episodes=500,
+    )
+    assert out["exported_episodes"] == 1
+    assert out["exported_steps"] == 2
+    assert out["remaining_episodes_needed"] == 499
+    assert out["dest_audit"]["failing_episodes"] == 0
+    assert out["dest_audit"]["mixed_shard_directories"] == []
+    assert out["dest_audit"]["primitive_counts"]["left_click"] == 1
+    assert out["dest_audit"]["primitive_counts"]["right_click"] == 1
+
+    # Source remains untouched
+    src_audit = audit_recording_corpus(src_root)
+    assert src_audit["total_episodes"] == 2
+    assert len(src_audit["mixed_shard_directories"]) == 1
+
+

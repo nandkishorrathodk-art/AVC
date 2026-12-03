@@ -1,0 +1,29 @@
+{
+  "backend": "pure_rgb",
+  "device": "cpu",
+  "steps": 100,
+  "resolution_hw": [
+    224,
+    320
+  ],
+  "max_history_steps": 16,
+  "max_observed_history_len": 16,
+  "rolling_history_bounded": true,
+  "cold_start_ms": 69.657,
+  "warm_p50_ms": 23.178,
+  "warm_p95_ms": 34.32,
+  "warm_p99_ms": 47.133,
+  "warm_mean_ms": 24.434,
+  "budget_ms": 350.0,
+  "under_p95_budget": true,
+  "rss_samples_mb": {
+    "1": 252.395,
+    "16": 254.535,
+    "32": 254.539,
+    "64": 254.551,
+    "100": 254.551
+  },
+  "rss_growth_after_step16_mb": 0.016,
+  "cuda_vram_samples_mb": {},
+  "cuda_vram_growth_after_step16_mb": null
+}

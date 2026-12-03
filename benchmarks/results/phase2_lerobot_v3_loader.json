@@ -1,0 +1,40 @@
+{
+  "benchmark": "phase2_lerobot_v3_loader",
+  "dataset_source": "synthetic_1080p_parquet_mp4",
+  "patch_invariants": {
+    "passed": true,
+    "clamped_sample": [
+      0,
+      0,
+      9,
+      9,
+      9
+    ],
+    "local_sample": [
+      0,
+      0,
+      5,
+      11
+    ]
+  },
+  "target_size_hw": [
+    1080,
+    1920
+  ],
+  "num_episodes": 6,
+  "dataset_steps": 72,
+  "batch_size": 4,
+  "num_workers": 0,
+  "epochs": 2,
+  "shard_decode_s": 3.4881,
+  "total_frames_yielded": 144,
+  "total_iter_s": 5.5603,
+  "decoded_frames_per_sec": 25.9,
+  "batches_per_sec": 6.47,
+  "batch_consume_p50_ms": 0.024,
+  "batch_consume_p95_ms": 0.039,
+  "estimated_loader_overhead_pct": 0.01,
+  "target_gpu_fps": 120.0,
+  "clears_120fps_target": false,
+  "platform_cpu_count": 10
+}

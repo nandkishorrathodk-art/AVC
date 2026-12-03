@@ -1,0 +1,30 @@
+{
+  "phase": "phase3_trt_export",
+  "mode": "plan_and_parity_validation",
+  "config": {
+    "backbone_precision": "fp8",
+    "pointer_head_precision": "bf16",
+    "use_cuda_graphs": true,
+    "pinned_rolling_kv_pool": true,
+    "max_history_steps": 16,
+    "target_resolution_hw": [
+      224,
+      320
+    ],
+    "max_batch_size": 1,
+    "atol": 0.0001
+  },
+  "runtime": {
+    "cuda_available": false,
+    "tensorrt_installed": false,
+    "tensorrt_llm_installed": false,
+    "live_trt_ready": false
+  },
+  "parity_gate": {
+    "passed": true,
+    "max_coord_diff": 0.0,
+    "max_action_logit_diff": 0.0,
+    "atol": 0.0001
+  },
+  "precision_policy_verified": true
+}

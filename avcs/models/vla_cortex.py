@@ -1295,7 +1295,7 @@ class CUDAGraphRunner:
             eval_img = image.to(self.static_image.device) if (image is not None and shape_mismatch) else self.static_image
             eval_cur = cursor_xy.to(self.static_cursor.device) if (cursor_xy is not None and shape_mismatch) else self.static_cursor
             out = self.policy(
-                image=eval_img,
+                images=eval_img,
                 goals=actual_goals,
                 cursor_xy=eval_cur,
             )

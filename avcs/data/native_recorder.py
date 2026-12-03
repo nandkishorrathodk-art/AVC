@@ -2552,12 +2552,163 @@ def audit_recording_corpus(
     }
 
 
+def export_passing_lerobot_v3_corpus(
+    corpus_root: Union[str, Path] = "runs/recordings",
+    dest_dir: Union[str, Path] = "runs/golden_corpus_verified",
+    *,
+    sync_target_ms: float = 5.0,
+    max_cpu_overhead_pct: float = 2.0,
+    min_primitive_count: int = 10,
+    target_golden_episodes: int = 500,
+    episodes_per_file: int = 50,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Extracts strictly passing Gate 2 episodes into a clean unmixed destination directory.
+
+    Leaves `corpus_root` untouched, loads video+parquet rows only from shards containing
+    passing episodes, filters out duplicate/failing episodes, writes clean LeRobot v3 shards
+    plus `manifest.json`, and re-audits `dest_dir` to prove 0 mixed shards / 0 failures.
+    """
+    import shutil
+
+    src_root = Path(corpus_root)
+    dst_root = Path(dest_dir)
+    if src_root.resolve() == dst_root.resolve():
+        raise ValueError("Destination corpus directory must differ from source corpus_root")
+    if dst_root.exists() and any(dst_root.iterdir()):
+        if not overwrite:
+            raise FileExistsError(
+                f"Destination directory {dst_root} already exists and is non-empty; pass overwrite=True to replace it."
+            )
+        shutil.rmtree(dst_root)
+
+    audit = audit_recording_corpus(
+        src_root,
+        sync_target_ms=sync_target_ms,
+        max_cpu_overhead_pct=max_cpu_overhead_pct,
+        min_primitive_count=min_primitive_count,
+    )
+
+    passing_by_shard: Dict[str, List[str]] = {}
+    ep_meta_by_id: Dict[str, Dict[str, Any]] = {}
+    for ep_rep in audit["episodes"]:
+        if ep_rep["passed"]:
+            ep_id = str(ep_rep["episode_id"])
+            if ep_id not in ep_meta_by_id:
+                ep_meta_by_id[ep_id] = ep_rep
+                passing_by_shard.setdefault(str(ep_rep["shard_dir"]), []).append(ep_id)
+
+    exported_episodes: List[List[LeRobotV3TrajectoryEpisode]] = []
+    seen_exported_ids: Set[str] = set()
+    for shard_str, target_ids in sorted(passing_by_shard.items()):
+        target_set = set(target_ids)
+        loaded_eps = load_lerobot_v3_shards(Path(shard_str), decode_video_frames=True)
+        for ep in loaded_eps:
+            if not ep:
+                continue
+            ep_id = str(ep[0].episode_id)
+            if ep_id in target_set and ep_id not in seen_exported_ids:
+                qa = QADoctor.validate_episode(
+                    ep,
+                    sync_target_ms=sync_target_ms,
+                    max_p95_sync_error_ms=sync_target_ms,
+                )
+                if qa.get("valid") and (sync_target_ms != 5.0 or qa.get("sync_within_5ms")):
+                    exported_episodes.append(ep)
+                    seen_exported_ids.add(ep_id)
+
+    if not exported_episodes:
+        return {
+            "source_root": str(src_root),
+            "dest_dir": str(dst_root),
+            "exported_episodes": 0,
+            "exported_steps": 0,
+            "target_golden_episodes": int(target_golden_episodes),
+            "remaining_episodes_needed": int(target_golden_episodes),
+            "source_audit": {
+                "total_episodes": audit["total_episodes"],
+                "passing_episodes": audit["passing_episodes"],
+                "failing_episodes": audit["failing_episodes"],
+            },
+            "dest_audit": None,
+        }
+
+    shard_info = save_lerobot_v3_shards(
+        exported_episodes,
+        dst_root,
+        episodes_per_file=episodes_per_file,
+        video_mp4=True,
+    )
+
+    manifest_episodes: List[Dict[str, Any]] = []
+    for ep in exported_episodes:
+        ep_id = str(ep[0].episode_id)
+        meta = ep_meta_by_id.get(ep_id, {})
+        ep_rec: Dict[str, Any] = {
+            "episode_id": ep_id,
+            "step_count": len(ep),
+            "p95_sync_error_ms": meta.get("p95_sync_error_ms"),
+            "sync_within_5ms": bool(meta.get("sync_within_5ms", False)),
+        }
+        if meta.get("cpu_overhead_pct_total_capacity") is not None:
+            ep_rec["cpu_overhead_pct_total_capacity"] = meta["cpu_overhead_pct_total_capacity"]
+            ep_rec["cpu_metric_reliable"] = bool(meta.get("cpu_metric_reliable", False))
+        manifest_episodes.append(ep_rec)
+
+    (dst_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": shard_info.get("format", "parquet+mp4"),
+                "source_root": str(src_root),
+                "episode_count": len(exported_episodes),
+                "total_steps": sum(len(ep) for ep in exported_episodes),
+                "episodes": manifest_episodes,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    dest_audit = audit_recording_corpus(
+        dst_root,
+        sync_target_ms=sync_target_ms,
+        max_cpu_overhead_pct=max_cpu_overhead_pct,
+        min_primitive_count=min_primitive_count,
+    )
+    if dest_audit["failing_episodes"] > 0 or dest_audit["mixed_shard_directories"]:
+        raise RuntimeError(
+            f"Exported corpus verification failed in {dst_root}: "
+            f"failing={dest_audit['failing_episodes']}, mixed={dest_audit['mixed_shard_directories']}"
+        )
+
+    return {
+        "source_root": str(src_root),
+        "dest_dir": str(dst_root),
+        "exported_episodes": dest_audit["passing_episodes"],
+        "exported_steps": dest_audit["passing_steps"],
+        "target_golden_episodes": int(target_golden_episodes),
+        "remaining_episodes_needed": max(0, int(target_golden_episodes) - int(dest_audit["passing_episodes"])),
+        "shard_info": shard_info,
+        "dest_audit": {
+            "passing_episodes": dest_audit["passing_episodes"],
+            "failing_episodes": dest_audit["failing_episodes"],
+            "mixed_shard_directories": dest_audit["mixed_shard_directories"],
+            "primitive_counts": dest_audit["primitive_counts"],
+            "missing_primitives": dest_audit["missing_primitives"],
+            "underrepresented_primitives": dest_audit["underrepresented_primitives"],
+        },
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 2: Zero-Lag Windows Native Recorder (Pure-RGB -> LeRobot v3)")
     parser.add_argument("--smoke-test", action="store_true", help="Run deterministic synthetic zero-lag recorder smoke check")
     parser.add_argument("--capture-benchmark", "--benchmark-capture", dest="capture_benchmark", action="store_true", help="Read-only native capture/CPU benchmark; no input, actions, or shards")
     parser.add_argument("--benchmark-duration", type=float, default=30.0, help="Read-only capture benchmark duration in seconds (default: 30)")
     parser.add_argument("--audit-corpus", action="store_true", help="Read-only dataset readiness audit across a recording root (no video decode, no writes)")
+    parser.add_argument("--export-passing-corpus", action="store_true", help="Copy strictly passing episodes out of --corpus-root into a clean unmixed directory")
+    parser.add_argument("--export-dest", type=str, default="runs/golden_corpus_verified", help="Destination shard directory for --export-passing-corpus")
+    parser.add_argument("--overwrite", action="store_true", help="Allow --export-passing-corpus to replace an existing --export-dest")
     parser.add_argument("--corpus-root", type=str, default="runs/recordings", help="Recording root directory scanned by --audit-corpus (default: runs/recordings)")
     parser.add_argument("--min-primitive-count", type=int, default=10, help="Minimum passing-step count per primitive before --audit-corpus flags it as underrepresented (default: 10)")
     parser.add_argument("--max-cpu-overhead-pct", type=float, default=2.0, help="Maximum allowed manifest recorder CPU overhead percentage (default: 2.0)")
@@ -2635,6 +2786,29 @@ def main() -> None:
                 "[CORPUS-AUDIT-FAIL] Zero passing episodes meet the strict <5ms Gate 2 sync & validity checks.",
                 file=sys.stderr,
             )
+            raise SystemExit(2)
+        return
+
+    if args.export_passing_corpus:
+        try:
+            res = export_passing_lerobot_v3_corpus(
+                corpus_root=args.corpus_root,
+                dest_dir=args.export_dest,
+                sync_target_ms=5.0,
+                max_cpu_overhead_pct=args.max_cpu_overhead_pct,
+                min_primitive_count=args.min_primitive_count,
+                overwrite=bool(args.overwrite),
+            )
+        except (FileExistsError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+
+        print(
+            f"PHASE2-GOLDEN-EXPORT: src={res['source_root']} -> dest={res['dest_dir']} | "
+            f"exported={res['exported_episodes']} ({res['exported_steps']} steps) | "
+            f"remaining_for_500={res['remaining_episodes_needed']}"
+        )
+        print("PHASE2-GOLDEN-EXPORT-JSON: " + json.dumps(res, sort_keys=True))
+        if res["exported_episodes"] <= 0:
             raise SystemExit(2)
         return
 
