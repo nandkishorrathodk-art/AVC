@@ -27,12 +27,31 @@ from avcs.data.loader import (
     ui_grounding_collate_fn,
 )
 
+_PROVENANCE_EXPORTS = (
+    "DEFAULT_PROVENANCE_MANIFEST",
+    "DataProvenanceGate",
+    "ProvenanceDecision",
+    "ProvenanceError",
+)
+
+
+def __getattr__(name: str):
+    if name in _PROVENANCE_EXPORTS:
+        from avcs.data import provenance as _prov
+
+        return getattr(_prov, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 __all__ = [
+    "DEFAULT_PROVENANCE_MANIFEST",
+    "DataProvenanceGate",
     "FastUIGroundingDataset",
     "GroundingSample",
     "LeRobotV3Dataset",
     "LeRobotV3TrajectoryEpisode",
     "Phase4DataMixtureDataset",
+    "ProvenanceDecision",
+    "ProvenanceError",
     "QADoctor",
     "TrajectoryCleaner",
     "UIGroundingDataset",

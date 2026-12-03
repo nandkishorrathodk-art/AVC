@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
+from avcs.data.provenance import DEFAULT_PROVENANCE_MANIFEST, DataProvenanceGate, ProvenanceError
+
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] [STEP-5.2] %(message)s",
@@ -141,6 +143,7 @@ class VLADataEngine:
         held_out_csv: str = "data/showdown-clicks-dev/data.csv",
         max_pixels: int = MAX_PIXELS_CEILING,
         seed: int = 42,
+        provenance_manifest: str = DEFAULT_PROVENANCE_MANIFEST,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +151,8 @@ class VLADataEngine:
         self.images_dir.mkdir(parents=True, exist_ok=True)
 
         self.firewall = ContaminationFirewall(held_out_csv)
+        self.provenance_gate = DataProvenanceGate(provenance_manifest)
+        self.approved_sources: List[str] = []
         self.max_pixels = max_pixels
         self.seed = seed
         random.seed(seed)
@@ -165,8 +170,20 @@ class VLADataEngine:
             "stop": 0,
         }
 
-    def ingest_windows11_manifest(self, manifest_path: str, screens_dir: str) -> int:
+    def authorize_source(self, source_id: str) -> None:
+        """Fail-closed check ensuring an ingested dataset is approved by DATA_PROVENANCE.yaml."""
+        self.provenance_gate.assert_training_allowed([source_id])
+        if source_id not in self.approved_sources:
+            self.approved_sources.append(source_id)
+
+    def ingest_windows11_manifest(
+        self,
+        manifest_path: str,
+        screens_dir: str,
+        source_id: str = "windows-ui-affordance",
+    ) -> int:
         """Ingests native Windows 11 procedural & UI affordance frames."""
+        self.authorize_source(source_id)
         p_manifest = Path(manifest_path)
         p_screens = Path(screens_dir)
         if not p_manifest.exists():
@@ -243,7 +260,11 @@ class VLADataEngine:
         logger.info(f"Ingested {ingested} samples from Windows 11 manifest.")
         return ingested
 
-    def ingest_synthetic_desktop_workflows(self, count: int = 1500) -> int:
+    def ingest_synthetic_desktop_workflows(
+        self,
+        count: int = 1500,
+        source_id: str = "synthetic-desktop-workflows",
+    ) -> int:
         """Generates canonical multi-action desktop workflow demonstrations.
 
         Covers:
@@ -254,6 +275,7 @@ class VLADataEngine:
         5. Drag & Drop (Window titlebar drag, Slider drag).
         6. Completion (Stop on task success).
         """
+        self.authorize_source(source_id)
         ingested = 0
         templates = [
             # 1. Start Menu & Search
@@ -346,6 +368,11 @@ class VLADataEngine:
                 "held_out_benchmark": "generalagents/showdown-clicks-dev",
                 "leakage_count": 0,
             },
+            "provenance_gate": {
+                "status": "PASSED",
+                "manifest": self.provenance_gate.manifest_path.as_posix(),
+                "approved_sources": list(self.approved_sources),
+            },
         }
 
         manifest_path = self.output_dir / "dataset_manifest.json"
@@ -365,9 +392,18 @@ def main() -> None:
     parser.add_argument("--manifest", type=str, default="data/manifest.json", help="Path to data/manifest.json")
     parser.add_argument("--screens", type=str, default="data/screens", help="Path to data/screens")
     parser.add_argument("--synth-count", type=int, default=2000, help="Synthetic workflow sample count")
+    parser.add_argument(
+        "--provenance-manifest",
+        type=str,
+        default=DEFAULT_PROVENANCE_MANIFEST,
+        help="Path to DATA_PROVENANCE.yaml",
+    )
     args = parser.parse_args()
 
-    engine = VLADataEngine(output_dir=args.output_dir)
+    engine = VLADataEngine(
+        output_dir=args.output_dir,
+        provenance_manifest=args.provenance_manifest,
+    )
     engine.ingest_windows11_manifest(args.manifest, args.screens)
     engine.ingest_synthetic_desktop_workflows(args.synth_count)
     engine.export_splits()

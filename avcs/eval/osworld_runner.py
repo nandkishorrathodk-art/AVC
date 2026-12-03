@@ -7,13 +7,15 @@ Phase 1 Gate 1 (30-task smoke slice and 369-task OSWorld-Verified manifest).
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
 import hashlib
 import io
 import json
 import time
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -138,6 +140,251 @@ class DeterministicPureRGBMockEnv:
 
     def evaluate(self) -> float:
         return 1.0 if self._task_completed else 0.0
+
+
+_FORBIDDEN_PURE_RGB_KEYS = (
+    "accessibility_tree",
+    "a11y_tree",
+    "dom",
+    "dom_tree",
+    "ocr_text",
+    "ocr",
+)
+
+
+def _assert_pure_rgb_response(payload: Any) -> None:
+    """Fails closed if any VM or server response contains non-RGB modalities."""
+    if not isinstance(payload, Mapping):
+        return
+    for key in _FORBIDDEN_PURE_RGB_KEYS:
+        val = payload.get(key)
+        if val not in (None, "", [], {}, False):
+            raise ValueError(
+                f"OSWorld pure-RGB contract violation: forbidden modality key {key!r} returned by environment"
+            )
+    flags = payload.get("env_flags")
+    if isinstance(flags, Mapping):
+        if flags.get("observation_type") not in (None, "screenshot"):
+            raise ValueError(f"OSWorld pure-RGB contract violation: env_flags={dict(flags)!r}")
+        if flags.get("require_a11y_tree") is True or flags.get("use_dom") is True or flags.get("use_ocr") is True:
+            raise ValueError(f"OSWorld pure-RGB contract violation: non-RGB flag enabled in {dict(flags)!r}")
+
+
+def _decode_screenshot_observation(payload: Any) -> Observation:
+    """Extracts pure-RGB screenshot bytes into an `Observation` without OCR or metadata leaks."""
+    img_bytes: Optional[bytes] = None
+    if isinstance(payload, (bytes, bytearray)):
+        img_bytes = bytes(payload)
+    elif isinstance(payload, Mapping):
+        _assert_pure_rgb_response(payload)
+        nested = payload.get("observation")
+        if isinstance(nested, Mapping):
+            _assert_pure_rgb_response(nested)
+            return _decode_screenshot_observation(nested)
+        raw_screen = payload.get("screenshot")
+        if isinstance(raw_screen, (bytes, bytearray)):
+            img_bytes = bytes(raw_screen)
+        else:
+            b64_val = payload.get("screenshot_b64") or payload.get("image_b64") or (
+                raw_screen if isinstance(raw_screen, str) else None
+            )
+            if isinstance(b64_val, str) and b64_val.strip():
+                img_bytes = base64.b64decode(b64_val.strip())
+    if not img_bytes:
+        raise ValueError("OSWorld environment returned no pure-RGB screenshot bytes")
+
+    with Image.open(io.BytesIO(img_bytes)) as pil_img:
+        fmt = (pil_img.format or "PNG").lower()
+        w, h = pil_img.size
+    return Observation(
+        image_bytes=img_bytes,
+        format="jpeg" if fmt in ("jpg", "jpeg") else "png",
+        width=int(w),
+        height=int(h),
+        native_width=int(w),
+        native_height=int(h),
+    )
+
+
+def action_to_osworld_command(
+    action: Action,
+    screen_width: int = 1280,
+    screen_height: int = 800,
+) -> Dict[str, Any]:
+    """Translates an internal `Action` primitive into structured + PyAutoGUI VM payload."""
+    w = max(1, int(screen_width))
+    h = max(1, int(screen_height))
+
+    def _clamp_xy(coord: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+        if coord is None:
+            return None
+        return (
+            max(0, min(w - 1, int(round(coord[0])))),
+            max(0, min(h - 1, int(round(coord[1])))),
+        )
+
+    xy = _clamp_xy(action.coordinate)
+    sxy = _clamp_xy(action.start_coordinate)
+    exy = _clamp_xy(action.end_coordinate or action.coordinate)
+
+    kind = action.kind
+    cmd_str = "WAIT"
+    if kind == ActionKind.LEFT_CLICK and xy is not None:
+        cmd_str = f"pyautogui.click(x={xy[0]}, y={xy[1]}, button='left')"
+    elif kind == ActionKind.RIGHT_CLICK and xy is not None:
+        cmd_str = f"pyautogui.click(x={xy[0]}, y={xy[1]}, button='right')"
+    elif kind == ActionKind.DOUBLE_CLICK and xy is not None:
+        cmd_str = f"pyautogui.doubleClick(x={xy[0]}, y={xy[1]})"
+    elif kind == ActionKind.TRIPLE_CLICK and xy is not None:
+        cmd_str = f"pyautogui.tripleClick(x={xy[0]}, y={xy[1]})"
+    elif kind == ActionKind.MIDDLE_CLICK and xy is not None:
+        cmd_str = f"pyautogui.middleClick(x={xy[0]}, y={xy[1]})"
+    elif kind == ActionKind.MOUSE_MOVE and xy is not None:
+        cmd_str = f"pyautogui.moveTo(x={xy[0]}, y={xy[1]})"
+    elif kind == ActionKind.LEFT_CLICK_DRAG and sxy is not None and exy is not None:
+        dur = max(0.05, float(action.duration or 0.3))
+        cmd_str = f"pyautogui.moveTo({sxy[0]}, {sxy[1]}); pyautogui.dragTo({exy[0]}, {exy[1]}, duration={dur:.3f})"
+    elif kind == ActionKind.SCROLL:
+        dy = int(action.scroll_delta[1]) if action.scroll_delta else -120
+        if xy is not None:
+            cmd_str = f"pyautogui.scroll({dy}, x={xy[0]}, y={xy[1]})"
+        else:
+            cmd_str = f"pyautogui.scroll({dy})"
+    elif action.is_type():
+        txt = str(action.text or "")
+        cmd_str = f"pyautogui.write({txt!r})"
+        if action.press_enter:
+            cmd_str += "; pyautogui.press('enter')"
+    elif kind == ActionKind.KEY:
+        keys = [str(k) for k in (action.keys or []) if str(k).strip()]
+        if len(keys) == 1:
+            cmd_str = f"pyautogui.press({keys[0]!r})"
+        elif len(keys) > 1:
+            args = ", ".join(repr(k) for k in keys)
+            cmd_str = f"pyautogui.hotkey({args})"
+    elif kind == ActionKind.WAIT:
+        cmd_str = "WAIT"
+    elif kind == ActionKind.STOP:
+        cmd_str = "DONE"
+
+    return {
+        "action_type": kind.value,
+        "command": cmd_str,
+        "coordinate": list(xy) if xy is not None else None,
+        "start_coordinate": list(sxy) if sxy is not None else None,
+        "end_coordinate": list(exy) if exy is not None else None,
+        "text": action.text,
+        "keys": list(action.keys) if action.keys else None,
+        "scroll_delta": list(action.scroll_delta) if action.scroll_delta else None,
+        "duration": float(action.duration or 0.0),
+        "press_enter": bool(action.press_enter),
+    }
+
+
+class PureRGBOSWorldHTTPAdapter:
+    """Pure-RGB adapter for containerized/E2B OSWorld HTTP VM servers (/reset, /step, /evaluate)."""
+
+    def __init__(
+        self,
+        server_url: str,
+        contract: Optional[OSWorldObservationContract] = None,
+        timeout_s: float = 30.0,
+    ) -> None:
+        base = (server_url or "").strip().rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            raise ValueError(f"Invalid OSWorld server URL: {server_url!r}")
+        self.server_url = base
+        self.contract = contract or OSWorldObservationContract()
+        self.timeout_s = float(timeout_s)
+        self._last_size: Tuple[int, int] = (1280, 800)
+
+    def _post_json(self, route: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.server_url}{route}",
+            data=data,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            raw = resp.read().decode("utf-8")
+        parsed = json.loads(raw) if raw else {}
+        if not isinstance(parsed, dict):
+            raise ValueError(f"OSWorld HTTP {route} returned non-object payload")
+        _assert_pure_rgb_response(parsed)
+        return parsed
+
+    def reset(self, task: OSWorldTask) -> Observation:
+        payload = {
+            "task_id": task.task_id,
+            "app_domain": task.app_domain,
+            "instruction": task.instruction,
+            "env_flags": self.contract.to_env_flags(),
+            "metadata": dict(task.metadata),
+        }
+        res = self._post_json("/reset", payload)
+        obs = _decode_screenshot_observation(res)
+        self._last_size = (obs.width, obs.height)
+        return obs
+
+    def step(self, action: Action) -> Tuple[Observation, bool, Dict[str, Any]]:
+        cmd = action_to_osworld_command(action, *self._last_size)
+        res = self._post_json(
+            "/step",
+            {"env_flags": self.contract.to_env_flags(), "action": cmd},
+        )
+        obs = _decode_screenshot_observation(res)
+        self._last_size = (obs.width, obs.height)
+        done = bool(res.get("done", False))
+        info = dict(res.get("info") or {})
+        return obs, done, info
+
+    def evaluate(self) -> float:
+        res = self._post_json("/evaluate", {"env_flags": self.contract.to_env_flags()})
+        return float(res.get("reward", res.get("score", 0.0)))
+
+
+class PureRGBDesktopEnvAdapter:
+    """Strict Pure-RGB wrapper around an in-process OSWorld `DesktopEnv`-compatible object."""
+
+    def __init__(
+        self,
+        desktop_env: Any,
+        contract: Optional[OSWorldObservationContract] = None,
+        action_pause_s: float = 0.5,
+    ) -> None:
+        self.contract = contract or OSWorldObservationContract()
+        obs_type = getattr(desktop_env, "observation_type", "screenshot")
+        if obs_type != "screenshot":
+            raise ValueError(f"DesktopEnv observation_type must be 'screenshot', got {obs_type!r}")
+        if getattr(desktop_env, "require_a11y_tree", False):
+            raise ValueError("DesktopEnv require_a11y_tree must be False for pure-RGB evaluation")
+        self.env = desktop_env
+        self.action_pause_s = float(action_pause_s)
+        self._last_size: Tuple[int, int] = (1280, 800)
+
+    def reset(self, task: OSWorldTask) -> Observation:
+        task_cfg = {
+            "id": task.task_id,
+            "snapshot": task.app_domain,
+            "instruction": task.instruction,
+            "env_flags": self.contract.to_env_flags(),
+            **task.metadata,
+        }
+        raw_obs = self.env.reset(task_config=task_cfg)
+        obs = _decode_screenshot_observation(raw_obs)
+        self._last_size = (obs.width, obs.height)
+        return obs
+
+    def step(self, action: Action) -> Tuple[Observation, bool, Dict[str, Any]]:
+        cmd = action_to_osworld_command(action, *self._last_size)
+        raw_obs, _reward, done, info = self.env.step(cmd["command"], self.action_pause_s)
+        obs = _decode_screenshot_observation(raw_obs)
+        self._last_size = (obs.width, obs.height)
+        return obs, bool(done), dict(info or {})
+
+    def evaluate(self) -> float:
+        return float(self.env.evaluate())
 
 
 def load_osworld_tasks(

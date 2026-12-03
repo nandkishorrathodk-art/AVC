@@ -1,0 +1,152 @@
+# Pure-RGB VLA Data Provenance & License Gate Manifest
+# Enforces commercial-safe dataset governance per Ace Pure-RGB VLA Roadmap (Phase 8).
+# Approved training licenses: Apache-2.0, MIT, CC-BY-4.0, First-Party-Owned.
+
+version: 1
+policy:
+  fail_closed: true
+  allowed_commercial_licenses:
+    - "Apache-2.0"
+    - "MIT"
+    - "CC-BY-4.0"
+    - "First-Party-Owned"
+
+datasets:
+  # --- Approved Commercial Training Sources ---
+  os-atlas:
+    license: "Apache-2.0"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage1_grounding"
+    notes: "13M+ GUI elements across Windows, Linux, macOS, Android, and Web."
+
+  showui-desktop:
+    license: "Apache-2.0"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage1_token_pruning"
+    notes: "ShowUI desktop screenshots and grounding annotations."
+
+  showui-web:
+    license: "Apache-2.0"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage1_token_pruning"
+    notes: "ShowUI web screenshots and grounding annotations."
+
+  agentnet:
+    license: "MIT"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage2_trajectory_bc"
+    notes: "22.6K cross-OS tasks; strip reasoning chains for single-pass Pure-RGB VLA."
+
+  figmatrace:
+    license: "CC-BY-4.0"
+    attribution_required: true
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage2_trajectory_bc"
+    notes: "3,469 creative-tool trajectories; preserve CC-BY-4.0 attribution."
+
+  proprietary-recorded-demos:
+    license: "First-Party-Owned"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage2_stage3_core"
+    notes: "First-party Phase 2 native recorder LeRobot v3.0 pure-RGB demonstrations."
+
+  windows-ui-affordance:
+    license: "First-Party-Owned"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage1_local_affordance"
+    notes: "First-party local Windows 11 procedural UI affordance manifest (data/manifest.json)."
+
+  synthetic-desktop-workflows:
+    license: "First-Party-Owned"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage1_action_schema"
+    notes: "First-party procedurally generated desktop action schema workflows."
+
+  # --- Blocked / Held Training Sources ---
+  scalecua-data:
+    license: "UNSTATED"
+    status: "hold"
+    allow_train: false
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "hold_legal_review"
+    notes: "Do not ingest into commercial weights until upstream license is clarified."
+
+  weblinx:
+    license: "CC-BY-NC-SA-4.0"
+    status: "excluded"
+    allow_train: false
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "excluded_non_commercial"
+    notes: "Non-commercial license; excluded from commercial training runs."
+
+  open-vla-rlds:
+    license: "Llama-2-Community"
+    status: "excluded"
+    allow_train: false
+    eval_only: false
+    pure_rgb_compatible: false
+    role: "excluded_license_and_domain"
+    notes: "Llama-2 weight restriction and robotics RLDS overhead."
+
+  # --- Strictly Held-Out Evaluation Benchmarks ---
+  showdown-clicks-dev:
+    license: "MIT"
+    status: "held_out_eval_only"
+    allow_train: false
+    eval_only: true
+    pure_rgb_compatible: true
+    role: "eval_only"
+    notes: "557 held-out macOS clicks; strictly forbidden in training mixtures."
+
+  osworld-verified:
+    license: "Apache-2.0"
+    status: "held_out_eval_only"
+    allow_train: false
+    eval_only: true
+    pure_rgb_compatible: true
+    role: "eval_only"
+    notes: "369 held-out VM tasks; pure-RGB screenshot mode only, never train on it."
+
+  osworld-verified-trajectories:
+    license: "MIT"
+    status: "held_out_eval_only"
+    allow_train: false
+    eval_only: true
+    pure_rgb_compatible: true
+    role: "eval_only"
+    notes: "OSWorld-Verified trajectories; upstream card prohibits training use."
+
+  screenspot-pro:
+    license: "Apache-2.0"
+    status: "held_out_eval_only"
+    allow_train: false
+    eval_only: true
+    pure_rgb_compatible: true
+    role: "eval_only"
+    notes: "High-resolution dense grounding benchmark; strictly held-out evaluation only."

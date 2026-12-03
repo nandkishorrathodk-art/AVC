@@ -25,6 +25,7 @@ from PIL import Image
 
 from avcs.eval.osworld_runner import (
     OSWorldObservationContract,
+    PureRGBOSWorldHTTPAdapter,
     generate_osworld_smoke_tasks,
     load_osworld_tasks,
     run_osworld_eval,
@@ -226,6 +227,7 @@ def run_phase1_gate(
     checkpoint_path: Optional[str] = None,
     openvino_dir: Optional[str] = None,
     ov_device: str = "CPU",
+    osworld_server_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Runs complete Phase 1 Gate 1 checks and persists the baseline leaderboard artifact."""
     cfg = load_phase1_config(config_path)
@@ -341,14 +343,23 @@ def run_phase1_gate(
         osw_tasks = generate_osworld_smoke_tasks(count=osworld_tasks_limit)
         osw_source = "cleanroom_synthetic_smoke"
     rollout_log = str(Path(output_path).parent / "phase1_osworld_smoke_rollouts.jsonl")
+    osw_env = (
+        PureRGBOSWorldHTTPAdapter(server_url=osworld_server_url, contract=contract)
+        if osworld_server_url
+        else None
+    )
     osw_report = run_osworld_eval(
         agent=agent,
         tasks=osw_tasks,
+        env=osw_env,
         contract=contract,
         rollout_log_path=rollout_log,
         max_steps_override=int(osw_cfg.get("max_steps_per_task", 15)),
     )
     osw_report["dataset_source"] = osw_source
+    osw_report["evaluation_mode"] = "live_osworld_vm" if osw_env is not None else "offline_mock"
+    if osworld_server_url:
+        osw_report["osworld_server_url"] = osworld_server_url
     osw_report.pop("tasks", None)
 
     harness_passed = bool(
@@ -375,6 +386,10 @@ def run_phase1_gate(
         gate1_blockers.append("ScreenSpot-Pro real evaluation data was unavailable")
     if osw_source == "cleanroom_synthetic_smoke":
         gate1_blockers.append("OSWorld-Verified real task manifest was unavailable")
+    elif osw_report.get("evaluation_mode") == "offline_mock":
+        gate1_blockers.append(
+            "OSWorld-Verified used offline_mock rather than a live Pure-RGB VM (--osworld-server-url)"
+        )
     if not harness_passed:
         gate1_blockers.append("one or more protocol, lifecycle, or pure-RGB harness checks failed")
     if not accuracy_gate_passed:
@@ -935,6 +950,12 @@ def main() -> None:
     parser.add_argument("--openvino-dir", type=str, default=None, help="OpenVINO IR directory used with --checkpoint")
     parser.add_argument("--ov-device", type=str, default="CPU", help="OpenVINO device (CPU, GPU, AUTO)")
     parser.add_argument(
+        "--osworld-server-url",
+        type=str,
+        default=None,
+        help="Live OSWorld Pure-RGB VM HTTP server URL (e.g. http://127.0.0.1:5000)",
+    )
+    parser.add_argument(
         "--integrate-showdown-report",
         type=str,
         default=None,
@@ -950,8 +971,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.integrate_showdown_report is not None:
-        if args.checkpoint or args.smoke or args.openvino_dir:
-            parser.error("--integrate-showdown-report cannot be combined with --checkpoint, --openvino-dir, or --smoke")
+        if args.checkpoint or args.smoke or args.openvino_dir or args.osworld_server_url:
+            parser.error(
+                "--integrate-showdown-report cannot be combined with --checkpoint, --openvino-dir, --osworld-server-url, or --smoke"
+            )
         res = integrate_showdown_report(
             report_path=args.integrate_showdown_report,
             leaderboard_path=args.leaderboard or args.output,
@@ -969,6 +992,7 @@ def main() -> None:
             checkpoint_path=args.checkpoint,
             openvino_dir=args.openvino_dir,
             ov_device=args.ov_device,
+            osworld_server_url=args.osworld_server_url,
         )
     print(f"PHASE1-GATE1: {'PASS' if res['gate1_passed'] else 'FAIL'} -> {args.output}")
 
