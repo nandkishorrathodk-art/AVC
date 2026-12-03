@@ -241,7 +241,7 @@ def run_phase1_gate(
         required_sources = {
             "Showdown-Clicks RGB dataset": Path(str(sd_cfg.get("data_path", "data/showdown-clicks-dev/data.csv"))).is_file(),
             "ScreenSpot-Pro annotations": any(
-                Path(str(ss_cfg.get("data_dir", "data/screenspot-pro"))).glob("*.json*")
+                Path(str(ss_cfg.get("data_dir", "data/screenspot-pro"))).rglob("*.json*")
             ),
             "OSWorld-Verified task manifest": any(
                 Path(str(osw_cfg.get("manifest_dir", "data/osworld-verified"))).rglob("*.json")
@@ -325,7 +325,7 @@ def run_phase1_gate(
     sd_report.pop("results", None)
 
     ss_dir = Path(str(ss_cfg.get("data_dir", "data/screenspot-pro")))
-    if ss_dir.exists() and list(ss_dir.glob("*.json*")):
+    if ss_dir.exists() and list(ss_dir.rglob("*.json*")):
         ss_samples = load_screenspot_pro(str(ss_dir), limit=screenspot_limit)
         ss_source = str(ss_dir)
     else:

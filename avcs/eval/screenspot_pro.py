@@ -71,32 +71,52 @@ def load_screenspot_pro(
     if not root.exists():
         raise FileNotFoundError(f"ScreenSpot-Pro directory not found: {root}")
 
-    annotation_files = sorted(list(root.glob("*.json")) + list(root.glob("*.jsonl")))
+    annotation_files = sorted(
+        set(list(root.rglob("*.json")) + list(root.rglob("*.jsonl")))
+    )
     if not annotation_files:
         raise FileNotFoundError(f"No JSON/JSONL annotation manifests found inside {root}")
 
-    records: List[Dict[str, Any]] = []
+    records_with_ctx: List[Tuple[Dict[str, Any], Path]] = []
     for ann_file in annotation_files:
         if ann_file.suffix.lower() == ".jsonl":
             with open(ann_file, "r", encoding="utf-8") as f:
                 for line in f:
                     if line.strip():
-                        records.append(json.loads(line))
+                        obj = json.loads(line)
+                        if isinstance(obj, dict) and ("bbox" in obj or "target_bbox" in obj):
+                            records_with_ctx.append((obj, ann_file))
         else:
             with open(ann_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-                if isinstance(loaded, list):
-                    records.extend(loaded)
-                elif isinstance(loaded, dict) and isinstance(loaded.get("samples"), list):
-                    records.extend(loaded["samples"])
+                items = (
+                    loaded
+                    if isinstance(loaded, list)
+                    else (loaded.get("samples") if isinstance(loaded, dict) and isinstance(loaded.get("samples"), list) else [])
+                )
+                for obj in items:
+                    if isinstance(obj, dict) and ("bbox" in obj or "target_bbox" in obj):
+                        records_with_ctx.append((obj, ann_file))
+
+    if not records_with_ctx:
+        raise FileNotFoundError(f"No ScreenSpot-Pro annotation records with bbox found under {root}")
 
     samples: List[ScreenSpotProSample] = []
-    for idx, rec in enumerate(records):
+    for idx, (rec, ann_file) in enumerate(records_with_ctx):
         if limit is not None and limit > 0 and len(samples) >= limit:
             break
 
         img_rel = str(rec.get("img_filename") or rec.get("image_path") or rec.get("image") or "").strip()
         img_path = Path(img_rel) if (img_rel and Path(img_rel).is_absolute()) else (root / img_rel)
+        if img_rel and not img_path.exists():
+            for candidate in (
+                root / "images" / img_rel,
+                ann_file.parent / img_rel,
+                ann_file.parent.parent / "images" / img_rel,
+            ):
+                if candidate.exists():
+                    img_path = candidate
+                    break
         img_bytes: Optional[bytes] = None
         sw, sh = 1920, 1080
         if img_rel and img_path.exists():
@@ -113,8 +133,10 @@ def load_screenspot_pro(
         vals = [float(v) for v in raw_bbox[:4]]
         if max(abs(v) for v in vals) <= 1.0:
             bx1, by1, bx2, by2 = vals[0] * sw, vals[1] * sh, vals[2] * sw, vals[3] * sh
-        elif len(raw_bbox) == 4 and (vals[2] < vals[0] or vals[3] < vals[1]) and not rec.get("bbox_is_xyxy", False):
-            # Treat ambiguous tiny third/fourth components as [x, y, w, h] if marked
+        elif rec.get("bbox_format") == "xywh" or (
+            len(raw_bbox) == 4 and (vals[2] < vals[0] or vals[3] < vals[1]) and not rec.get("bbox_is_xyxy", False)
+        ):
+            # Treat explicit xywh or ambiguous tiny third/fourth components as [x, y, w, h]
             bx1, by1 = vals[0], vals[1]
             bx2, by2 = vals[0] + vals[2], vals[1] + vals[3]
         else:
@@ -130,7 +152,7 @@ def load_screenspot_pro(
             ScreenSpotProSample(
                 id=str(rec.get("id") or f"sspro_{idx:04d}"),
                 instruction=str(rec.get("instruction") or rec.get("query") or ""),
-                app_category=str(rec.get("application") or rec.get("category") or rec.get("group") or "desktop"),
+                app_category=str(rec.get("application") or rec.get("category") or rec.get("group") or ann_file.stem or "desktop"),
                 target_bbox=bbox,
                 target_center=((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2),
                 screen_size=(sw, sh),
