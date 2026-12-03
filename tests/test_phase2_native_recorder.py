@@ -562,7 +562,7 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
 
     capture = RepeatingTimestampCapture()
     recorder = ZeroLagWindowsRecorder(
-        RecorderConfig(backend="synthetic", target_fps=1000.0),
+        RecorderConfig(backend="synthetic", target_fps=1000.0, max_sync_target_ms=25.0),
         capture_adapter=capture,
         backend_name="wgc",
         use_os_raw_input=False,
@@ -581,6 +581,21 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
     assert latest is not None and latest.seq == 2
     assert latest.present_ns == 4_000_000
     assert latest.last_verified_ns >= latest.present_ns
+
+    # Under the strict <5ms Gate 2 target, static WGC checks stay under 4ms.
+    strict_capture = RepeatingTimestampCapture()
+    strict_recorder = ZeroLagWindowsRecorder(
+        RecorderConfig(backend="synthetic", target_fps=60.0, max_sync_target_ms=5.0),
+        capture_adapter=strict_capture,
+        backend_name="wgc",
+        use_os_raw_input=False,
+    )
+    strict_capture.stop_event = strict_recorder._stop_event
+    strict_thread = __import__("threading").Thread(target=strict_recorder._capture_loop)
+    strict_thread.start()
+    strict_thread.join(timeout=1.0)
+    assert not strict_thread.is_alive()
+    assert all(timeout <= 0.004 for timeout in strict_capture.timeouts)
 
 
 def test_static_screen_last_verified_ns_passes_25ms_gate_with_strict_causality(tmp_path):
@@ -786,7 +801,120 @@ def test_pr1_d011_segment_episodes_unique_mp4_and_default_qa_budget(tmp_path):
     assert any("25.00ms budget" in issue for issue in qa_default["issues"])
 
 
+def test_wgc_adapter_defers_rgb_conversion_and_restores_cv2_threads(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import avcs.data.native_recorder as native_recorder
 
+    cv2 = pytest.importorskip("cv2")
+    orig_threads = int(cv2.getNumThreads())
 
+    class _FakeControl:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class _FakeWindowsCapture:
+        instance = None
+
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            self.handlers = {}
+            self.control = _FakeControl()
+            _FakeWindowsCapture.instance = self
+
+        def event(self, fn):
+            self.handlers[fn.__name__] = fn
+            return fn
+
+        def emit_bgra(self, value: int) -> None:
+            frame = SimpleNamespace(frame_buffer=np.full((8, 12, 4), value, dtype=np.uint8))
+            self.handlers["on_frame_arrived"](frame, self.control)
+
+        def start(self) -> None:
+            self.emit_bgra(10)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "windows_capture",
+        SimpleNamespace(
+            CaptureControl=_FakeControl,
+            Frame=object,
+            InternalCaptureControl=_FakeControl,
+            WindowsCapture=_FakeWindowsCapture,
+        ),
+    )
+
+    convert_calls = {"n": 0}
+    orig_convert = native_recorder._wgc_frame_to_rgb
+
+    def _counting_convert(buf):
+        convert_calls["n"] += 1
+        return orig_convert(buf)
+
+    monkeypatch.setattr(native_recorder, "_wgc_frame_to_rgb", _counting_convert)
+
+    adapter = native_recorder._WGCCaptureAdapter().open()
+    try:
+        cap = _FakeWindowsCapture.instance
+        assert cap is not None
+        assert int(cv2.getNumThreads()) <= 1
+
+        # Multiple unconsumed callbacks do not run BGRA->RGB conversion eagerly.
+        cap.emit_bgra(20)
+        cap.emit_bgra(30)
+        assert convert_calls["n"] == 0
+
+        rgb1, _, seq1 = adapter.grab_with_timestamp(timeout_s=0.0)
+        assert seq1 == 3
+        assert rgb1.shape == (8, 12, 3)
+        assert int(rgb1[0, 0, 0]) == 30
+        assert convert_calls["n"] == 1
+
+        # Repeating a read on the same sequence reuses the cached RGB array.
+        rgb2, _, seq2 = adapter.grab_with_timestamp(timeout_s=0.0)
+        assert seq2 == seq1
+        assert np.array_equal(rgb2, rgb1)
+        assert convert_calls["n"] == 1
+
+        # grab_raw_with_timestamp returns None on unchanged sequence and skips RGB conversion.
+        raw_none, _, raw_seq_none, _ = adapter.grab_raw_with_timestamp(timeout_s=0.0, last_seq=seq1)
+        assert raw_none is None
+        assert raw_seq_none == seq1
+        assert convert_calls["n"] == 1
+
+        cap.emit_bgra(40)
+        raw_bgra, _, raw_seq, pix_fmt = adapter.grab_raw_with_timestamp(timeout_s=0.0, last_seq=seq1)
+        assert pix_fmt == "bgra"
+        assert raw_seq == 4
+        assert raw_bgra is not None and raw_bgra.shape == (8, 12, 4)
+        assert convert_calls["n"] == 1
+
+        # Ring buffer holds raw_bgra without converting until ensure_jpeg_bytes() materializes a bound step.
+        ring = PreActionFrameRingBuffer(capacity=4)
+        first_buf = raw_bgra.copy()
+        entry = ring.push_frame(first_buf, present_ns=1_000_000, copy_rgb=False, pixel_format=pix_fmt)
+        for idx in range(2, 5):
+            ring.push_frame(raw_bgra.copy(), present_ns=idx * 1_000_000, copy_rgb=False, pixel_format=pix_fmt)
+        recycled = ring.acquire_buffer(raw_bgra.shape, raw_bgra.dtype)
+        assert recycled is first_buf  # Unbound oldest slot reused without new allocation
+
+        ring.push_frame(recycled, present_ns=5_000_000, copy_rgb=False, pixel_format=pix_fmt)
+        bound_entry = ring.bind_pre_action_frame(6_000_000, min_margin_ns=0)
+        assert bound_entry is not None and bound_entry.bound is True
+        assert entry.raw_rgb is None and entry.raw_bgra is None
+        assert bound_entry.raw_rgb is None and bound_entry.raw_bgra is not None
+        assert bound_entry.preview_32x32.shape == (32, 32, 3)
+        assert convert_calls["n"] == 1
+        jpeg_bytes = bound_entry.ensure_jpeg_bytes()
+        assert len(jpeg_bytes) > 0
+        assert convert_calls["n"] == 2
+        assert bound_entry.raw_bgra is None
+    finally:
+        adapter.close()
+
+    assert int(cv2.getNumThreads()) == orig_threads
 
 

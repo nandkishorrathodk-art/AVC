@@ -101,6 +101,8 @@ class CapturedFrame:
     preview_32x32: np.ndarray
     image_bytes: bytes = b""
     raw_rgb: Optional[np.ndarray] = None
+    raw_bgra: Optional[np.ndarray] = None
+    bound: bool = False
     _encode_size: Optional[Tuple[int, int]] = None
     _jpeg_quality: int = 85
     last_verified_ns: int = 0
@@ -110,18 +112,22 @@ class CapturedFrame:
             self.last_verified_ns = self.present_ns
 
     def ensure_jpeg_bytes(self) -> bytes:
-        """Lazily compresses the buffered RGB frame to JPEG only when bound to an action step."""
+        """Lazily converts BGRA if needed and compresses to JPEG only when bound to an action step."""
         if self.image_bytes:
             return self.image_bytes
-        if self.raw_rgb is None:
+        rgb = self.raw_rgb
+        if rgb is None and self.raw_bgra is not None:
+            rgb = _wgc_frame_to_rgb(self.raw_bgra)
+        if rgb is None:
             return b""
-        pil = Image.fromarray(self.raw_rgb, mode="RGB")
+        pil = Image.fromarray(rgb, mode="RGB")
         if self._encode_size is not None and pil.size != self._encode_size:
             pil = pil.resize(self._encode_size, Image.Resampling.BILINEAR)
         buf = io.BytesIO()
         pil.save(buf, format="JPEG", quality=self._jpeg_quality)
         self.image_bytes = buf.getvalue()
         self.raw_rgb = None
+        self.raw_bgra = None
         return self.image_bytes
 
 
@@ -182,6 +188,31 @@ def _enable_windows_dpi_awareness() -> float:
     except Exception:
         pass
     return 1.0
+
+
+def _set_windows_timer_throttling(disable_throttling: bool) -> bool:
+    """Preserves 1ms Win32 timer resolution when the recorder terminal is minimized or backgrounded."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        class _ProcessPowerThrottlingState(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("ControlMask", wintypes.ULONG),
+                ("StateMask", wintypes.ULONG),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        control_mask = 0x5 if disable_throttling else 0x0
+        state = _ProcessPowerThrottlingState(1, control_mask, 0)
+        return bool(k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state)))
+    except Exception:
+        return False
 
 
 class _MSSCaptureAdapter(BaseCaptureAdapter):
@@ -288,9 +319,15 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
     """Windows.Graphics.Capture (`windows_capture`) zero-lag backend when installed."""
 
     def __init__(self) -> None:
+        self._bgra_slots: List[Optional[np.ndarray]] = [None, None, None]
+        self._latest_slot: int = -1
+        self._reader_slot: int = -1
         self._latest: Optional[np.ndarray] = None
         self._latest_ns: int = 0
         self._frame_seq: int = 0
+        self._cached_rgb: Optional[np.ndarray] = None
+        self._cached_rgb_seq: int = 0
+        self._prev_cv2_threads: Optional[int] = None
         self._lock = threading.Lock()
         self._frame_changed = threading.Condition(self._lock)
         self._last_grabbed_seq: int = 0
@@ -303,19 +340,50 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
         dpi_scale = _enable_windows_dpi_awareness()
         from windows_capture import CaptureControl, Frame, InternalCaptureControl, WindowsCapture  # type: ignore[import-not-found]
 
+        # OpenCV defaults to spinning a full CPU thread pool per cvtColor call,
+        # inflating process CPU overhead on desktop-sized frames.
+        try:
+            import cv2
+
+            prev_threads = int(cv2.getNumThreads())
+            if prev_threads != 0:
+                self._prev_cv2_threads = prev_threads
+                cv2.setNumThreads(0)
+        except Exception:
+            self._prev_cv2_threads = None
+
         capture = WindowsCapture(cursor_capture=True, draw_border=False)
 
         @capture.event
         def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl) -> None:
             captured_ns = time.perf_counter_ns()
             self._control = capture_control
-            buf = _wgc_frame_to_rgb(frame.frame_buffer)
+            src = np.asarray(frame.frame_buffer, dtype=np.uint8)
+            if src.ndim != 3 or src.shape[2] not in (3, 4):
+                raise ValueError(f"Expected HxWx3/4 WGC frame, got {src.shape}")
+
+            # Copy into a free preallocated raw slot and defer BGRA->RGB conversion
+            # until a consumer actually reads the frame.
             with self._frame_changed:
-                self._latest = buf
+                cur_latest = self._latest_slot
+                cur_reader = self._reader_slot
+            write_slot = 0
+            for cand in (0, 1, 2):
+                if cand != cur_latest and cand != cur_reader:
+                    write_slot = cand
+                    break
+            slot = self._bgra_slots[write_slot]
+            if slot is None or slot.shape != src.shape:
+                slot = np.empty_like(src)
+                self._bgra_slots[write_slot] = slot
+            np.copyto(slot, src)
+
+            with self._frame_changed:
+                self._latest_slot = write_slot
                 self._latest_ns = captured_ns
                 self._frame_seq += 1
                 if self._geo is None:
-                    self._geo = DisplayGeometry(0, 0, buf.shape[1], buf.shape[0], dpi_scale, True)
+                    self._geo = DisplayGeometry(0, 0, int(src.shape[1]), int(src.shape[0]), dpi_scale, True)
                 self._frame_changed.notify_all()
             self._event.set()
 
@@ -330,31 +398,85 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
         self._thread.start()
         self._event.wait(timeout=3.0)
         if self._geo is None:
+            self.close()
             raise RuntimeError("Windows.Graphics.Capture did not deliver initial frame within 3s")
         return self
 
-    def grab_with_timestamp(self, timeout_s: float = 0.0) -> Tuple[np.ndarray, int, int]:
-        """Waits up to `timeout_s` for a fresh WGC callback and returns (rgb, captured_ns, seq)."""
-        if self._thread is None:
+    def _wait_ready_locked(self, timeout_s: float) -> None:
+        if timeout_s > 0.0 and self._frame_seq <= self._last_grabbed_seq:
+            self._frame_changed.wait(timeout=timeout_s)
+        if self._latest_slot < 0 and self._latest is None:
+            raise RuntimeError("No WGC frame buffered")
+
+    def grab_raw_with_timestamp(
+        self,
+        timeout_s: float = 0.0,
+        *,
+        last_seq: int = -1,
+        buffer_provider: Optional[Callable[[Tuple[int, ...], Any], np.ndarray]] = None,
+    ) -> Tuple[Optional[np.ndarray], int, int, str]:
+        """Waits up to `timeout_s`; returns `(None, latest_ns, seq, fmt)` when `seq == last_seq`."""
+        if self._thread is None and self._latest_slot < 0 and self._latest is None:
             self.open()
         with self._frame_changed:
-            if timeout_s > 0.0 and self._frame_seq <= self._last_grabbed_seq:
-                self._frame_changed.wait_for(
-                    lambda: self._frame_seq > self._last_grabbed_seq or self._latest is None,
-                    timeout=timeout_s,
-                )
-            if self._latest is None:
-                raise RuntimeError("No WGC frame buffered")
-            self._last_grabbed_seq = self._frame_seq
-            return self._latest, self._latest_ns, self._frame_seq
+            self._wait_ready_locked(timeout_s)
+            seq = self._frame_seq
+            latest_ns = self._latest_ns
+            self._last_grabbed_seq = seq
+            if seq == last_seq:
+                fmt = "rgb" if self._latest_slot < 0 else "bgra"
+                return None, latest_ns, seq, fmt
+            if self._latest_slot < 0:
+                assert self._latest is not None
+                return self._latest, latest_ns, seq, "rgb"
+            self._reader_slot = self._latest_slot
+            slot_buf = self._bgra_slots[self._reader_slot]
+
+        try:
+            assert slot_buf is not None
+            if buffer_provider is not None:
+                raw_copy = buffer_provider(slot_buf.shape, slot_buf.dtype)
+                np.copyto(raw_copy, slot_buf)
+            else:
+                raw_copy = slot_buf.copy()
+            fmt = "bgra" if raw_copy.shape[2] == 4 else "bgr"
+        finally:
+            with self._frame_changed:
+                self._reader_slot = -1
+        return raw_copy, latest_ns, seq, fmt
+
+    def grab_with_timestamp(self, timeout_s: float = 0.0) -> Tuple[np.ndarray, int, int]:
+        """Waits up to `timeout_s` for a fresh WGC callback and returns (rgb, captured_ns, seq)."""
+        if self._thread is None and self._latest_slot < 0 and self._latest is None:
+            self.open()
+        with self._frame_changed:
+            self._wait_ready_locked(timeout_s)
+            seq = self._frame_seq
+            latest_ns = self._latest_ns
+            self._last_grabbed_seq = seq
+            if self._latest_slot < 0:
+                assert self._latest is not None
+                return self._latest, latest_ns, seq
+            if self._cached_rgb is not None and self._cached_rgb_seq == seq:
+                return self._cached_rgb, latest_ns, seq
+            self._reader_slot = self._latest_slot
+            slot_buf = self._bgra_slots[self._reader_slot]
+
+        try:
+            assert slot_buf is not None
+            rgb = _wgc_frame_to_rgb(slot_buf)
+            with self._frame_changed:
+                if seq == self._frame_seq or self._cached_rgb_seq < seq:
+                    self._cached_rgb = rgb
+                    self._cached_rgb_seq = seq
+        finally:
+            with self._frame_changed:
+                self._reader_slot = -1
+        return rgb, latest_ns, seq
 
     def grab(self) -> np.ndarray:
-        if self._thread is None:
-            self.open()
-        with self._lock:
-            if self._latest is None:
-                raise RuntimeError("No WGC frame buffered")
-            return self._latest.copy()
+        rgb, _, _ = self.grab_with_timestamp(timeout_s=0.0)
+        return rgb.copy()
 
     def close(self) -> None:
         if self._control is not None:
@@ -363,6 +485,14 @@ class _WGCCaptureAdapter(BaseCaptureAdapter):
             except Exception:
                 pass
             self._control = None
+        if self._prev_cv2_threads is not None:
+            try:
+                import cv2
+
+                cv2.setNumThreads(self._prev_cv2_threads)
+            except Exception:
+                pass
+            self._prev_cv2_threads = None
 
     def get_geometry(self) -> DisplayGeometry:
         if self._geo is None:
@@ -431,8 +561,11 @@ def select_capture_backend(
     raise RuntimeError(f"Requested capture backend '{req}' unavailable ({'; '.join(errors)})")
 
 
+_PREVIEW_GRID_CACHE: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+
+
 class PreActionFrameRingBuffer:
-    """Thread-safe monotonic ring buffer binding pre-action RGB frames to input events."""
+    """Thread-safe monotonic ring buffer binding pre-action frames to input events."""
 
     def __init__(
         self,
@@ -448,11 +581,19 @@ class PreActionFrameRingBuffer:
         self._seq = 0
 
     @staticmethod
-    def _downscale_32x32(rgb: np.ndarray) -> np.ndarray:
-        h, w = rgb.shape[:2]
-        ys = np.linspace(0, max(0, h - 1), 32, dtype=np.int64)
-        xs = np.linspace(0, max(0, w - 1), 32, dtype=np.int64)
-        return rgb[np.ix_(ys, xs)].astype(np.float32)
+    def _downscale_32x32(frame: np.ndarray, *, pixel_format: str = "rgb") -> np.ndarray:
+        h, w = int(frame.shape[0]), int(frame.shape[1])
+        grid = _PREVIEW_GRID_CACHE.get((h, w))
+        if grid is None:
+            ys = np.linspace(0, max(0, h - 1), 32, dtype=np.int64)
+            xs = np.linspace(0, max(0, w - 1), 32, dtype=np.int64)
+            grid = (ys, xs)
+            _PREVIEW_GRID_CACHE[(h, w)] = grid
+        ys, xs = grid
+        sampled = frame[np.ix_(ys, xs)]
+        if pixel_format in ("bgra", "bgr"):
+            sampled = sampled[:, :, 2::-1]
+        return sampled.astype(np.float32)
 
     def push_frame(
         self,
@@ -462,10 +603,15 @@ class PreActionFrameRingBuffer:
         *,
         copy_rgb: bool = True,
         cached_preview: Optional[np.ndarray] = None,
+        pixel_format: str = "rgb",
     ) -> CapturedFrame:
-        if rgb.ndim != 3 or rgb.shape[2] != 3:
-            raise ValueError(f"Expected RGB (H, W, 3) frame, got shape {rgb.shape}")
-        preview = cached_preview if cached_preview is not None else self._downscale_32x32(rgb)
+        fmt = str(pixel_format).lower()
+        if fmt not in ("rgb", "bgra", "bgr"):
+            raise ValueError(f"Unsupported pixel_format {pixel_format!r}")
+        expected_channels = (4,) if fmt == "bgra" else (3,)
+        if rgb.ndim != 3 or rgb.shape[2] not in expected_channels:
+            raise ValueError(f"Expected {fmt.upper()} frame, got shape {rgb.shape}")
+        preview = cached_preview if cached_preview is not None else self._downscale_32x32(rgb, pixel_format=fmt)
         raw_ref = rgb.copy() if copy_rgb else rgb
         raw_ns = time.perf_counter_ns() if present_ns is None else int(present_ns)
         with self._lock:
@@ -479,7 +625,8 @@ class PreActionFrameRingBuffer:
                 height=int(rgb.shape[0]),
                 dpi_scale=float(dpi_scale),
                 preview_32x32=preview,
-                raw_rgb=raw_ref,
+                raw_rgb=raw_ref if fmt == "rgb" else None,
+                raw_bgra=raw_ref if fmt in ("bgra", "bgr") else None,
                 _encode_size=self._encode_size,
                 _jpeg_quality=self._jpeg_quality,
                 last_verified_ns=mono_ns,
@@ -504,6 +651,21 @@ class PreActionFrameRingBuffer:
             latest.last_verified_ns = max(latest.last_verified_ns, latest.present_ns, ts)
             return latest.last_verified_ns
 
+    def acquire_buffer(self, shape: Tuple[int, ...], dtype: Any = np.uint8) -> np.ndarray:
+        """Reuses an unbound evicted ring buffer slot when full, avoiding fresh allocations."""
+        with self._lock:
+            maxlen = self._frames.maxlen
+            if maxlen is not None and len(self._frames) >= maxlen:
+                oldest = self._frames[0]
+                if not oldest.bound:
+                    buf = oldest.raw_bgra if oldest.raw_bgra is not None else oldest.raw_rgb
+                    if buf is not None and buf.shape == shape and buf.dtype == dtype:
+                        self._frames.popleft()
+                        oldest.raw_bgra = None
+                        oldest.raw_rgb = None
+                        return buf
+        return np.empty(shape, dtype=dtype)
+
     def bind_pre_action_frame(
         self,
         action_event_ns: int,
@@ -514,6 +676,7 @@ class PreActionFrameRingBuffer:
         with self._lock:
             for frame in reversed(self._frames):
                 if frame.present_ns <= deadline_ns:
+                    frame.bound = True
                     return frame
         return None
 
@@ -1152,6 +1315,7 @@ class RawInputActionAssembler:
             return None
 
         self._last_action_event_ns = mono_event_ns
+        frame.bound = True
         diff_ratio = PreActionFrameRingBuffer.compute_pixel_diff_ratio(self._prev_bound_frame, frame)
         self._prev_bound_frame = frame
 
@@ -1384,25 +1548,51 @@ class ZeroLagWindowsRecorder:
 
     def _capture_loop(self) -> None:
         interval_s = 1.0 / max(1.0, float(self.config.target_fps))
+        has_raw_grab = callable(getattr(self.capture, "grab_raw_with_timestamp", None))
         has_ts_grab = hasattr(self.capture, "grab_with_timestamp")
         last_seq = -1
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
             try:
-                if has_ts_grab:
-                    wait_s = max(interval_s, WGC_STATIC_VERIFY_INTERVAL_S) if self.backend_name == "wgc" else interval_s
-                    rgb, cap_ns, frame_seq = self.capture.grab_with_timestamp(timeout_s=wait_s)
+                if has_raw_grab or has_ts_grab:
+                    if self.backend_name == "wgc":
+                        if float(self.config.max_sync_target_ms) > 5.0:
+                            wait_s = max(interval_s, WGC_STATIC_VERIFY_INTERVAL_S)
+                        else:
+                            strict_budget_s = max(0.001, float(self.config.max_sync_target_ms) * 0.5 / 1000.0)
+                            wait_s = min(interval_s, strict_budget_s)
+                    else:
+                        wait_s = interval_s
+
+                    if has_raw_grab:
+                        raw_buf, cap_ns, frame_seq, pix_fmt = self.capture.grab_raw_with_timestamp(
+                            timeout_s=wait_s,
+                            last_seq=last_seq,
+                            buffer_provider=self.ring_buffer.acquire_buffer,
+                        )
+                    else:
+                        raw_buf, cap_ns, frame_seq = self.capture.grab_with_timestamp(timeout_s=wait_s)
+                        pix_fmt = "rgb"
+
                     poll_ns = time.perf_counter_ns()
                     self._capture_polls += 1
-                    if frame_seq != last_seq:
-                        self.ring_buffer.push_frame(
-                            rgb,
+                    if frame_seq != last_seq and raw_buf is not None:
+                        entry = self.ring_buffer.push_frame(
+                            raw_buf,
                             dpi_scale=self.geometry.dpi_scale,
                             present_ns=cap_ns,
                             copy_rgb=False,
+                            pixel_format=pix_fmt,
                         )
                         last_seq = frame_seq
                         self._frames_captured += 1
+                        # Confirm WGC seq is still unchanged after buffer copy/preview.
+                        cur_seq = getattr(self.capture, "_frame_seq", frame_seq)
+                        if cur_seq == frame_seq:
+                            self.ring_buffer.mark_latest_verified(
+                                time.perf_counter_ns(),
+                                expected_seq=entry.seq,
+                            )
                     else:
                         # Static screen: skip duplicate pixel storage, but advance
                         # last_verified_ns so staleness measures display confirmation age.
@@ -1441,7 +1631,9 @@ class ZeroLagWindowsRecorder:
         )
 
         winmm = None
+        throttling_disabled = False
         if sys.platform == "win32":
+            throttling_disabled = _set_windows_timer_throttling(True)
             try:
                 winmm = ctypes.windll.winmm
                 winmm.timeBeginPeriod(1)
@@ -1504,6 +1696,8 @@ class ZeroLagWindowsRecorder:
                     winmm.timeEndPeriod(1)
                 except Exception:
                     pass
+            if throttling_disabled:
+                _set_windows_timer_throttling(False)
 
         elapsed_s = max(1e-6, (time.perf_counter_ns() - start_ns) / 1_000_000_000.0)
         process_cpu_s = max(0.0, time.process_time() - process_cpu_start_s)
