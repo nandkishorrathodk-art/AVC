@@ -17,13 +17,13 @@ import argparse
 import gc
 import importlib.util
 import json
-import os
+import math
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import zipfile
 
 import numpy as np
@@ -68,11 +68,120 @@ def _cosine_similarity(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(torch.dot(af, bf).item() / denom)
 
 
-def _try_nncf_compress(ov_model: Any, *, mode_name: str, group_size: int = 128) -> Tuple[Any, str]:
+DEFAULT_MIN_LM_COS_SIM = 0.95
+DEFAULT_MIN_VISUAL_COS_SIM = 0.99
+
+_NNCF_SENSITIVITY_METRIC_NAMES = (
+    "weight_quantization_error",
+    "hessian_input_activation",
+    "mean_activation_variance",
+    "max_activation_variance",
+    "mean_activation_magnitude",
+)
+_SUPPORTED_NNCF_MODES = ("int4_sym", "int4_asym", "int8", "int8_sym", "int8_asym")
+
+
+def evaluate_parity_gate(
+    parity_rows: List[Dict[str, Any]],
+    *,
+    min_lm_cos_sim: float = DEFAULT_MIN_LM_COS_SIM,
+    min_visual_cos_sim: float = DEFAULT_MIN_VISUAL_COS_SIM,
+    require_top1_match: bool = True,
+) -> Dict[str, Any]:
+    """Evaluates multi-resolution OpenVINO vs PyTorch parity rows against fail-closed thresholds."""
+    if isinstance(min_lm_cos_sim, bool) or not isinstance(min_lm_cos_sim, (int, float)):
+        raise ValueError(f"min_lm_cos_sim must be finite and in [-1.0, 1.0], got {min_lm_cos_sim!r}")
+    if isinstance(min_visual_cos_sim, bool) or not isinstance(min_visual_cos_sim, (int, float)):
+        raise ValueError(f"min_visual_cos_sim must be finite and in [-1.0, 1.0], got {min_visual_cos_sim!r}")
+
+    min_lm = float(min_lm_cos_sim)
+    min_vis = float(min_visual_cos_sim)
+    if not math.isfinite(min_lm) or not (-1.0 <= min_lm <= 1.0):
+        raise ValueError(f"min_lm_cos_sim must be finite and in [-1.0, 1.0], got {min_lm_cos_sim!r}")
+    if not math.isfinite(min_vis) or not (-1.0 <= min_vis <= 1.0):
+        raise ValueError(f"min_visual_cos_sim must be finite and in [-1.0, 1.0], got {min_visual_cos_sim!r}")
+
+    failures: List[str] = []
+    if not parity_rows:
+        failures.append("no parity rows evaluated")
+    else:
+        for idx, row in enumerate(parity_rows):
+            if not isinstance(row, dict):
+                failures.append(f"row_{idx}: expected dict parity row, got {type(row).__name__}")
+                continue
+            tag = str(row.get("tag", f"row_{idx}"))
+            vis_raw = row.get("visual_cos_sim")
+            lm_raw = row.get("lm_cos_sim")
+
+            if isinstance(vis_raw, bool) or not isinstance(vis_raw, (int, float)) or not math.isfinite(float(vis_raw)):
+                failures.append(f"{tag}: visual_cos_sim={vis_raw!r} is missing or non-finite")
+            elif float(vis_raw) < min_vis:
+                failures.append(f"{tag}: visual_cos_sim={float(vis_raw):.6f} < min_visual_cos_sim={min_vis:.6f}")
+
+            if isinstance(lm_raw, bool) or not isinstance(lm_raw, (int, float)) or not math.isfinite(float(lm_raw)):
+                failures.append(f"{tag}: lm_cos_sim={lm_raw!r} is missing or non-finite")
+            elif float(lm_raw) < min_lm:
+                failures.append(f"{tag}: lm_cos_sim={float(lm_raw):.6f} < min_lm_cos_sim={min_lm:.6f}")
+
+            if require_top1_match:
+                pt_patch = row.get("pt_top1_patch")
+                ov_patch = row.get("ov_top1_patch")
+                patch_disagrees = pt_patch is not None and ov_patch is not None and pt_patch != ov_patch
+                if row.get("top1_match") is not True or patch_disagrees:
+                    if pt_patch is not None and ov_patch is not None:
+                        failures.append(
+                            f"{tag}: top1_match=False (pt_top1_patch={pt_patch}, ov_top1_patch={ov_patch})"
+                        )
+                    else:
+                        failures.append(f"{tag}: top1_match={row.get('top1_match')!r}")
+
+    return {
+        "parity_passed": len(failures) == 0,
+        "parity_failures": failures,
+        "thresholds": {
+            "min_lm_cos_sim": min_lm,
+            "min_visual_cos_sim": min_vis,
+            "require_top1_match": bool(require_top1_match),
+        },
+    }
+
+
+def _try_nncf_compress(
+    ov_model: Any,
+    *,
+    mode_name: str,
+    group_size: int = 128,
+    ratio: Optional[float] = None,
+    sensitivity_metric: Optional[str] = None,
+    awq: bool = False,
+) -> Tuple[Any, str]:
     """Compresses OpenVINO model weights using NNCF when available."""
     mode_norm = (mode_name or "fp16").strip().lower()
+    if "int4" in mode_norm and (isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0):
+        raise ValueError(f"NNCF group_size must be a positive int for INT4 modes, got {group_size!r}")
+
+    ratio_val: Optional[float] = None
+    if ratio is not None:
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+            raise ValueError(f"NNCF ratio must be finite and in (0.0, 1.0], got {ratio!r}")
+        ratio_val = float(ratio)
+        if not math.isfinite(ratio_val) or not (0.0 < ratio_val <= 1.0):
+            raise ValueError(f"NNCF ratio must be finite and in (0.0, 1.0], got {ratio!r}")
+
+    metric_norm: Optional[str] = None
+    if sensitivity_metric is not None:
+        metric_norm = sensitivity_metric.strip().lower()
+        if metric_norm not in _NNCF_SENSITIVITY_METRIC_NAMES:
+            raise ValueError(
+                f"Unsupported NNCF sensitivity_metric '{sensitivity_metric}'; "
+                f"expected one of {_NNCF_SENSITIVITY_METRIC_NAMES}"
+            )
+
     if mode_norm in ("fp32", "fp16", "none"):
         return ov_model, mode_norm
+    if mode_norm not in _SUPPORTED_NNCF_MODES:
+        raise ValueError(f"Unsupported NNCF compression mode '{mode_name}'")
+
     try:
         import nncf
     except ImportError:
@@ -86,13 +195,32 @@ def _try_nncf_compress(ov_model: Any, *, mode_name: str, group_size: int = 128) 
         "int8_sym": nncf.CompressWeightsMode.INT8_SYM,
         "int8_asym": nncf.CompressWeightsMode.INT8_ASYM,
     }
-    nncf_mode = mode_map.get(mode_norm)
-    if nncf_mode is None:
-        raise ValueError(f"Unsupported NNCF compression mode '{mode_name}'")
+    nncf_mode = mode_map[mode_norm]
 
     kwargs: Dict[str, Any] = {"mode": nncf_mode}
     if "int4" in mode_norm:
         kwargs["group_size"] = int(group_size)
+        if ratio_val is not None:
+            kwargs["ratio"] = ratio_val
+        if metric_norm is not None:
+            sens_cls = getattr(nncf, "SensitivityMetric", None)
+            metric_enum = getattr(sens_cls, metric_norm.upper(), None) if sens_cls is not None else None
+            if metric_enum is None:
+                raise ValueError(f"Installed nncf does not expose SensitivityMetric.{metric_norm.upper()}")
+            if metric_norm != "weight_quantization_error":
+                print(
+                    f"[EXPORT] Note: NNCF sensitivity_metric={metric_norm} is data-aware and may require a calibration dataset in NNCF.",
+                    flush=True,
+                )
+            kwargs["sensitivity_metric"] = metric_enum
+        if awq:
+            kwargs["awq"] = True
+    elif ratio_val is not None or metric_norm is not None or awq:
+        print(
+            f"[EXPORT] Warning: ratio/sensitivity_metric/awq options only apply to INT4 modes; ignoring for {mode_norm}.",
+            flush=True,
+        )
+
     compressed = nncf.compress_weights(ov_model, **kwargs)
     return compressed, mode_norm
 
@@ -119,6 +247,9 @@ def export_split_openvino_ir(
     visual_mode: str = "fp16",
     embed_mode: str = "int8_asym",
     group_size: int = 128,
+    lm_ratio: Optional[float] = None,
+    lm_sensitivity_metric: Optional[str] = None,
+    lm_awq: bool = False,
     example_patch_dim: int = 1176,
     example_grid_hw: Tuple[int, int] = (8, 12),
     synthetic_mode: bool = False,
@@ -227,7 +358,14 @@ def export_split_openvino_ir(
         for _attr in list(_mod._parameters.keys()):
             _mod._parameters[_attr] = None
     gc.collect()
-    ov_lm, actual_lm_mode = _try_nncf_compress(ov_lm, mode_name=lm_mode, group_size=group_size)
+    ov_lm, actual_lm_mode = _try_nncf_compress(
+        ov_lm,
+        mode_name=lm_mode,
+        group_size=group_size,
+        ratio=lm_ratio,
+        sensitivity_metric=lm_sensitivity_metric,
+        awq=lm_awq,
+    )
     ov.save_model(ov_lm, str(out_path / "language_model.xml"), compress_to_fp16=(actual_lm_mode == "fp16"))
     del ov_lm
     gc.collect()
@@ -253,6 +391,13 @@ def export_split_openvino_ir(
             "visual": actual_vis_mode,
             "language_model": actual_lm_mode,
             "group_size": int(group_size),
+            "lm_ratio": float(lm_ratio) if (lm_ratio is not None and "int4" in actual_lm_mode) else None,
+            "lm_sensitivity_metric": (
+                lm_sensitivity_metric.strip().lower()
+                if (lm_sensitivity_metric is not None and "int4" in actual_lm_mode)
+                else None
+            ),
+            "lm_awq": bool(lm_awq and "int4" in actual_lm_mode),
         },
         # Current bundle supports pointer-only inference. Text bursts need a
         # local autoregressive export with an lm_head and KV-cache interface.
@@ -343,7 +488,17 @@ def run_dry_export_and_parity(
     *,
     lm_mode: str = "int8",
     visual_mode: str = "fp16",
+    embed_mode: str = "fp16",
+    group_size: int = 128,
+    lm_ratio: Optional[float] = None,
+    lm_sensitivity_metric: Optional[str] = None,
+    lm_awq: bool = False,
     ov_device: str = "CPU",
+    min_lm_cos_sim: float = DEFAULT_MIN_LM_COS_SIM,
+    min_visual_cos_sim: float = DEFAULT_MIN_VISUAL_COS_SIM,
+    allow_parity_mismatch: bool = False,
+    zip_path: Optional[Union[str, Path]] = None,
+    zip_compress: bool = False,
 ) -> Dict[str, Any]:
     """Tests full OpenVINO split export + multi-resolution numerical parity on tiny synthetic model."""
     cfg, embed, vis, lm, ptr_head, patch_dim = _build_tiny_synthetic_qwen_components()
@@ -408,7 +563,11 @@ def run_dry_export_and_parity(
         output_dir=output_dir,
         lm_mode=lm_mode,
         visual_mode=visual_mode,
-        embed_mode="fp16",
+        embed_mode=embed_mode,
+        group_size=int(group_size),
+        lm_ratio=lm_ratio,
+        lm_sensitivity_metric=lm_sensitivity_metric,
+        lm_awq=bool(lm_awq),
         example_patch_dim=patch_dim,
         example_grid_hw=resolutions[0],
         synthetic_mode=True,
@@ -463,25 +622,63 @@ def run_dry_export_and_parity(
                 emb_scat[0][ref["input_ids"][0] == cfg.image_token_id],
                 lm_t[0][ref["input_ids"][0] == cfg.pointer_pad_token_id],
             )
+            pt_top1 = int(ref["attn_probs"].argmax().item())
+            ov_top1 = int(attn_ov.argmax().item())
             parity.append(
                 {
                     "tag": ref["tag"],
                     "visual_cos_sim": round(_cosine_similarity(ref["vis_feat"], vis_t), 6),
                     "lm_cos_sim": round(_cosine_similarity(ref["lm_out"], lm_t), 6),
-                    "top1_match": int(ref["attn_probs"].argmax().item()) == int(attn_ov.argmax().item()),
+                    "pt_top1_patch": pt_top1,
+                    "ov_top1_patch": ov_top1,
+                    "top1_match": pt_top1 == ov_top1,
                     "attn_max_diff": round(float((ref["attn_probs"] - attn_ov).abs().max().item()), 6),
                 }
             )
 
+    gate = evaluate_parity_gate(
+        parity,
+        min_lm_cos_sim=min_lm_cos_sim,
+        min_visual_cos_sim=min_visual_cos_sim,
+        require_top1_match=True,
+    )
+    manifest = json.loads((Path(output_dir) / "manifest.json").read_text(encoding="utf-8"))
     demo_img = Image.new("RGB", (320, 200), (40, 80, 120))
     demo_out = ov_vla([demo_img], queries=["Click Save"])
-    return {
+    res: Dict[str, Any] = {
         "dry_run": True,
         "ov_device": ov_vla.ov_device,
         "compiled_devices": ov_vla.compiled_devices,
+        "quantization": manifest.get("quantization", {}),
         "parity": parity,
+        "parity_passed": gate["parity_passed"],
+        "parity_failures": gate["parity_failures"],
+        "parity_thresholds": gate["thresholds"],
+        "allow_parity_mismatch": bool(allow_parity_mismatch),
         "forward_action": demo_out["action_names"][0],
     }
+
+    if not gate["parity_passed"] and not allow_parity_mismatch:
+        (Path(output_dir) / "export_report.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        raise RuntimeError(
+            "OpenVINO dry-run parity gate failed (pass --allow-parity-mismatch to override): "
+            + "; ".join(gate["parity_failures"])
+        )
+
+    if not gate["parity_passed"] and allow_parity_mismatch:
+        print(
+            "[EXPORT] Warning: dry-run parity gate failed, continuing due to --allow-parity-mismatch: "
+            + "; ".join(gate["parity_failures"]),
+            flush=True,
+        )
+
+    if zip_path:
+        zp = zip_directory(Path(output_dir), Path(zip_path), compress=bool(zip_compress))
+        res["zip_path"] = str(zp)
+        res["zip_size_gb"] = round(zp.stat().st_size / (1024**3), 3)
+
+    (Path(output_dir) / "export_report.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    return res
 
 
 def export_gui_actor_kaggle_cpu(args: argparse.Namespace) -> Dict[str, Any]:
@@ -576,6 +773,9 @@ def export_gui_actor_kaggle_cpu(args: argparse.Namespace) -> Dict[str, Any]:
         visual_mode=args.visual_mode,
         embed_mode=args.embed_mode,
         group_size=int(args.group_size),
+        lm_ratio=getattr(args, "lm_ratio", None),
+        lm_sensitivity_metric=getattr(args, "lm_sensitivity_metric", None),
+        lm_awq=bool(getattr(args, "lm_awq", False)),
         example_patch_dim=int(refs[0]["pixel_values"].shape[-1]),
         example_grid_hw=(int(refs[0]["grid_thw"][0][1].item()) // 2, int(refs[0]["grid_thw"][0][2].item()) // 2),
         synthetic_mode=False,
@@ -647,14 +847,49 @@ def export_gui_actor_kaggle_cpu(args: argparse.Namespace) -> Dict[str, Any]:
                 }
             )
 
+    min_lm_cos_sim = float(getattr(args, "min_lm_cos_sim", DEFAULT_MIN_LM_COS_SIM))
+    min_visual_cos_sim = float(getattr(args, "min_visual_cos_sim", DEFAULT_MIN_VISUAL_COS_SIM))
+    allow_parity_mismatch = bool(getattr(args, "allow_parity_mismatch", False))
+    gate = evaluate_parity_gate(
+        parity,
+        min_lm_cos_sim=min_lm_cos_sim,
+        min_visual_cos_sim=min_visual_cos_sim,
+        require_top1_match=True,
+    )
+
     total_bytes = sum(p.stat().st_size for p in output_dir.rglob("*") if p.is_file())
+    manifest_path = output_dir / "manifest.json"
+    manifest_quant: Dict[str, Any] = {}
+    if manifest_path.is_file():
+        manifest_quant = json.loads(manifest_path.read_text(encoding="utf-8")).get("quantization", {})
     summary = {
         "model_name": args.model_name,
         "output_dir": str(output_dir),
         "ir_size_gb": round(total_bytes / (1024**3), 3),
         "elapsed_sec": round(time.perf_counter() - t_start, 1),
+        "quantization": manifest_quant,
         "parity": parity,
+        "parity_passed": gate["parity_passed"],
+        "parity_failures": gate["parity_failures"],
+        "parity_thresholds": gate["thresholds"],
+        "allow_parity_mismatch": allow_parity_mismatch,
     }
+
+    if not gate["parity_passed"] and not allow_parity_mismatch:
+        (output_dir / "export_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps(summary, indent=2), flush=True)
+        raise RuntimeError(
+            "OpenVINO export parity gate failed (refusing to package zip; pass --allow-parity-mismatch to override): "
+            + "; ".join(gate["parity_failures"])
+        )
+
+    if not gate["parity_passed"] and allow_parity_mismatch:
+        print(
+            "[EXPORT] Warning: parity gate failed, continuing due to --allow-parity-mismatch: "
+            + "; ".join(gate["parity_failures"]),
+            flush=True,
+        )
+
     if args.zip_path:
         zp = zip_directory(output_dir, Path(args.zip_path), compress=bool(args.zip_compress))
         summary["zip_path"] = str(zp)
@@ -665,28 +900,85 @@ def export_gui_actor_kaggle_cpu(args: argparse.Namespace) -> Dict[str, Any]:
     return summary
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Export GUI-Actor-3B to OpenVINO INT4/FP16 Hybrid IR (CPU-only)")
     parser.add_argument("--model-name", type=str, default="microsoft/GUI-Actor-3B-Qwen2.5-VL")
     parser.add_argument("--output-dir", type=str, default="runs/ov_gui_actor_3b_int4")
     parser.add_argument("--zip-path", type=str, default="ov_gui_actor_3b_int4.zip")
     parser.add_argument("--zip-compress", action="store_true", help="Use ZIP_DEFLATED instead of fast ZIP_STORED")
-    parser.add_argument("--lm-mode", type=str, default="int4_sym", choices=["int4_sym", "int4_asym", "int8", "fp16"])
-    parser.add_argument("--visual-mode", type=str, default="fp16", choices=["fp16", "int8", "fp32"])
-    parser.add_argument("--embed-mode", type=str, default="int8_asym", choices=["int8_asym", "int8_sym", "fp16"])
+    parser.add_argument(
+        "--lm-mode",
+        type=str,
+        default="int4_sym",
+        choices=["int4_sym", "int4_asym", "int8", "int8_sym", "int8_asym", "fp16"],
+    )
+    parser.add_argument("--visual-mode", type=str, default="fp16", choices=["fp16", "int8", "int8_sym", "int8_asym", "fp32"])
+    parser.add_argument("--embed-mode", type=str, default="int8_asym", choices=["int8_asym", "int8_sym", "int8", "fp16"])
     parser.add_argument("--group-size", type=int, default=128)
+    parser.add_argument(
+        "--lm-ratio",
+        type=float,
+        default=None,
+        help="Optional NNCF INT4 mixed-precision ratio in (0.0, 1.0] (fraction of LM weights kept in 4-bit).",
+    )
+    parser.add_argument(
+        "--lm-sensitivity-metric",
+        "--sensitivity-metric",
+        dest="lm_sensitivity_metric",
+        type=str,
+        default=None,
+        choices=list(_NNCF_SENSITIVITY_METRIC_NAMES),
+        help="Optional NNCF sensitivity metric for INT4 mixed-precision layer selection.",
+    )
+    parser.add_argument(
+        "--lm-awq",
+        "--awq",
+        dest="lm_awq",
+        action="store_true",
+        help="Enable NNCF AWQ weight-scale optimization for INT4 LM compression.",
+    )
+    parser.add_argument(
+        "--min-lm-cos-sim",
+        type=float,
+        default=DEFAULT_MIN_LM_COS_SIM,
+        help="Fail-closed minimum cosine similarity for language_model OpenVINO IR vs PyTorch.",
+    )
+    parser.add_argument(
+        "--min-visual-cos-sim",
+        type=float,
+        default=DEFAULT_MIN_VISUAL_COS_SIM,
+        help="Fail-closed minimum cosine similarity for visual OpenVINO IR vs PyTorch.",
+    )
+    parser.add_argument(
+        "--allow-parity-mismatch",
+        action="store_true",
+        help="Allow packaging/completing export even when parity gate checks fail (default: fail closed).",
+    )
     parser.add_argument("--max-pixels", type=int, default=560 * 896)
     parser.add_argument("--ov-device", type=str, default="CPU", choices=["CPU", "GPU", "NPU", "AUTO"])
     parser.add_argument("--dry-run", action="store_true", help="Test full split export + parity on tiny synthetic model (<100 MB RAM)")
     parser.add_argument("--skip-pip", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
 
     if args.dry_run:
         res = run_dry_export_and_parity(
             Path(args.output_dir),
-            lm_mode="fp16" if args.lm_mode == "int4_sym" else args.lm_mode,
+            lm_mode=args.lm_mode,
             visual_mode=args.visual_mode,
+            embed_mode=args.embed_mode,
+            group_size=int(args.group_size),
+            lm_ratio=args.lm_ratio,
+            lm_sensitivity_metric=args.lm_sensitivity_metric,
+            lm_awq=bool(args.lm_awq),
             ov_device=args.ov_device,
+            min_lm_cos_sim=float(args.min_lm_cos_sim),
+            min_visual_cos_sim=float(args.min_visual_cos_sim),
+            allow_parity_mismatch=bool(args.allow_parity_mismatch),
         )
         print(json.dumps(res, indent=2), flush=True)
         return

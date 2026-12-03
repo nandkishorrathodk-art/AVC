@@ -1,7 +1,34 @@
 {
   "phase": "phase1_gate1",
-  "timestamp_utc": "2026-11-26T10:45:12Z",
+  "timestamp_utc": "2026-12-03T11:39:43Z",
   "gate1_passed": false,
+  "harness_smoke_passed": true,
+  "accuracy_gate_passed": false,
+  "latency_gate_passed": false,
+  "smoke": false,
+  "evaluation_model": {
+    "model": "AVCS-Step4-8epoch-diagnostic",
+    "backend": "openvino_3b",
+    "mode": "trained_checkpoint",
+    "trained_vla_checkpoint_loaded": true,
+    "checkpoint_path": "runs/step4_results_latest/extracted/runs/checkpoints_step4_windows/gui_actor_step6_2_best.pt",
+    "checkpoint_sha256": "857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66",
+    "engine_device": "cpu",
+    "openvino_device": "GPU",
+    "compiled_devices": {
+      "embed_tokens.xml": "GPU",
+      "visual.xml": "GPU",
+      "language_model.xml": "GPU"
+    },
+    "precision": "fp32",
+    "scope": "Showdown-Clicks evaluation integrated from local report; ScreenSpot-Pro and OSWorld-Verified remain cleanroom/offline_mock diagnostics until real manifests are evaluated."
+  },
+  "gate1_blockers": [
+    "ScreenSpot-Pro remains cleanroom_synthetic/offline_mock; real checkpoint-backed evaluation is unavailable",
+    "OSWorld-Verified remains cleanroom_synthetic_smoke/offline_mock; real verified VM task runs are unavailable",
+    "Showdown strict accuracy 50.81% did not clear the 65.0% threshold",
+    "Showdown P95 latency 17104.2 ms exceeded the 350.0 ms real-time target"
+  ],
   "config_path": "configs/phase1_eval.yaml",
   "observation_contract": {
     "observation_type": "screenshot",
@@ -22,6 +49,265 @@
     }
   },
   "measured_local": {
+    "showdown_clicks": {
+      "benchmark": "generalagents/showdown-clicks-dev",
+      "evaluation_type": "trained_checkpoint",
+      "model": "AVCS-Step4-8epoch-diagnostic",
+      "sample_count": 557,
+      "tolerance_px": 15.0,
+      "hits": 344,
+      "strict_hits": 283,
+      "accuracy": 61.76,
+      "strict_accuracy": 50.81,
+      "wilson_95_ci": [
+        57.66,
+        65.7
+      ],
+      "bootstrap_95_ci": [
+        57.63,
+        66.07
+      ],
+      "strict_wilson_95_ci": [
+        46.66,
+        54.94
+      ],
+      "strict_bootstrap_95_ci": [
+        46.86,
+        55.12
+      ],
+      "latency_p50_ms": 13080.5,
+      "latency_p90_ms": 14874.0,
+      "latency_p95_ms": 17104.2,
+      "latency_p99_ms": 31363.8,
+      "latency_mean_ms": 17404.3,
+      "dataset_source": "data/showdown-clicks-dev/data.csv",
+      "source_report_path": "runs/phase1_showdown_step4_checkpoint_557_20261203.json",
+      "checkpoint_path": "runs/step4_results_latest/extracted/runs/checkpoints_step4_windows/gui_actor_step6_2_best.pt",
+      "checkpoint_sha256": "857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66",
+      "runtime_metadata": {
+        "backend": "openvino_3b",
+        "engine_device": "cpu",
+        "requested_openvino_device": "GPU",
+        "checkpoint_loaded": true,
+        "compiled_devices": {
+          "embed_tokens.xml": "GPU",
+          "visual.xml": "GPU",
+          "language_model.xml": "GPU"
+        },
+        "model_backend": "openvino_3b",
+        "ov_device": "GPU",
+        "precision": "fp32"
+      }
+    },
+    "screenspot_pro": {
+      "benchmark": "screenspot-pro",
+      "observation_mode": "pure_rgb",
+      "sample_count": 30,
+      "tolerance_px": 15.0,
+      "hits": 0,
+      "strict_hits": 0,
+      "accuracy": 0.0,
+      "strict_accuracy": 0.0,
+      "small_icon_count": 25,
+      "small_icon_recall": 0.0,
+      "small_icon_strict_recall": 0.0,
+      "mean_center_l2_px": 438.2,
+      "median_center_l2_px": 337.4,
+      "wilson_95_ci": [
+        0.0,
+        11.35
+      ],
+      "bootstrap_95_ci": [
+        0.0,
+        0.0
+      ],
+      "latency_p50_ms": 67.2,
+      "latency_p95_ms": 100.6,
+      "latency_p99_ms": 103.5,
+      "by_category": {
+        "cad": {
+          "count": 5,
+          "hits": 0,
+          "strict_hits": 0,
+          "accuracy": 0.0,
+          "strict_accuracy": 0.0
+        },
+        "ide": {
+          "count": 10,
+          "hits": 0,
+          "strict_hits": 0,
+          "accuracy": 0.0,
+          "strict_accuracy": 0.0
+        },
+        "creative": {
+          "count": 5,
+          "hits": 0,
+          "strict_hits": 0,
+          "accuracy": 0.0,
+          "strict_accuracy": 0.0
+        },
+        "spreadsheet": {
+          "count": 5,
+          "hits": 0,
+          "strict_hits": 0,
+          "accuracy": 0.0,
+          "strict_accuracy": 0.0
+        },
+        "os_chrome": {
+          "count": 5,
+          "hits": 0,
+          "strict_hits": 0,
+          "accuracy": 0.0,
+          "strict_accuracy": 0.0
+        }
+      },
+      "dataset_source": "cleanroom_synthetic",
+      "evaluation_mode": "offline_mock",
+      "recorded_timestamp_utc": "2026-11-26T10:45:12Z"
+    },
+    "osworld_verified_smoke": {
+      "benchmark": "osworld-verified",
+      "observation_mode": "pure_rgb",
+      "env_flags": {
+        "observation_type": "screenshot",
+        "require_a11y_tree": false,
+        "require_terminal": false,
+        "use_dom": false,
+        "use_ocr": false
+      },
+      "task_count": 30,
+      "successes": 0,
+      "completion_rate": 0.0,
+      "wilson_95_ci": [
+        0.0,
+        11.35
+      ],
+      "bootstrap_95_ci": [
+        0.0,
+        0.0
+      ],
+      "median_steps_to_completion": null,
+      "stall_rate": 100.0,
+      "deterministic_reset_rate": 100.0,
+      "error_count": 0,
+      "latency_p50_ms": 24.7,
+      "latency_p95_ms": 29.3,
+      "latency_p99_ms": 33.9,
+      "rollout_log_path": "benchmarks\\results\\phase1_osworld_smoke_rollouts.jsonl",
+      "dataset_source": "cleanroom_synthetic_smoke",
+      "evaluation_mode": "offline_mock",
+      "recorded_timestamp_utc": "2026-11-26T10:45:12Z"
+    },
+    "trained_checkpoint_runs": {
+      "AVCS-Step4-8epoch-diagnostic": {
+        "model": "AVCS-Step4-8epoch-diagnostic",
+        "benchmark": "generalagents/showdown-clicks-dev",
+        "evaluation_type": "trained_checkpoint",
+        "checkpoint_path": "runs/step4_results_latest/extracted/runs/checkpoints_step4_windows/gui_actor_step6_2_best.pt",
+        "checkpoint_sha256": "857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66",
+        "runtime_metadata": {
+          "backend": "openvino_3b",
+          "engine_device": "cpu",
+          "requested_openvino_device": "GPU",
+          "checkpoint_loaded": true,
+          "compiled_devices": {
+            "embed_tokens.xml": "GPU",
+            "visual.xml": "GPU",
+            "language_model.xml": "GPU"
+          },
+          "model_backend": "openvino_3b",
+          "ov_device": "GPU",
+          "precision": "fp32"
+        },
+        "total_samples": 557,
+        "primary_metric": "strict_0px_in_bbox",
+        "primary_hits": 283,
+        "primary_accuracy_percent": 50.81,
+        "primary_wilson_95_ci": [
+          46.66,
+          54.94
+        ],
+        "primary_bootstrap_95_ci": [
+          46.86,
+          55.12
+        ],
+        "secondary_metric": "diagnostic_15px_edge_distance",
+        "secondary_hits_15px": 344,
+        "secondary_accuracy_15px_percent": 61.76,
+        "secondary_wilson_95_ci_15px": [
+          57.66,
+          65.7
+        ],
+        "secondary_bootstrap_95_ci_15px": [
+          57.63,
+          66.07
+        ],
+        "latency_p50_ms": 13080.5,
+        "latency_p90_ms": 14874.0,
+        "latency_p95_ms": 17104.2,
+        "latency_p99_ms": 31363.8,
+        "latency_mean_ms": 17404.3
+      }
+    }
+  },
+  "published_literature_baselines": [
+    {
+      "model": "ace-control-medium",
+      "accuracy": 77.56,
+      "latency_ms": 533,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "ace-control-small",
+      "accuracy": 72.89,
+      "latency_ms": 324,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "Operator",
+      "accuracy": 64.27,
+      "latency_ms": 6385,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "UI-TARS-72B-SFT",
+      "accuracy": 54.4,
+      "latency_ms": 1977,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "Claude 3.7 Sonnet",
+      "accuracy": 53.68,
+      "latency_ms": 9656,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "OmniParser V2 + GPT-4o",
+      "accuracy": 51.71,
+      "latency_ms": 12642,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "Qwen2.5-VL-72B-Instruct",
+      "accuracy": 24.78,
+      "latency_ms": 3790,
+      "source": "published_vendor_report"
+    },
+    {
+      "model": "GPT-4o",
+      "accuracy": 5.21,
+      "latency_ms": null,
+      "source": "published_vendor_report"
+    }
+  ],
+  "historical_offline_mock_diagnostics": {
+    "preserved_from_timestamp_utc": "2026-11-26T10:45:12Z",
+    "evaluation_model": {
+      "backend": "LocalVAMClient",
+      "mode": "offline_mock",
+      "trained_vla_checkpoint_loaded": false,
+      "scope": "harness-only; not a VLA performance evaluation"
+    },
     "showdown_clicks": {
       "benchmark": "generalagents/showdown-clicks",
       "sample_count": 557,
@@ -143,71 +429,8 @@
       "latency_p99_ms": 33.9,
       "rollout_log_path": "benchmarks\\results\\phase1_osworld_smoke_rollouts.jsonl",
       "dataset_source": "cleanroom_synthetic_smoke"
-    }
+    },
+    "note": "Historical offline_mock baseline metrics preserved verbatim when integrating trained checkpoint Showdown-Clicks evaluation."
   },
-  "published_literature_baselines": [
-    {
-      "model": "ace-control-medium",
-      "accuracy": 77.56,
-      "latency_ms": 533,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "ace-control-small",
-      "accuracy": 72.89,
-      "latency_ms": 324,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "Operator",
-      "accuracy": 64.27,
-      "latency_ms": 6385,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "UI-TARS-72B-SFT",
-      "accuracy": 54.4,
-      "latency_ms": 1977,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "Claude 3.7 Sonnet",
-      "accuracy": 53.68,
-      "latency_ms": 9656,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "OmniParser V2 + GPT-4o",
-      "accuracy": 51.71,
-      "latency_ms": 12642,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "Qwen2.5-VL-72B-Instruct",
-      "accuracy": 24.78,
-      "latency_ms": 3790,
-      "source": "published_vendor_report"
-    },
-    {
-      "model": "GPT-4o",
-      "accuracy": 5.21,
-      "latency_ms": null,
-      "source": "published_vendor_report"
-    }
-  ],
-  "harness_smoke_passed": true,
-  "accuracy_gate_passed": false,
-  "evaluation_model": {
-    "backend": "LocalVAMClient",
-    "mode": "offline_mock",
-    "trained_vla_checkpoint_loaded": false,
-    "scope": "harness-only; not a VLA performance evaluation"
-  },
-  "gate1_blockers": [
-    "Showdown-Clicks recorded accuracy is 0.0%;",
-    "ScreenSpot-Pro source is cleanroom_synthetic, not the real benchmark split.",
-    "OSWorld-Verified source is cleanroom_synthetic_smoke, not real verified task runs.",
-    "No trained local VLA checkpoint was loaded for this evaluation."
-  ],
-  "artifact_note": "Corrected 2026-12-03: the previous gate1_passed=true contradicted the recorded metrics and source metadata. Measurements are preserved as historical diagnostics; smoke success does not close Gate 1."
+  "artifact_note": "Integrated runs/phase1_showdown_step4_checkpoint_557_20261203.json (557 samples) into canonical Gate 1 leaderboard. Historical offline_mock baseline metrics are preserved under historical_offline_mock_diagnostics; Gate 1 remains fail-closed while real ScreenSpot-Pro/OSWorld-Verified runs are absent or accuracy/latency targets are missed."
 }

@@ -16,15 +16,19 @@ from avcs.data.native_recorder import (
     ACTION_DRAG,
     ACTION_HOTKEY,
     ACTION_LEFT_CLICK,
+    ACTION_MOVE,
     ACTION_RIGHT_CLICK,
     ACTION_SCROLL,
     ACTION_STOP,
     ACTION_TYPE,
+    ACTION_VOCAB_10,
+    ACTION_WAIT,
     PreActionFrameRingBuffer,
     RawInputActionAssembler,
     RawInputEvent,
     RecorderConfig,
     ZeroLagWindowsRecorder,
+    audit_recording_corpus,
     run_recorder_smoke_test,
     select_capture_backend,
     minimize_console_for_recording,
@@ -917,4 +921,399 @@ def test_wgc_adapter_defers_rgb_conversion_and_restores_cv2_threads(monkeypatch)
 
     assert int(cv2.getNumThreads()) == orig_threads
 
+
+def _make_audit_episode(
+    episode_id: str,
+    action_kinds: list[int],
+    *,
+    sync_ns: int = 3_000_000,
+    base_ns: int = 10_000_000_000,
+):
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode
+
+    steps = []
+    for idx, kind in enumerate(action_kinds):
+        frame_ns = base_ns + idx * 40_000_000
+        steps.append(
+            LeRobotV3TrajectoryEpisode(
+                episode_id=episode_id,
+                step_index=idx,
+                video_frame_index=idx,
+                frame_present_ns=frame_ns,
+                frame_verified_ns=frame_ns,
+                action_event_ns=frame_ns + sync_ns,
+                screen_width=64,
+                screen_height=64,
+                action_kind=kind,
+                cursor_pre_xy=(0.25, 0.25),
+                target_xy=(0.5, 0.5),
+            )
+        )
+    return steps
+
+
+def test_audit_recording_corpus_flags_mixed_shards_reads_without_decode_and_counts_passing_primitives(
+    monkeypatch, tmp_path
+):
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+    from avcs.models.vla_cortex import ACTION_VOCAB_10 as CORTEX_ACTION_VOCAB_10
+
+    assert ACTION_VOCAB_10 == CORTEX_ACTION_VOCAB_10
+
+    root = tmp_path / "recordings"
+    all_pass_dir = root / "clean_session"
+    mixed_dir = root / "live_sync_probe"
+    all_fail_dir = root / "stale_session"
+
+    # Passing episodes cover left_click x3, right_click x1, scroll x1 (all <5ms sync).
+    # Failing episodes include other actions that MUST NOT enter passing primitive counts.
+    ep_clean = _make_audit_episode("ep_clean", [ACTION_LEFT_CLICK, ACTION_LEFT_CLICK, ACTION_RIGHT_CLICK], sync_ns=3_000_000)
+    ep_mixed_pass = _make_audit_episode("ep_mixed_pass", [ACTION_LEFT_CLICK, ACTION_SCROLL], sync_ns=4_000_000)
+    ep_mixed_fail = _make_audit_episode("ep_mixed_fail", [ACTION_DRAG, ACTION_STOP, ACTION_TYPE], sync_ns=6_500_000)
+    ep_boundary_fail = _make_audit_episode("ep_exact_5ms", [ACTION_HOTKEY, ACTION_WAIT], sync_ns=5_000_000)
+
+    save_lerobot_v3_shards([ep_clean], all_pass_dir, video_mp4=False)
+    save_lerobot_v3_shards([ep_mixed_fail, ep_mixed_pass], mixed_dir, video_mp4=False)
+    save_lerobot_v3_shards([ep_boundary_fail], all_fail_dir, video_mp4=False)
+
+    # Manifests: clean_session has reliable <2% CPU; live_sync_probe has one over-budget record.
+    (all_pass_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (all_pass_dir / "meta" / "recording_manifest.json").write_text(
+        json.dumps({
+            "episode_id": "ep_clean",
+            "cpu_overhead_pct_total_capacity": 1.25,
+            "cpu_measurement_window_s": 12.0,
+            "cpu_metric_reliable": True,
+        }),
+        encoding="utf-8",
+    )
+    (mixed_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (mixed_dir / "meta" / "recording_manifest.json").write_text(
+        json.dumps({
+            "manifest_schema_version": 2,
+            "episode_records": [
+                {
+                    "episode_id": "ep_mixed_fail",
+                    "cpu_overhead_pct_total_capacity": 2.75,
+                    "cpu_measurement_window_s": 8.0,
+                    "cpu_metric_reliable": True,
+                },
+                {
+                    "episode_id": "ep_mixed_pass",
+                    "cpu_overhead_pct_total_capacity": 1.80,
+                    "cpu_measurement_window_s": 10.0,
+                    "cpu_metric_reliable": True,
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    before_snapshot = {
+        str(p.relative_to(root)): p.stat().st_mtime_ns
+        for p in sorted(root.rglob("*"))
+    }
+
+    decode_flags = []
+    orig_loader = native_recorder.load_lerobot_v3_shards
+
+    def _spy_loader(shard_dir, decode_video_frames=True):
+        decode_flags.append(decode_video_frames)
+        return orig_loader(shard_dir, decode_video_frames=decode_video_frames)
+
+    monkeypatch.setattr(native_recorder, "load_lerobot_v3_shards", _spy_loader)
+
+    report = audit_recording_corpus(root, max_cpu_overhead_pct=2.0, min_primitive_count=3)
+
+    after_snapshot = {
+        str(p.relative_to(root)): p.stat().st_mtime_ns
+        for p in sorted(root.rglob("*"))
+    }
+    assert after_snapshot == before_snapshot
+    assert decode_flags == [False, False, False]
+    assert report["decode_video_frames"] is False
+    assert report["shard_directories_scanned"] == 3
+    assert report["total_episodes"] == 4
+    assert report["passing_episodes"] == 2
+    assert report["failing_episodes"] == 2
+    assert report["passing_steps"] == 5
+    assert report["has_passing_episodes"] is True
+    assert report["mixed_shard_directories"] == [str(mixed_dir)]
+
+    # Exact 5.0ms boundary must fail strict <5ms Gate 2 and surface a non-empty diagnostic issue.
+    by_ep = {ep["episode_id"]: ep for ep in report["episodes"]}
+    assert by_ep["ep_exact_5ms"]["passed"] is False
+    assert by_ep["ep_exact_5ms"]["sync_within_5ms"] is False
+    assert len(by_ep["ep_exact_5ms"]["issues"]) >= 1
+
+    # Only passing episodes contribute to the 10-primitive counts.
+    assert report["primitive_counts"] == {
+        "left_click": 3,
+        "right_click": 1,
+        "double_click": 0,
+        "mouse_move": 0,
+        "drag_start": 0,
+        "scroll": 1,
+        "hotkey": 0,
+        "type_text": 0,
+        "wait": 0,
+        "stop": 0,
+    }
+    assert report["missing_primitives"] == [
+        "double_click",
+        "mouse_move",
+        "drag_start",
+        "hotkey",
+        "type_text",
+        "wait",
+        "stop",
+    ]
+    assert report["underrepresented_primitives"] == ["right_click", "scroll"]
+
+    cpu = report["cpu_audit"]
+    assert cpu["manifests_found"] == 2
+    assert cpu["manifests_with_cpu_metrics"] == 2
+    assert cpu["reliable_records"] == 3
+    assert cpu["unreliable_records"] == 0
+    assert cpu["within_budget"] is False
+    assert len(cpu["over_budget_records"]) == 1
+    assert cpu["over_budget_records"][0]["episode_id"] == "ep_mixed_fail"
+    assert cpu["max_cpu_overhead_pct_observed"] == 2.75
+
+
+def test_audit_recording_corpus_handles_missing_invalid_and_unreliable_manifests(tmp_path):
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+
+    root = tmp_path / "corpus"
+    no_manifest_dir = root / "no_manifest"
+    legacy_manifest_dir = root / "legacy_manifest"
+    short_window_dir = root / "short_window"
+    corrupt_manifest_dir = root / "corrupt_manifest"
+
+    save_lerobot_v3_shards([_make_audit_episode("ep_nom", [ACTION_MOVE], sync_ns=2_500_000)], no_manifest_dir, video_mp4=False)
+    save_lerobot_v3_shards([_make_audit_episode("ep_leg", [ACTION_DOUBLE_CLICK], sync_ns=2_500_000)], legacy_manifest_dir, video_mp4=False)
+    save_lerobot_v3_shards([_make_audit_episode("ep_short", [ACTION_WAIT], sync_ns=2_500_000)], short_window_dir, video_mp4=False)
+    save_lerobot_v3_shards([_make_audit_episode("ep_corrupt", [ACTION_STOP], sync_ns=2_500_000)], corrupt_manifest_dir, video_mp4=False)
+
+    (legacy_manifest_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (legacy_manifest_dir / "meta" / "recording_manifest.json").write_text(
+        json.dumps({"episode_id": "ep_leg", "capture_backend": "wgc"}),
+        encoding="utf-8",
+    )
+    (short_window_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (short_window_dir / "meta" / "recording_manifest.json").write_text(
+        json.dumps({
+            "episode_id": "ep_short",
+            "cpu_overhead_pct_total_capacity": 1.4,
+            "cpu_measurement_window_s": 1.2,
+            "cpu_metric_reliable": False,
+        }),
+        encoding="utf-8",
+    )
+    (corrupt_manifest_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (corrupt_manifest_dir / "meta" / "recording_manifest.json").write_text("{not-json", encoding="utf-8")
+
+    report = audit_recording_corpus(root)
+    assert report["passing_episodes"] == 4
+    cpu = report["cpu_audit"]
+    assert cpu["manifests_found"] == 3
+    assert cpu["manifests_with_cpu_metrics"] == 1
+    assert cpu["manifests_without_cpu_metrics"] == 1
+    assert cpu["manifests_invalid"] == 1
+    assert cpu["unreliable_records"] == 1
+    assert cpu["reliable_records"] == 0
+    assert cpu["within_budget"] is False
+
+    # Passing a single shard root directly is also supported.
+    single = audit_recording_corpus(no_manifest_dir)
+    assert single["shard_directories_scanned"] == 1
+    assert single["passing_episodes"] == 1
+
+
+def test_audit_corpus_cli_exits_nonzero_on_zero_passing_and_zero_on_pass(monkeypatch, tmp_path, capsys):
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--audit-corpus", "--corpus-root", str(empty_root)])
+    with pytest.raises(SystemExit) as exc_empty:
+        native_recorder.main()
+    assert exc_empty.value.code == 2
+    assert "PHASE2-CORPUS-AUDIT:" in capsys.readouterr().out
+
+    # All-failing corpus also exits non-zero.
+    failing_root = tmp_path / "failing"
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_fail", [ACTION_LEFT_CLICK], sync_ns=8_000_000)],
+        failing_root / "s1",
+        video_mp4=False,
+    )
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--audit-corpus", "--corpus-root", str(failing_root)])
+    with pytest.raises(SystemExit) as exc_fail:
+        native_recorder.main()
+    assert exc_fail.value.code == 2
+    capsys.readouterr()
+
+    # Missing root exits non-zero.
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--audit-corpus", "--corpus-root", str(tmp_path / "missing")])
+    with pytest.raises(SystemExit) as exc_missing:
+        native_recorder.main()
+    assert exc_missing.value.code == 2
+    capsys.readouterr()
+
+    # Passing corpus exits cleanly with JSON telemetry.
+    passing_root = tmp_path / "passing"
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_ok", [ACTION_LEFT_CLICK, ACTION_STOP], sync_ns=3_000_000)],
+        passing_root / "s1",
+        video_mp4=False,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["native_recorder", "--audit-corpus", "--corpus-root", str(passing_root), "--min-primitive-count", "2"],
+    )
+    native_recorder.main()
+    out = capsys.readouterr().out
+    assert "PHASE2-CORPUS-AUDIT:" in out
+    json_line = next(line for line in out.splitlines() if line.startswith("PHASE2-CORPUS-AUDIT-JSON: "))
+    payload = json.loads(json_line.split("PHASE2-CORPUS-AUDIT-JSON: ", 1)[1])
+    assert payload["passing_episodes"] == 1
+    assert payload["primitive_counts"]["left_click"] == 1
+    assert payload["primitive_counts"]["stop"] == 1
+    assert "left_click" in payload["underrepresented_primitives"]
+    assert "right_click" in payload["missing_primitives"]
+
+    # --output fallback works when --corpus-root is omitted; --corpus-root wins when both are passed.
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--audit-corpus", "--output", str(passing_root)])
+    native_recorder.main()
+    out_fallback = capsys.readouterr().out
+    payload_fallback = json.loads(
+        next(line for line in out_fallback.splitlines() if line.startswith("PHASE2-CORPUS-AUDIT-JSON: ")).split(
+            "PHASE2-CORPUS-AUDIT-JSON: ", 1
+        )[1]
+    )
+    assert payload_fallback["root_dir"] == str(passing_root)
+    assert payload_fallback["passing_episodes"] == 1
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["native_recorder", "--audit-corpus", "--corpus-root", str(passing_root), "--output", str(empty_root)],
+    )
+    native_recorder.main()
+    capsys.readouterr()
+
+    # Invalid CLI flags fail cleanly via parser.error (SystemExit(2)).
+    for bad_flag in (["--min-primitive-count", "-1"], ["--max-cpu-overhead-pct", "0"], ["--max-cpu-overhead-pct", "nan"]):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["native_recorder", "--audit-corpus", "--corpus-root", str(passing_root), *bad_flag],
+        )
+        with pytest.raises(SystemExit) as exc_bad:
+            native_recorder.main()
+        assert exc_bad.value.code == 2
+        capsys.readouterr()
+
+
+def test_audit_recording_corpus_corrupt_parquet_nested_shards_duplicates_and_schema_v2_edges(
+    monkeypatch, tmp_path
+):
+    import io
+    from PIL import Image
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+
+    root = tmp_path / "complex_corpus"
+    nested_dir = root / "group_a" / "session_1"
+    dup_dir = root / "group_b" / "session_dup"
+    corrupt_dir = root / "broken_shard"
+    bad_v2_dir = root / "bad_v2_manifest"
+    partial_v2_dir = root / "partial_v2_manifest"
+
+    # Build a passing episode WITH real MP4 output if cv2 is present, then corrupt the MP4 file
+    # to prove decode_video_frames=False never opens/decodes the MP4 during audit.
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (10, 20, 30)).save(buf, format="JPEG")
+    ep_nested = _make_audit_episode("ep_shared", [ACTION_LEFT_CLICK, ACTION_HOTKEY], sync_ns=2_800_000)
+    for st in ep_nested:
+        st.image_bytes = buf.getvalue()
+    info = save_lerobot_v3_shards([ep_nested], nested_dir, video_mp4=True)
+    for vid_path in info.get("videos", []):
+        Path(vid_path).write_bytes(b"corrupt-mp4-must-not-be-decoded")
+
+    # Duplicate episode_id in another nested shard directory
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_shared", [ACTION_TYPE], sync_ns=2_500_000)],
+        dup_dir,
+        video_mp4=False,
+    )
+
+    # Corrupt parquet shard
+    (corrupt_dir / "data" / "chunk-000").mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "data" / "chunk-000" / "file-000.parquet").write_bytes(b"NOT_PARQUET")
+
+    # Schema v2 manifest with non-dict entry in episode_records -> manifests_invalid
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_bad_v2", [ACTION_WAIT], sync_ns=2_500_000)],
+        bad_v2_dir,
+        video_mp4=False,
+    )
+    (bad_v2_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (bad_v2_dir / "meta" / "recording_manifest.json").write_text(
+        json.dumps({"manifest_schema_version": 2, "episode_id": "ep_bad_v2", "episode_records": ["not-a-dict"]}),
+        encoding="utf-8",
+    )
+
+    # Schema v2 manifest where an episode_records item lacks episode_id: must NOT misattribute to top-level episode_id.
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_latest", [ACTION_STOP], sync_ns=2_500_000)],
+        partial_v2_dir,
+        video_mp4=False,
+    )
+    (partial_v2_dir / "meta").mkdir(parents=True, exist_ok=True)
+    (partial_v2_dir / "meta" / "recording_manifest.json").write_text(
+        json.dumps({
+            "manifest_schema_version": 2,
+            "episode_id": "ep_latest",
+            "episode_records": [
+                {"episode_id": "ep_latest", "cpu_overhead_pct_total_capacity": 1.1, "cpu_measurement_window_s": 10.0, "cpu_metric_reliable": True},
+                {"cpu_overhead_pct_total_capacity": 4.5, "cpu_measurement_window_s": 10.0, "cpu_metric_reliable": True},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    report = audit_recording_corpus(root)
+    assert report["shard_directories_scanned"] == 5
+    assert report["passing_episodes"] == 4
+    assert report["duplicate_episode_ids"] == ["ep_shared"]
+    assert len(report["corrupted_or_unreadable_shards"]) == 1
+    assert report["corrupted_or_unreadable_shards"][0]["shard_dir"] == str(corrupt_dir)
+    shard_by_name = {s["name"]: s for s in report["shard_directories"]}
+    assert shard_by_name["broken_shard"]["status"] == "error"
+
+    cpu = report["cpu_audit"]
+    assert cpu["manifests_invalid"] == 1
+    assert cpu["within_budget"] is False
+    ep_latest_report = next(ep for ep in report["episodes"] if ep["episode_id"] == "ep_latest")
+    assert ep_latest_report["cpu_overhead_pct_total_capacity"] == 1.1
+    assert ep_latest_report["cpu_within_budget"] is True
+
+    # Corrupt-only root exits non-zero from CLI
+    corrupt_only = tmp_path / "corrupt_only"
+    (corrupt_only / "s1" / "data" / "chunk-000").mkdir(parents=True, exist_ok=True)
+    (corrupt_only / "s1" / "data" / "chunk-000" / "file-000.parquet").write_bytes(b"NOT_PARQUET")
+    monkeypatch.setattr(sys, "argv", ["native_recorder", "--audit-corpus", "--corpus-root", str(corrupt_only)])
+    with pytest.raises(SystemExit) as exc_corrupt:
+        native_recorder.main()
+    assert exc_corrupt.value.code == 2
+
+    # Type guards on audit_recording_corpus arguments
+    with pytest.raises(ValueError):
+        audit_recording_corpus(root, min_primitive_count=True)
+    with pytest.raises(ValueError):
+        audit_recording_corpus(root, min_primitive_count=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        audit_recording_corpus(root, max_cpu_overhead_pct=True)  # type: ignore[arg-type]
 

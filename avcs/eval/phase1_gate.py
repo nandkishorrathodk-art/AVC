@@ -11,9 +11,12 @@ Validates all Phase 1 Completion Gate criteria from the Pure-RGB VLA Roadmap:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import io
 import json
+import math
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,6 +38,7 @@ from avcs.eval.showdown import (
     generate_synthetic_showdown_suite,
     load_showdown_clicks_dev,
     run_benchmark as run_showdown_benchmark,
+    wilson_score_interval,
 )
 from avcs.models import LocalVAMClient
 from avcs.os_io.computer import Observation
@@ -359,6 +363,7 @@ def run_phase1_gate(
     min_sd_acc = min_sd_raw * 100.0 if 0.0 < min_sd_raw <= 1.0 else min_sd_raw
     sd_strict_acc = float(sd_report.get("strict_accuracy", 0.0))
     accuracy_gate_passed = bool(sd_strict_acc >= min_sd_acc)
+    latency_gate_passed, sd_p95_ms, max_p95_ms = _evaluate_latency_gate(sd_report, gate_cfg)
     gate1_blockers: List[str] = []
     if smoke:
         gate1_blockers.append("CI smoke mode does not satisfy the full Phase 1 benchmark gate")
@@ -374,16 +379,35 @@ def run_phase1_gate(
         gate1_blockers.append("one or more protocol, lifecycle, or pure-RGB harness checks failed")
     if not accuracy_gate_passed:
         gate1_blockers.append("Showdown accuracy did not clear the configured threshold")
+    if not latency_gate_passed:
+        if sd_p95_ms is None:
+            gate1_blockers.append("Showdown P95 latency is missing or non-finite")
+        else:
+            gate1_blockers.append(
+                f"Showdown P95 latency {sd_p95_ms:.1f} ms exceeded the {max_p95_ms:.1f} ms real-time target"
+            )
     gate_passed = not gate1_blockers
 
     out = Path(output_path)
     existing_zero_shot: Optional[Dict[str, Any]] = None
+    existing_local_server: Optional[Dict[str, Any]] = None
+    existing_checkpoint_runs: Optional[Dict[str, Any]] = None
+    existing_historical_mock: Optional[Dict[str, Any]] = None
     if out.exists():
         try:
-            prev = json.loads(out.read_text(encoding="utf-8"))
-            existing_zero_shot = prev.get("measured_local", {}).get("zero_shot_baselines")
+            prev = _load_json_strict(out)
+            if isinstance(prev, dict):
+                prev_measured = prev.get("measured_local", {})
+                if isinstance(prev_measured, dict):
+                    existing_zero_shot = prev_measured.get("zero_shot_baselines")
+                    existing_local_server = prev_measured.get("local_server_runs")
+                    existing_checkpoint_runs = prev_measured.get("trained_checkpoint_runs")
+                existing_historical_mock = prev.get("historical_offline_mock_diagnostics")
         except Exception:
             existing_zero_shot = None
+            existing_local_server = None
+            existing_checkpoint_runs = None
+            existing_historical_mock = None
 
     measured_local: Dict[str, Any] = {
         "showdown_clicks": sd_report,
@@ -392,13 +416,18 @@ def run_phase1_gate(
     }
     if isinstance(existing_zero_shot, dict) and existing_zero_shot:
         measured_local["zero_shot_baselines"] = existing_zero_shot
+    if isinstance(existing_local_server, dict) and existing_local_server:
+        measured_local["local_server_runs"] = existing_local_server
+    if isinstance(existing_checkpoint_runs, dict) and existing_checkpoint_runs:
+        measured_local["trained_checkpoint_runs"] = existing_checkpoint_runs
 
-    leaderboard = {
+    leaderboard: Dict[str, Any] = {
         "phase": "phase1_gate1",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "gate1_passed": gate_passed,
         "harness_smoke_passed": harness_passed,
         "accuracy_gate_passed": accuracy_gate_passed,
+        "latency_gate_passed": latency_gate_passed,
         "smoke": bool(smoke),
         "evaluation_model": evaluation_model,
         "gate1_blockers": gate1_blockers,
@@ -411,11 +440,487 @@ def run_phase1_gate(
         "measured_local": measured_local,
         "published_literature_baselines": PUBLISHED_SHOWDOWN_BASELINES,
     }
+    if isinstance(existing_historical_mock, dict) and existing_historical_mock:
+        leaderboard["historical_offline_mock_diagnostics"] = existing_historical_mock
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
-        json.dump(leaderboard, f, indent=2)
+        json.dump(leaderboard, f, indent=2, allow_nan=False)
+    return leaderboard
+
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"Invalid non-finite JSON constant: {constant!r}")
+
+
+def _load_json_strict(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+
+
+def _validate_finite_float(value: Any, name: str, *, min_val: Optional[float] = None, max_val: Optional[float] = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Expected numeric {name}, got {type(value).__name__}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite value for {name}: {value!r}")
+    if min_val is not None and num < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {num}")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {num}")
+    return num
+
+
+def _validate_ci_pair(value: Any, name: str) -> Optional[List[float]]:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"Expected 2-element CI list for {name}, got {value!r}")
+    lo = _validate_finite_float(value[0], f"{name}[0]", min_val=0.0, max_val=100.0)
+    hi = _validate_finite_float(value[1], f"{name}[1]", min_val=0.0, max_val=100.0)
+    if lo > hi:
+        raise ValueError(f"Inverted confidence interval for {name}: [{lo}, {hi}]")
+    return [round(lo, 2), round(hi, 2)]
+
+
+def _evaluate_latency_gate(sd_report: Dict[str, Any], gate_cfg: Dict[str, Any]) -> Tuple[bool, Optional[float], float]:
+    raw_max = gate_cfg.get("max_latency_p95_ms", 350.0)
+    max_p95_ms = _validate_finite_float(raw_max, "max_latency_p95_ms")
+    if max_p95_ms <= 0.0:
+        raise ValueError(f"max_latency_p95_ms must be > 0, got {max_p95_ms}")
+    raw_p95 = sd_report.get("latency_p95_ms")
+    if isinstance(raw_p95, bool) or not isinstance(raw_p95, (int, float)):
+        return False, None, max_p95_ms
+    p95 = float(raw_p95)
+    if not math.isfinite(p95) or p95 < 0.0:
+        return False, None, max_p95_ms
+    return bool(p95 <= max_p95_ms), p95, max_p95_ms
+
+
+def _is_pure_rgb_flags(flags: Any) -> bool:
+    if not isinstance(flags, dict):
+        return False
+    return (
+        flags.get("observation_type") == "screenshot"
+        and flags.get("require_a11y_tree") is False
+        and flags.get("require_terminal") is False
+        and flags.get("use_dom") is False
+        and flags.get("use_ocr") is False
+    )
+
+
+def _normalize_showdown_report(
+    raw: Dict[str, Any],
+    *,
+    report_path: str,
+    dataset_source: str,
+    tolerance_px: float,
+) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Showdown report JSON must be an object")
+
+    raw_total = raw.get("total_samples", raw.get("sample_count"))
+    if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0:
+        raise ValueError(f"Showdown report requires positive integer total_samples/sample_count, got {raw_total!r}")
+    total_samples = int(raw_total)
+
+    if "primary_accuracy_percent" in raw or "primary_hits" in raw:
+        if "primary_hits" not in raw or "primary_accuracy_percent" not in raw:
+            raise ValueError("Showdown report must include both primary_hits and primary_accuracy_percent")
+        strict_hits = raw["primary_hits"]
+        if isinstance(strict_hits, bool) or not isinstance(strict_hits, int) or not (0 <= strict_hits <= total_samples):
+            raise ValueError(f"Invalid primary_hits={strict_hits!r} for total_samples={total_samples}")
+        strict_acc = _validate_finite_float(raw["primary_accuracy_percent"], "primary_accuracy_percent", min_val=0.0, max_val=100.0)
+        hits_15px = raw.get("secondary_hits_15px", strict_hits)
+        if isinstance(hits_15px, bool) or not isinstance(hits_15px, int) or not (0 <= hits_15px <= total_samples):
+            raise ValueError(f"Invalid secondary_hits_15px={hits_15px!r} for total_samples={total_samples}")
+        acc_15px = _validate_finite_float(
+            raw.get("secondary_accuracy_15px_percent", (hits_15px / total_samples) * 100.0),
+            "secondary_accuracy_15px_percent",
+            min_val=0.0,
+            max_val=100.0,
+        )
+        strict_wilson = _validate_ci_pair(raw.get("primary_wilson_95_ci"), "primary_wilson_95_ci")
+        strict_boot = _validate_ci_pair(raw.get("primary_bootstrap_95_ci"), "primary_bootstrap_95_ci")
+        wilson_15px = _validate_ci_pair(raw.get("secondary_wilson_95_ci_15px"), "secondary_wilson_95_ci_15px")
+        boot_15px = _validate_ci_pair(raw.get("secondary_bootstrap_95_ci_15px"), "secondary_bootstrap_95_ci_15px")
+    elif "strict_accuracy" in raw or "strict_hits" in raw:
+        if "strict_hits" not in raw or "strict_accuracy" not in raw:
+            raise ValueError("Showdown report must include both strict_hits and strict_accuracy")
+        strict_hits = raw["strict_hits"]
+        if isinstance(strict_hits, bool) or not isinstance(strict_hits, int) or not (0 <= strict_hits <= total_samples):
+            raise ValueError(f"Invalid strict_hits={strict_hits!r} for sample_count={total_samples}")
+        strict_acc = _validate_finite_float(raw["strict_accuracy"], "strict_accuracy", min_val=0.0, max_val=100.0)
+        hits_15px = raw.get("hits", strict_hits)
+        if isinstance(hits_15px, bool) or not isinstance(hits_15px, int) or not (0 <= hits_15px <= total_samples):
+            raise ValueError(f"Invalid hits={hits_15px!r} for sample_count={total_samples}")
+        acc_15px = _validate_finite_float(
+            raw.get("accuracy", (hits_15px / total_samples) * 100.0),
+            "accuracy",
+            min_val=0.0,
+            max_val=100.0,
+        )
+        strict_wilson = _validate_ci_pair(raw.get("strict_wilson_95_ci"), "strict_wilson_95_ci")
+        strict_boot = _validate_ci_pair(raw.get("strict_bootstrap_95_ci"), "strict_bootstrap_95_ci")
+        wilson_15px = _validate_ci_pair(raw.get("wilson_95_ci"), "wilson_95_ci")
+        boot_15px = _validate_ci_pair(raw.get("bootstrap_95_ci"), "bootstrap_95_ci")
+    else:
+        raise ValueError("Showdown report does not contain recognized strict/primary accuracy fields")
+
+    if hits_15px < strict_hits:
+        raise ValueError(
+            f"Showdown report hit count contradiction: tolerant hits ({hits_15px}) < strict hits ({strict_hits})"
+        )
+
+    expected_strict_acc = (strict_hits / total_samples) * 100.0
+    if abs(strict_acc - expected_strict_acc) > 0.1:
+        raise ValueError(
+            f"Showdown report strict accuracy mismatch: {strict_acc:.2f}% vs "
+            f"{strict_hits}/{total_samples} ({expected_strict_acc:.2f}%)"
+        )
+    expected_15px_acc = (hits_15px / total_samples) * 100.0
+    if abs(acc_15px - expected_15px_acc) > 0.1:
+        raise ValueError(
+            f"Showdown report 15px accuracy mismatch: {acc_15px:.2f}% vs "
+            f"{hits_15px}/{total_samples} ({expected_15px_acc:.2f}%)"
+        )
+
+    if "tolerance_px" in raw and raw["tolerance_px"] is not None:
+        resolved_tolerance_px = _validate_finite_float(raw["tolerance_px"], "tolerance_px", min_val=0.0)
+    else:
+        resolved_tolerance_px = _validate_finite_float(tolerance_px, "tolerance_px", min_val=0.0)
+
+    if "results" in raw and raw["results"] is not None:
+        results = raw["results"]
+        if not isinstance(results, list):
+            raise ValueError(f"Showdown report results must be a list, got {type(results).__name__}")
+        if len(results) != total_samples:
+            raise ValueError(
+                f"Showdown report results length ({len(results)}) does not match total_samples ({total_samples})"
+            )
+        if not all(isinstance(r, dict) for r in results):
+            raise ValueError("Showdown report results entries must all be JSON objects")
+
+        strict_key: Optional[str] = None
+        for candidate in ("hit_strict", "strict_hit"):
+            if any(candidate in r for r in results):
+                strict_key = candidate
+                break
+        if strict_key is not None:
+            observed_strict = 0
+            for idx, item in enumerate(results):
+                val = item.get(strict_key)
+                if not isinstance(val, bool):
+                    raise ValueError(f"Showdown report results[{idx}][{strict_key!r}] must be a boolean, got {val!r}")
+                if val:
+                    observed_strict += 1
+            if observed_strict != strict_hits:
+                raise ValueError(
+                    f"Showdown report strict hits mismatch: summary={strict_hits} vs results={observed_strict}"
+                )
+
+        tol_key: Optional[str] = None
+        for candidate in ("hit_at_15px", "hit"):
+            if any(candidate in r for r in results):
+                tol_key = candidate
+                break
+        if tol_key is not None:
+            observed_15 = 0
+            for idx, item in enumerate(results):
+                val = item.get(tol_key)
+                if not isinstance(val, bool):
+                    raise ValueError(f"Showdown report results[{idx}][{tol_key!r}] must be a boolean, got {val!r}")
+                if strict_key is not None and item[strict_key] and not val:
+                    raise ValueError(
+                        f"Showdown report results[{idx}] has {strict_key}=True but {tol_key}=False"
+                    )
+                if val:
+                    observed_15 += 1
+            if observed_15 != hits_15px:
+                raise ValueError(
+                    f"Showdown report 15px hits mismatch: summary={hits_15px} vs results={observed_15}"
+                )
+
+    if strict_wilson is None:
+        lo, hi = wilson_score_interval(strict_hits, total_samples, confidence=0.95)
+        strict_wilson = [round(lo * 100.0, 2), round(hi * 100.0, 2)]
+    if wilson_15px is None:
+        lo, hi = wilson_score_interval(hits_15px, total_samples, confidence=0.95)
+        wilson_15px = [round(lo * 100.0, 2), round(hi * 100.0, 2)]
+
+    latencies: Dict[str, Optional[float]] = {}
+    for key in ("latency_p50_ms", "latency_p90_ms", "latency_p95_ms", "latency_p99_ms", "latency_mean_ms"):
+        if key in raw and raw[key] is not None:
+            latencies[key] = round(_validate_finite_float(raw[key], key, min_val=0.0), 1)
+        else:
+            latencies[key] = None
+
+    sha_raw = raw.get("checkpoint_sha256")
+    sha_norm = sha_raw.strip().lower() if isinstance(sha_raw, str) and _SHA256_RE.match(sha_raw.strip()) else sha_raw
+    runtime_meta = copy.deepcopy(raw.get("runtime_metadata")) if isinstance(raw.get("runtime_metadata"), dict) else {}
+
+    normalized: Dict[str, Any] = {
+        "benchmark": str(raw.get("benchmark") or "generalagents/showdown-clicks-dev"),
+        "evaluation_type": str(raw.get("evaluation_type") or "unknown"),
+        "model": raw.get("model"),
+        "sample_count": total_samples,
+        "tolerance_px": resolved_tolerance_px,
+        "hits": hits_15px,
+        "strict_hits": strict_hits,
+        "accuracy": round(acc_15px, 2),
+        "strict_accuracy": round(strict_acc, 2),
+        "wilson_95_ci": wilson_15px,
+        "bootstrap_95_ci": boot_15px,
+        "strict_wilson_95_ci": strict_wilson,
+        "strict_bootstrap_95_ci": strict_boot,
+        "latency_p50_ms": latencies["latency_p50_ms"],
+        "latency_p90_ms": latencies["latency_p90_ms"],
+        "latency_p95_ms": latencies["latency_p95_ms"],
+        "latency_p99_ms": latencies["latency_p99_ms"],
+        "latency_mean_ms": latencies["latency_mean_ms"],
+        "dataset_source": str(raw.get("dataset_source") or dataset_source),
+        "source_report_path": Path(report_path).as_posix(),
+        "checkpoint_path": raw.get("checkpoint_path"),
+        "checkpoint_sha256": sha_norm,
+        "runtime_metadata": runtime_meta,
+    }
+    return normalized
+
+
+def integrate_showdown_report(
+    report_path: str,
+    leaderboard_path: str = "benchmarks/results/phase1_gate1_leaderboard.json",
+    output_path: Optional[str] = None,
+    config_path: str = "configs/phase1_eval.yaml",
+    dataset_source: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Integrates a completed Showdown-Clicks report JSON into the canonical Gate 1 leaderboard.
+
+    Preserves checkpoint SHA-256, runtime backend/compiled devices, Wilson/bootstrap CIs,
+    and P50/P90/P95/P99 latencies, archives any prior offline_mock measurements without
+    silently deleting them, and keeps Gate 1 fail-closed when ScreenSpot-Pro/OSWorld-Verified
+    remain absent or accuracy/latency targets are missed.
+    """
+    src_report_file = Path(report_path)
+    if not src_report_file.is_file():
+        raise FileNotFoundError(f"Showdown report JSON not found: {report_path}")
+
+    raw_report = _load_json_strict(src_report_file)
+    cfg = load_phase1_config(config_path)
+    obs_cfg = cfg.get("observation", {}) if isinstance(cfg.get("observation"), dict) else {}
+    bench_cfg = cfg.get("benchmarks", {}) if isinstance(cfg.get("benchmarks"), dict) else {}
+    sd_cfg = bench_cfg.get("showdown_clicks", {}) if isinstance(bench_cfg.get("showdown_clicks"), dict) else {}
+    gate_cfg = cfg.get("gate1", {}) if isinstance(cfg.get("gate1"), dict) else {}
+
+    resolved_dataset_source = dataset_source or str(sd_cfg.get("data_path", "data/showdown-clicks-dev/data.csv"))
+    tolerance_px = _validate_finite_float(sd_cfg.get("tolerance_px", 15.0), "tolerance_px", min_val=0.0)
+    expected_sd_samples = int(sd_cfg.get("max_samples", 557))
+
+    sd_entry = _normalize_showdown_report(
+        raw_report,
+        report_path=report_path,
+        dataset_source=resolved_dataset_source,
+        tolerance_px=tolerance_px,
+    )
+
+    lb_file = Path(leaderboard_path)
+    prev: Dict[str, Any] = {}
+    if lb_file.is_file():
+        loaded_prev = _load_json_strict(lb_file)
+        if isinstance(loaded_prev, dict):
+            prev = loaded_prev
+
+    prev_measured = prev.get("measured_local", {}) if isinstance(prev.get("measured_local"), dict) else {}
+    prev_eval_model = prev.get("evaluation_model", {}) if isinstance(prev.get("evaluation_model"), dict) else {}
+    prev_checks = prev.get("checks", {}) if isinstance(prev.get("checks"), dict) else {}
+
+    # Archive existing offline_mock diagnostics verbatim if not already preserved.
+    historical_mock = prev.get("historical_offline_mock_diagnostics")
+    if not isinstance(historical_mock, dict) and prev_eval_model.get("mode") == "offline_mock":
+        historical_mock = {
+            "preserved_from_timestamp_utc": prev.get("timestamp_utc"),
+            "evaluation_model": copy.deepcopy(prev_eval_model),
+            "showdown_clicks": copy.deepcopy(prev_measured.get("showdown_clicks")),
+            "screenspot_pro": copy.deepcopy(prev_measured.get("screenspot_pro")),
+            "osworld_verified_smoke": copy.deepcopy(prev_measured.get("osworld_verified_smoke")),
+            "note": (
+                "Historical offline_mock baseline metrics preserved verbatim when integrating "
+                "trained checkpoint Showdown-Clicks evaluation."
+            ),
+        }
+
+    ss_report = copy.deepcopy(prev_measured.get("screenspot_pro")) if isinstance(prev_measured.get("screenspot_pro"), dict) else None
+    osw_report = (
+        copy.deepcopy(prev_measured.get("osworld_verified_smoke"))
+        if isinstance(prev_measured.get("osworld_verified_smoke"), dict)
+        else None
+    )
+    if prev_eval_model.get("mode") == "offline_mock":
+        if ss_report is not None and "evaluation_mode" not in ss_report:
+            ss_report["evaluation_mode"] = "offline_mock"
+            if prev.get("timestamp_utc") and "recorded_timestamp_utc" not in ss_report:
+                ss_report["recorded_timestamp_utc"] = prev.get("timestamp_utc")
+        if osw_report is not None and "evaluation_mode" not in osw_report:
+            osw_report["evaluation_mode"] = "offline_mock"
+            if prev.get("timestamp_utc") and "recorded_timestamp_utc" not in osw_report:
+                osw_report["recorded_timestamp_utc"] = prev.get("timestamp_utc")
+
+    runtime_meta = sd_entry.get("runtime_metadata", {})
+    sha = sd_entry.get("checkpoint_sha256")
+    valid_sha = isinstance(sha, str) and bool(_SHA256_RE.match(sha))
+    eval_type = sd_entry.get("evaluation_type", "unknown")
+    checkpoint_loaded = bool(
+        eval_type == "trained_checkpoint"
+        and valid_sha
+        and runtime_meta.get("checkpoint_loaded", True) is True
+    )
+    backend = str(runtime_meta.get("model_backend") or runtime_meta.get("backend") or "unknown")
+    evaluation_model: Dict[str, Any] = {
+        "model": sd_entry.get("model"),
+        "backend": backend,
+        "mode": eval_type,
+        "trained_vla_checkpoint_loaded": checkpoint_loaded,
+        "checkpoint_path": sd_entry.get("checkpoint_path"),
+        "checkpoint_sha256": sha,
+        "engine_device": runtime_meta.get("engine_device"),
+        "openvino_device": runtime_meta.get("ov_device") or runtime_meta.get("requested_openvino_device"),
+        "compiled_devices": runtime_meta.get("compiled_devices"),
+        "precision": runtime_meta.get("precision"),
+        "scope": (
+            "Showdown-Clicks evaluation integrated from local report; "
+            "ScreenSpot-Pro and OSWorld-Verified remain cleanroom/offline_mock diagnostics until real manifests are evaluated."
+        ),
+    }
+
+    observation_contract = prev.get("observation_contract")
+    if not isinstance(observation_contract, dict):
+        observation_contract = OSWorldObservationContract(
+            observation_mode=str(obs_cfg.get("mode", "pure_rgb")),
+            use_a11y_tree=bool(obs_cfg.get("use_a11y_tree", False)),
+            use_dom=bool(obs_cfg.get("use_dom", False)),
+            use_ocr=bool(obs_cfg.get("use_ocr", False)),
+        ).to_env_flags()
+
+    pure_rgb_ok = _is_pure_rgb_flags(observation_contract)
+    proto_ok = bool(prev_checks.get("protocol_roundtrip", {}).get("passed", False))
+    lifecycle_ok = bool(prev_checks.get("mock_agent_lifecycle", {}).get("passed", False))
+    osw_ok = bool(
+        osw_report
+        and osw_report.get("error_count") == 0
+        and osw_report.get("deterministic_reset_rate") == 100.0
+        and _is_pure_rgb_flags(osw_report.get("env_flags"))
+    )
+    harness_passed = bool(proto_ok and lifecycle_ok and osw_ok and pure_rgb_ok)
+
+    min_sd_raw = _validate_finite_float(gate_cfg.get("min_showdown_accuracy", 0.65), "min_showdown_accuracy", min_val=0.0, max_val=100.0)
+    min_sd_acc = min_sd_raw * 100.0 if 0.0 < min_sd_raw <= 1.0 else min_sd_raw
+    sd_strict_acc = float(sd_entry["strict_accuracy"])
+    accuracy_gate_passed = bool(sd_strict_acc >= min_sd_acc)
+    latency_gate_passed, sd_p95_ms, max_p95_ms = _evaluate_latency_gate(sd_entry, gate_cfg)
+
+    gate1_blockers: List[str] = []
+    if not checkpoint_loaded:
+        if eval_type != "trained_checkpoint":
+            gate1_blockers.append(f"Showdown evaluation mode is {eval_type!r}, not 'trained_checkpoint'")
+        elif not valid_sha:
+            gate1_blockers.append("Showdown checkpoint report is missing a valid 64-character SHA-256")
+        else:
+            gate1_blockers.append("no trained local VLA checkpoint was loaded for Showdown evaluation")
+
+    if sd_entry["sample_count"] < expected_sd_samples:
+        gate1_blockers.append(
+            f"Showdown-Clicks evaluated {sd_entry['sample_count']}/{expected_sd_samples} required samples"
+        )
+    if sd_entry["dataset_source"] in ("", "cleanroom_synthetic", "synthetic"):
+        gate1_blockers.append("Showdown-Clicks real dev data was unavailable")
+
+    if not ss_report:
+        gate1_blockers.append("ScreenSpot-Pro real evaluation report is absent")
+    elif ss_report.get("dataset_source") in (None, "", "cleanroom_synthetic") or ss_report.get("evaluation_mode") == "offline_mock":
+        gate1_blockers.append(
+            "ScreenSpot-Pro remains cleanroom_synthetic/offline_mock; real checkpoint-backed evaluation is unavailable"
+        )
+
+    if not osw_report:
+        gate1_blockers.append("OSWorld-Verified real evaluation report is absent")
+    elif osw_report.get("dataset_source") in (None, "", "cleanroom_synthetic_smoke", "cleanroom_synthetic") or osw_report.get("evaluation_mode") == "offline_mock":
+        gate1_blockers.append(
+            "OSWorld-Verified remains cleanroom_synthetic_smoke/offline_mock; real verified VM task runs are unavailable"
+        )
+
+    if not pure_rgb_ok:
+        gate1_blockers.append("Pure-RGB observation contract violation detected in leaderboard flags")
+    if not harness_passed:
+        gate1_blockers.append("one or more protocol, lifecycle, or pure-RGB harness checks failed or were not recorded")
+    if not accuracy_gate_passed:
+        gate1_blockers.append(
+            f"Showdown strict accuracy {sd_strict_acc:.2f}% did not clear the {min_sd_acc:.1f}% threshold"
+        )
+    if not latency_gate_passed:
+        if sd_p95_ms is None:
+            gate1_blockers.append("Showdown P95 latency is missing or non-finite")
+        else:
+            gate1_blockers.append(
+                f"Showdown P95 latency {sd_p95_ms:.1f} ms exceeded the {max_p95_ms:.1f} ms real-time target"
+            )
+
+    gate_passed = not gate1_blockers
+
+    measured_local: Dict[str, Any] = {
+        "showdown_clicks": sd_entry,
+    }
+    if ss_report is not None:
+        measured_local["screenspot_pro"] = ss_report
+    if osw_report is not None:
+        measured_local["osworld_verified_smoke"] = osw_report
+
+    existing_zero_shot = prev_measured.get("zero_shot_baselines")
+    if isinstance(existing_zero_shot, dict) and existing_zero_shot:
+        measured_local["zero_shot_baselines"] = copy.deepcopy(existing_zero_shot)
+
+    existing_local_server = prev_measured.get("local_server_runs")
+    if isinstance(existing_local_server, dict) and existing_local_server:
+        measured_local["local_server_runs"] = copy.deepcopy(existing_local_server)
+
+    checkpoint_runs: Dict[str, Any] = {}
+    if isinstance(prev_measured.get("trained_checkpoint_runs"), dict):
+        checkpoint_runs = copy.deepcopy(prev_measured["trained_checkpoint_runs"])
+    if eval_type == "trained_checkpoint":
+        run_key = str(sd_entry.get("model") or Path(report_path).stem)
+        checkpoint_runs[run_key] = {k: v for k, v in raw_report.items() if k != "results"}
+    if checkpoint_runs:
+        measured_local["trained_checkpoint_runs"] = checkpoint_runs
+
+    leaderboard: Dict[str, Any] = {
+        "phase": "phase1_gate1",
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "gate1_passed": gate_passed,
+        "harness_smoke_passed": harness_passed,
+        "accuracy_gate_passed": accuracy_gate_passed,
+        "latency_gate_passed": latency_gate_passed,
+        "smoke": False,
+        "evaluation_model": evaluation_model,
+        "gate1_blockers": gate1_blockers,
+        "config_path": prev.get("config_path") or (config_path if cfg else None),
+        "observation_contract": observation_contract,
+        "checks": prev_checks if prev_checks else {},
+        "measured_local": measured_local,
+        "published_literature_baselines": prev.get("published_literature_baselines", PUBLISHED_SHOWDOWN_BASELINES),
+    }
+    if isinstance(historical_mock, dict):
+        leaderboard["historical_offline_mock_diagnostics"] = historical_mock
+    leaderboard["artifact_note"] = (
+        f"Integrated {Path(report_path).as_posix()} ({sd_entry['sample_count']} samples) into canonical Gate 1 leaderboard. "
+        "Historical offline_mock baseline metrics are preserved under historical_offline_mock_diagnostics; "
+        "Gate 1 remains fail-closed while real ScreenSpot-Pro/OSWorld-Verified runs are absent or accuracy/latency targets are missed."
+    )
+
+    dest = Path(output_path or leaderboard_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(leaderboard, indent=2, allow_nan=False), encoding="utf-8")
     return leaderboard
 
 
@@ -429,18 +934,42 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default=None, help="Evaluate an explicit trained local VLA checkpoint")
     parser.add_argument("--openvino-dir", type=str, default=None, help="OpenVINO IR directory used with --checkpoint")
     parser.add_argument("--ov-device", type=str, default="CPU", help="OpenVINO device (CPU, GPU, AUTO)")
+    parser.add_argument(
+        "--integrate-showdown-report",
+        type=str,
+        default=None,
+        help="Integrate a completed Showdown-Clicks report JSON into the canonical Gate 1 leaderboard",
+    )
+    parser.add_argument(
+        "--leaderboard",
+        type=str,
+        default=None,
+        help="Existing Gate 1 leaderboard JSON to update with --integrate-showdown-report (defaults to --output)",
+    )
+    parser.add_argument("--config", type=str, default="configs/phase1_eval.yaml", help="Phase 1 eval config path")
     args = parser.parse_args()
 
-    res = run_phase1_gate(
-        output_path=args.output,
-        showdown_limit=args.showdown_limit,
-        screenspot_limit=args.screenspot_limit,
-        osworld_tasks_limit=args.osworld_limit,
-        smoke=args.smoke,
-        checkpoint_path=args.checkpoint,
-        openvino_dir=args.openvino_dir,
-        ov_device=args.ov_device,
-    )
+    if args.integrate_showdown_report is not None:
+        if args.checkpoint or args.smoke or args.openvino_dir:
+            parser.error("--integrate-showdown-report cannot be combined with --checkpoint, --openvino-dir, or --smoke")
+        res = integrate_showdown_report(
+            report_path=args.integrate_showdown_report,
+            leaderboard_path=args.leaderboard or args.output,
+            output_path=args.output,
+            config_path=args.config,
+        )
+    else:
+        res = run_phase1_gate(
+            output_path=args.output,
+            showdown_limit=args.showdown_limit,
+            screenspot_limit=args.screenspot_limit,
+            osworld_tasks_limit=args.osworld_limit,
+            smoke=args.smoke,
+            config_path=args.config,
+            checkpoint_path=args.checkpoint,
+            openvino_dir=args.openvino_dir,
+            ov_device=args.ov_device,
+        )
     print(f"PHASE1-GATE1: {'PASS' if res['gate1_passed'] else 'FAIL'} -> {args.output}")
 
 

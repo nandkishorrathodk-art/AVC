@@ -56,6 +56,18 @@ ACTION_HOTKEY = 6
 ACTION_TYPE = 7
 ACTION_WAIT = 8
 ACTION_STOP = 9
+ACTION_VOCAB_10: Tuple[str, ...] = (
+    "left_click",
+    "right_click",
+    "double_click",
+    "mouse_move",
+    "drag_start",
+    "scroll",
+    "hotkey",
+    "type_text",
+    "wait",
+    "stop",
+)
 
 # Win32 Raw Input constants (used only inside Windows runtime paths)
 WM_INPUT = 0x00FF
@@ -2096,11 +2108,459 @@ def _gate2_sync_passed(qa_report: Dict[str, Any]) -> bool:
     )
 
 
+def _discover_recording_shard_dirs(root: Path) -> List[Path]:
+    """Discovers LeRobot v3 shard directories (containing `data/`) under `root` without walking shard internals."""
+    if not root.is_dir():
+        return []
+    shard_dirs: List[Path] = []
+    for cur_root, dirnames, _ in os.walk(root):
+        dirnames.sort()
+        cur_path = Path(cur_root)
+        if "data" in dirnames and (cur_path / "data").is_dir():
+            shard_dirs.append(cur_path)
+        dirnames[:] = [d for d in dirnames if d not in ("data", "videos", "meta", "audit_frames")]
+    return sorted(shard_dirs)
+
+
+def _inspect_manifest_cpu_overhead(
+    shard_dir: Path,
+    *,
+    max_cpu_overhead_pct: float = 2.0,
+) -> Dict[str, Any]:
+    """Inspects `meta/recording_manifest.json` (if present) for CPU overhead telemetry without writing."""
+    manifest_path = shard_dir / "meta" / "recording_manifest.json"
+    if not manifest_path.is_file():
+        return {
+            "manifest_present": False,
+            "manifest_valid": False,
+            "manifest_error": None,
+            "cpu_metrics_present": False,
+            "records": [],
+            "by_episode_id": {},
+            "over_budget_records": [],
+            "invalid_cpu_records": [],
+            "reliable_records": 0,
+            "unreliable_records": 0,
+            "within_budget": True,
+            "max_cpu_overhead_pct_observed": None,
+            "reliable_max_cpu_overhead_pct_observed": None,
+        }
+
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            "manifest_present": True,
+            "manifest_valid": False,
+            "manifest_error": str(exc),
+            "cpu_metrics_present": False,
+            "records": [],
+            "by_episode_id": {},
+            "over_budget_records": [],
+            "invalid_cpu_records": [],
+            "reliable_records": 0,
+            "unreliable_records": 0,
+            "within_budget": False,
+            "max_cpu_overhead_pct_observed": None,
+            "reliable_max_cpu_overhead_pct_observed": None,
+        }
+
+    if not isinstance(data, dict):
+        return {
+            "manifest_present": True,
+            "manifest_valid": False,
+            "manifest_error": f"Expected JSON object in manifest, got {type(data).__name__}",
+            "cpu_metrics_present": False,
+            "records": [],
+            "by_episode_id": {},
+            "over_budget_records": [],
+            "invalid_cpu_records": [],
+            "reliable_records": 0,
+            "unreliable_records": 0,
+            "within_budget": False,
+            "max_cpu_overhead_pct_observed": None,
+            "reliable_max_cpu_overhead_pct_observed": None,
+        }
+
+    has_ep_records = "episode_records" in data and data["episode_records"] is not None
+    ep_records_raw = data.get("episode_records")
+    if has_ep_records and (
+        not isinstance(ep_records_raw, list)
+        or any(not isinstance(rec, dict) for rec in ep_records_raw)
+    ):
+        return {
+            "manifest_present": True,
+            "manifest_valid": False,
+            "manifest_error": "Expected episode_records to be a list of JSON objects",
+            "cpu_metrics_present": False,
+            "records": [],
+            "by_episode_id": {},
+            "over_budget_records": [],
+            "invalid_cpu_records": [],
+            "reliable_records": 0,
+            "unreliable_records": 0,
+            "within_budget": False,
+            "max_cpu_overhead_pct_observed": None,
+            "reliable_max_cpu_overhead_pct_observed": None,
+        }
+
+    using_episode_records = isinstance(ep_records_raw, list) and len(ep_records_raw) > 0
+    candidate_records = list(ep_records_raw) if using_episode_records else [data]
+
+    records: List[Dict[str, Any]] = []
+    by_episode_id: Dict[str, Dict[str, Any]] = {}
+    over_budget_records: List[Dict[str, Any]] = []
+    invalid_cpu_records: List[Dict[str, Any]] = []
+    reliable_records = 0
+    unreliable_records = 0
+    observed_vals: List[float] = []
+    reliable_vals: List[float] = []
+
+    for rec in candidate_records:
+        if "cpu_overhead_pct_total_capacity" not in rec or rec["cpu_overhead_pct_total_capacity"] is None:
+            continue
+        ep_id = str(
+            rec.get("episode_id") or ("" if using_episode_records else data.get("episode_id")) or ""
+        )
+        raw_cpu = rec["cpu_overhead_pct_total_capacity"]
+        if isinstance(raw_cpu, bool) or not isinstance(raw_cpu, (int, float)):
+            invalid_cpu_records.append({
+                "shard_dir": str(shard_dir),
+                "episode_id": ep_id,
+                "raw_value": repr(raw_cpu),
+            })
+            continue
+        cpu_pct = float(raw_cpu)
+        if not math.isfinite(cpu_pct) or cpu_pct < 0.0:
+            invalid_cpu_records.append({
+                "shard_dir": str(shard_dir),
+                "episode_id": ep_id,
+                "raw_value": repr(raw_cpu),
+            })
+            continue
+
+        raw_win = rec.get("cpu_measurement_window_s")
+        window_s: Optional[float] = (
+            float(raw_win)
+            if not isinstance(raw_win, bool)
+            and isinstance(raw_win, (int, float))
+            and math.isfinite(float(raw_win))
+            else None
+        )
+        raw_rel = rec.get("cpu_metric_reliable")
+        if isinstance(raw_rel, bool):
+            reliable = raw_rel
+        else:
+            reliable = window_s is not None and window_s >= 5.0
+
+        within_budget = cpu_pct < float(max_cpu_overhead_pct)
+        entry = {
+            "shard_dir": str(shard_dir),
+            "episode_id": ep_id,
+            "cpu_overhead_pct_total_capacity": round(cpu_pct, 4),
+            "cpu_metric_reliable": reliable,
+            "cpu_measurement_window_s": round(window_s, 6) if window_s is not None else None,
+            "within_budget": within_budget,
+        }
+        records.append(entry)
+        if ep_id:
+            by_episode_id[ep_id] = entry
+        observed_vals.append(cpu_pct)
+        if reliable:
+            reliable_records += 1
+            reliable_vals.append(cpu_pct)
+        else:
+            unreliable_records += 1
+        if not within_budget:
+            over_budget_records.append(entry)
+
+    return {
+        "manifest_present": True,
+        "manifest_valid": True,
+        "manifest_error": None,
+        "cpu_metrics_present": bool(records or invalid_cpu_records),
+        "records": records,
+        "by_episode_id": by_episode_id,
+        "over_budget_records": over_budget_records,
+        "invalid_cpu_records": invalid_cpu_records,
+        "reliable_records": reliable_records,
+        "unreliable_records": unreliable_records,
+        "within_budget": len(over_budget_records) == 0 and len(invalid_cpu_records) == 0,
+        "max_cpu_overhead_pct_observed": round(max(observed_vals), 4) if observed_vals else None,
+        "reliable_max_cpu_overhead_pct_observed": round(max(reliable_vals), 4) if reliable_vals else None,
+    }
+
+
+def audit_recording_corpus(
+    root_dir: Union[str, Path] = "runs/recordings",
+    *,
+    sync_target_ms: float = 5.0,
+    max_cpu_overhead_pct: float = 2.0,
+    min_primitive_count: int = 10,
+) -> Dict[str, Any]:
+    """Read-only dataset readiness audit across a LeRobot v3 recording root.
+
+    Scans shard directories under `root_dir` with `decode_video_frames=False`,
+    validates every episode individually via `QADoctor.validate_episode`, checks
+    `meta/recording_manifest.json` for CPU overhead when present, flags mixed
+    failing+passing shard directories, and aggregates 10-primitive counts across
+    passing episodes. Never creates, modifies, or decodes video files.
+    """
+    if isinstance(sync_target_ms, bool) or not isinstance(sync_target_ms, (int, float)):
+        raise ValueError("sync_target_ms must be a finite positive number")
+    if isinstance(max_cpu_overhead_pct, bool) or not isinstance(max_cpu_overhead_pct, (int, float)):
+        raise ValueError("max_cpu_overhead_pct must be a finite positive number")
+    if isinstance(min_primitive_count, bool) or not isinstance(min_primitive_count, int):
+        raise ValueError("min_primitive_count must be a non-negative integer")
+    eff_sync_ms = float(sync_target_ms)
+    eff_cpu_pct = float(max_cpu_overhead_pct)
+    eff_min_prim = int(min_primitive_count)
+    if not math.isfinite(eff_sync_ms) or eff_sync_ms <= 0.0:
+        raise ValueError("sync_target_ms must be finite and positive")
+    if not math.isfinite(eff_cpu_pct) or eff_cpu_pct <= 0.0:
+        raise ValueError("max_cpu_overhead_pct must be finite and positive")
+    if eff_min_prim < 0:
+        raise ValueError("min_primitive_count must be non-negative")
+
+    root = Path(root_dir)
+    root_exists = root.exists()
+    root_is_dir = root.is_dir()
+    shard_dirs = _discover_recording_shard_dirs(root) if root_is_dir else []
+
+    primitive_counts: Dict[str, int] = {name: 0 for name in ACTION_VOCAB_10}
+    shard_reports: List[Dict[str, Any]] = []
+    episode_reports: List[Dict[str, Any]] = []
+    mixed_shard_directories: List[str] = []
+    unreadable_shards: List[Dict[str, str]] = []
+    seen_episode_sources: Dict[str, str] = {}
+    duplicate_episode_ids: List[str] = []
+
+    total_episodes = 0
+    passing_episodes = 0
+    failing_episodes = 0
+    total_steps = 0
+    passing_steps = 0
+
+    manifests_found = 0
+    manifests_with_cpu = 0
+    manifests_without_cpu = 0
+    manifests_invalid = 0
+    reliable_cpu_records = 0
+    unreliable_cpu_records = 0
+    over_budget_records: List[Dict[str, Any]] = []
+    invalid_cpu_records: List[Dict[str, Any]] = []
+    all_cpu_vals: List[float] = []
+    reliable_cpu_vals: List[float] = []
+
+    for shard_dir in shard_dirs:
+        cpu_info = _inspect_manifest_cpu_overhead(shard_dir, max_cpu_overhead_pct=eff_cpu_pct)
+        if cpu_info["manifest_present"]:
+            manifests_found += 1
+            if not cpu_info["manifest_valid"]:
+                manifests_invalid += 1
+            elif cpu_info["cpu_metrics_present"]:
+                manifests_with_cpu += 1
+            else:
+                manifests_without_cpu += 1
+            reliable_cpu_records += int(cpu_info["reliable_records"])
+            unreliable_cpu_records += int(cpu_info["unreliable_records"])
+            over_budget_records.extend(cpu_info["over_budget_records"])
+            invalid_cpu_records.extend(cpu_info["invalid_cpu_records"])
+            for rec in cpu_info["records"]:
+                val = float(rec["cpu_overhead_pct_total_capacity"])
+                all_cpu_vals.append(val)
+                if rec["cpu_metric_reliable"]:
+                    reliable_cpu_vals.append(val)
+
+        try:
+            episodes = load_lerobot_v3_shards(shard_dir, decode_video_frames=False)
+        except Exception as exc:
+            err_msg = str(exc)
+            unreadable_shards.append({"shard_dir": str(shard_dir), "error": err_msg})
+            shard_reports.append({
+                "path": str(shard_dir),
+                "name": shard_dir.name,
+                "status": "error",
+                "load_error": err_msg,
+                "mixed_pass_fail": False,
+                "total_episodes": 0,
+                "passing_episodes": 0,
+                "failing_episodes": 0,
+                "passing_episode_ids": [],
+                "failing_episode_ids": [],
+                "cpu_audit": {
+                    "manifest_present": cpu_info["manifest_present"],
+                    "manifest_valid": cpu_info["manifest_valid"],
+                    "manifest_error": cpu_info["manifest_error"],
+                    "cpu_metrics_present": cpu_info["cpu_metrics_present"],
+                    "within_budget": cpu_info["within_budget"],
+                    "max_cpu_overhead_pct_observed": cpu_info["max_cpu_overhead_pct_observed"],
+                    "over_budget_records": cpu_info["over_budget_records"],
+                },
+            })
+            continue
+
+        shard_total = 0
+        shard_pass = 0
+        shard_fail = 0
+        shard_pass_ids: List[str] = []
+        shard_fail_ids: List[str] = []
+
+        for ep_idx, ep in enumerate(episodes):
+            ep_id = str(ep[0].episode_id) if ep else f"{shard_dir.name}::empty_{ep_idx}"
+            if ep_id:
+                if ep_id in seen_episode_sources and ep_id not in duplicate_episode_ids:
+                    duplicate_episode_ids.append(ep_id)
+                else:
+                    seen_episode_sources.setdefault(ep_id, str(shard_dir))
+
+            qa = QADoctor.validate_episode(
+                ep,
+                sync_target_ms=eff_sync_ms,
+                max_p95_sync_error_ms=eff_sync_ms,
+            )
+            strict_sync_ok = (
+                bool(qa.get("sync_within_5ms", False))
+                if eff_sync_ms == 5.0
+                else bool(qa.get("sync_within_target", False))
+            )
+            ep_passed = bool(qa.get("valid", False)) and bool(qa.get("sync_within_target", False)) and strict_sync_ok
+            ep_issues = list(qa.get("issues", []))
+            p95_val = float(qa.get("p95_sync_error_ms", 0.0))
+            if not ep_passed and not ep_issues:
+                ep_issues.append(
+                    f"Episode P95 sync error {p95_val:.2f}ms is not strictly < {eff_sync_ms:.2f}ms"
+                )
+
+            step_count = len(ep)
+            total_episodes += 1
+            total_steps += step_count
+            shard_total += 1
+
+            if ep_passed:
+                passing_episodes += 1
+                passing_steps += step_count
+                shard_pass += 1
+                shard_pass_ids.append(ep_id)
+                for step in ep:
+                    act_kind = int(step.action_kind)
+                    if 0 <= act_kind < len(ACTION_VOCAB_10):
+                        primitive_counts[ACTION_VOCAB_10[act_kind]] += 1
+            else:
+                failing_episodes += 1
+                shard_fail += 1
+                shard_fail_ids.append(ep_id)
+
+            ep_cpu = cpu_info["by_episode_id"].get(ep_id)
+            episode_reports.append({
+                "shard_dir": str(shard_dir),
+                "episode_id": ep_id,
+                "step_count": step_count,
+                "passed": ep_passed,
+                "p95_sync_error_ms": round(p95_val, 4),
+                "non_wait_p95_sync_error_ms": round(float(qa.get("non_wait_p95_sync_error_ms", 0.0)), 4),
+                "frame_age_p95_ms": round(float(qa.get("frame_age_p95_ms", 0.0)), 4),
+                "sync_within_5ms": bool(qa.get("sync_within_5ms", False)),
+                "issues": ep_issues,
+                "cpu_overhead_pct_total_capacity": (
+                    ep_cpu["cpu_overhead_pct_total_capacity"] if ep_cpu is not None else None
+                ),
+                "cpu_metric_reliable": ep_cpu["cpu_metric_reliable"] if ep_cpu is not None else None,
+                "cpu_within_budget": ep_cpu["within_budget"] if ep_cpu is not None else None,
+            })
+
+        mixed = shard_pass > 0 and shard_fail > 0
+        if mixed:
+            mixed_shard_directories.append(str(shard_dir))
+            shard_status = "mixed"
+        elif shard_total == 0:
+            shard_status = "empty"
+        elif shard_fail == 0:
+            shard_status = "all_passing"
+        else:
+            shard_status = "all_failing"
+
+        shard_reports.append({
+            "path": str(shard_dir),
+            "name": shard_dir.name,
+            "status": shard_status,
+            "mixed_pass_fail": mixed,
+            "total_episodes": shard_total,
+            "passing_episodes": shard_pass,
+            "failing_episodes": shard_fail,
+            "passing_episode_ids": shard_pass_ids,
+            "failing_episode_ids": shard_fail_ids,
+            "cpu_audit": {
+                "manifest_present": cpu_info["manifest_present"],
+                "manifest_valid": cpu_info["manifest_valid"],
+                "manifest_error": cpu_info["manifest_error"],
+                "cpu_metrics_present": cpu_info["cpu_metrics_present"],
+                "within_budget": cpu_info["within_budget"],
+                "max_cpu_overhead_pct_observed": cpu_info["max_cpu_overhead_pct_observed"],
+                "over_budget_records": cpu_info["over_budget_records"],
+            },
+        })
+
+    missing_primitives = [name for name in ACTION_VOCAB_10 if primitive_counts[name] == 0]
+    underrepresented_primitives = [
+        name for name in ACTION_VOCAB_10 if 0 < primitive_counts[name] < eff_min_prim
+    ]
+
+    return {
+        "root_dir": str(root),
+        "root_exists": root_exists,
+        "root_is_dir": root_is_dir,
+        "decode_video_frames": False,
+        "sync_target_ms": eff_sync_ms,
+        "max_cpu_overhead_pct": eff_cpu_pct,
+        "min_primitive_count": eff_min_prim,
+        "shard_directories_scanned": len(shard_reports),
+        "total_episodes": total_episodes,
+        "passing_episodes": passing_episodes,
+        "failing_episodes": failing_episodes,
+        "total_steps": total_steps,
+        "passing_steps": passing_steps,
+        "has_passing_episodes": passing_episodes > 0,
+        "mixed_shard_directories": mixed_shard_directories,
+        "duplicate_episode_ids": duplicate_episode_ids,
+        "corrupted_or_unreadable_shards": unreadable_shards,
+        "primitive_counts": primitive_counts,
+        "missing_primitives": missing_primitives,
+        "underrepresented_primitives": underrepresented_primitives,
+        "cpu_audit": {
+            "manifests_found": manifests_found,
+            "manifests_with_cpu_metrics": manifests_with_cpu,
+            "manifests_without_cpu_metrics": manifests_without_cpu,
+            "manifests_invalid": manifests_invalid,
+            "reliable_records": reliable_cpu_records,
+            "unreliable_records": unreliable_cpu_records,
+            "over_budget_records": over_budget_records,
+            "invalid_cpu_records": invalid_cpu_records,
+            "within_budget": (
+                len(over_budget_records) == 0
+                and len(invalid_cpu_records) == 0
+                and manifests_invalid == 0
+            ),
+            "max_cpu_overhead_pct_observed": round(max(all_cpu_vals), 4) if all_cpu_vals else None,
+            "reliable_max_cpu_overhead_pct_observed": (
+                round(max(reliable_cpu_vals), 4) if reliable_cpu_vals else None
+            ),
+        },
+        "shard_directories": shard_reports,
+        "episodes": episode_reports,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 2: Zero-Lag Windows Native Recorder (Pure-RGB -> LeRobot v3)")
     parser.add_argument("--smoke-test", action="store_true", help="Run deterministic synthetic zero-lag recorder smoke check")
     parser.add_argument("--capture-benchmark", "--benchmark-capture", dest="capture_benchmark", action="store_true", help="Read-only native capture/CPU benchmark; no input, actions, or shards")
     parser.add_argument("--benchmark-duration", type=float, default=30.0, help="Read-only capture benchmark duration in seconds (default: 30)")
+    parser.add_argument("--audit-corpus", action="store_true", help="Read-only dataset readiness audit across a recording root (no video decode, no writes)")
+    parser.add_argument("--corpus-root", type=str, default="runs/recordings", help="Recording root directory scanned by --audit-corpus (default: runs/recordings)")
+    parser.add_argument("--min-primitive-count", type=int, default=10, help="Minimum passing-step count per primitive before --audit-corpus flags it as underrepresented (default: 10)")
+    parser.add_argument("--max-cpu-overhead-pct", type=float, default=2.0, help="Maximum allowed manifest recorder CPU overhead percentage (default: 2.0)")
     parser.add_argument("--record", action="store_true", help="Start live Windows desktop Raw Input + pure-RGB capture session")
     parser.add_argument("--task", type=str, default="Perform desktop task", help="Task instruction attached to recorded steps")
     parser.add_argument("--duration", type=float, default=15.0, help="Recording duration in seconds (Ctrl+Shift+F12 stops early)")
@@ -2116,6 +2576,67 @@ def main() -> None:
              "The window is restored (SW_RESTORE) after the session completes.",
     )
     args = parser.parse_args()
+
+    if args.audit_corpus:
+        has_corpus_root = any(
+            arg == "--corpus-root" or arg.startswith("--corpus-root=")
+            for arg in sys.argv[1:]
+        )
+        has_output_arg = any(
+            arg == "--output" or arg.startswith("--output=")
+            for arg in sys.argv[1:]
+        )
+        audit_root = (
+            args.corpus_root
+            if has_corpus_root or not has_output_arg
+            else args.output
+        )
+        try:
+            report = audit_recording_corpus(
+                audit_root,
+                sync_target_ms=5.0,
+                max_cpu_overhead_pct=args.max_cpu_overhead_pct,
+                min_primitive_count=args.min_primitive_count,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        print(
+            f"PHASE2-CORPUS-AUDIT: root={report['root_dir']} | "
+            f"shards={report['shard_directories_scanned']} | "
+            f"episodes={report['total_episodes']} (pass={report['passing_episodes']}, fail={report['failing_episodes']}) | "
+            f"passing_steps={report['passing_steps']} | "
+            f"mixed_shards={len(report['mixed_shard_directories'])}"
+        )
+        if report["mixed_shard_directories"]:
+            print(f"  Mixed pass/fail shard directories: {report['mixed_shard_directories']}")
+        if report["corrupted_or_unreadable_shards"]:
+            print(f"  Unreadable shard directories: {report['corrupted_or_unreadable_shards']}")
+        if report["duplicate_episode_ids"]:
+            print(f"  Duplicate episode IDs across shards: {report['duplicate_episode_ids']}")
+        cpu = report["cpu_audit"]
+        print(
+            f"  Manifest CPU audit: manifests={cpu['manifests_found']}, "
+            f"with_cpu={cpu['manifests_with_cpu_metrics']}, "
+            f"invalid={cpu['manifests_invalid']}, "
+            f"over_budget(>={report['max_cpu_overhead_pct']:.2f}%)={len(cpu['over_budget_records'])}, "
+            f"reliable={cpu['reliable_records']}, unreliable={cpu['unreliable_records']}"
+        )
+        print(f"  10-primitive counts (passing episodes): {report['primitive_counts']}")
+        print(f"  Missing primitives (0 steps): {report['missing_primitives']}")
+        print(
+            f"  Underrepresented primitives (<{report['min_primitive_count']} steps): "
+            f"{report['underrepresented_primitives']}"
+        )
+        print("PHASE2-CORPUS-AUDIT-JSON: " + json.dumps(report, sort_keys=True))
+
+        if report["passing_episodes"] <= 0:
+            print(
+                "[CORPUS-AUDIT-FAIL] Zero passing episodes meet the strict <5ms Gate 2 sync & validity checks.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        return
 
     if args.capture_benchmark:
         try:
