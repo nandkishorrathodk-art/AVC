@@ -129,3 +129,22 @@ same machine and accelerator, task/input resolution, warm-up policy, timing
 boundaries, batch size, and percentile. Record both systems' P50/P95 and task
 accuracy. No comparable ACE timing result is currently recorded here, so no
 latency-parity claim is supported.
+
+## Phase 3 profiler & TensorRT/FP8 parity tooling (2026-12-03)
+
+- **100-step stateful rolling-KV profiler (`avcs/runtime/vla_profiler.py`):**
+  Verified bounded `RollingMemoryState.step_summaries` (`max_observed_history_len=16`
+  for `max_history_steps=16`) and measured `PureRGBVLAPolicy` (`224x320`, CPU)
+  at `cold_start_ms=69.657`, `warm_p50_ms=23.178`, `warm_p95_ms=34.32`,
+  `rss_growth_after_step16_mb=0.016` (`benchmarks/results/phase3_vla_100step_profile.json`).
+  Note: this profiles the lightweight `PureRGBVLAPolicy` architecture on synthetic
+  tensors, not the 3B OpenVINO Qwen2.5-VL checkpoint.
+- **TensorRT-LLM / FP8 / CUDA Graph gate (`avcs/train/trt_export.py`):**
+  Enforces `fp8/fp16` backbone + `bf16/fp16` pointer-head precision policy and
+  static `CUDAGraphRunner` parity (`max_coord_diff=0.0 <= 1e-4` in
+  `benchmarks/results/phase3_trt_plan_validation.json`); live TRT compilation fails
+  closed locally while CUDA/TensorRT are absent.
+- **Real Golden-shard `overfit_check.py` smoke (`task-7879`):** Verified end-to-end
+  loading and optimization (`30` dry-run steps on `runs/golden_corpus_verified`,
+  loss `45.19->28.47`, `gate3_passed=false`). Full `>=98%` overfit and `<350 ms`
+  serving remain blocked on CUDA/H100 + 10–20 Golden episodes.

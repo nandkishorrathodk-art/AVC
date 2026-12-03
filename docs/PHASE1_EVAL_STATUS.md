@@ -44,9 +44,19 @@ The full checkpoint-backed Showdown-Clicks evaluation completed on 2026-12-03 wi
   satisfy these requirements.
 - Connect OSWorld through a real VM adapter using RGB capture and action
   injection only, with the official task success verifier. Keep DOM, a11y,
-  and OCR unavailable.
+  and OCR unavailable. (`PureRGBOSWorldHTTPAdapter`, `PureRGBDesktopEnvAdapter`,
+  and `phase1_gate.py --osworld-server-url` are now implemented in `avcs/eval/osworld_runner.py`
+  and `avcs/eval/phase1_gate.py`, with fail-closed modality checks verified in
+  `tests/test_osworld_pure_rgb_adapter.py`; only a live containerized OSWorld VM server
+  and official `data/osworld-verified` / `data/screenspot-pro` assets remain.)
+- Enforce training dataset licensing before Gate 4 ingestion via
+  `configs/DATA_PROVENANCE.yaml` and `avcs/data/provenance.py` (wired into
+  `avcs/data/prepare_vla_dataset.py`), keeping `showdown-clicks-dev`,
+  `screenspot-pro`, and `osworld-verified` strictly held-out.
 - Produce the full reproducible leaderboard and clear its configured accuracy
   threshold; keep protocol/mock lifecycle verification as a separate check.
+  (`benchmarks/results/phase1_gate1_leaderboard.json` integrates the 557-sample Showdown
+  run with `gate1_passed: false`.)
 
 Checkpoint diagnostic invocation:
 

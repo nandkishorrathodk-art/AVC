@@ -138,3 +138,25 @@ P95 2.000009 ms, but it does not certify Windows WGC. No Gate 2 pass is claimed.
 Do not scale Stage 2 training from the archived demos until clean new Windows
 episodes pass the strict gate and visual audit. No Kaggle GPU training has been
 started.
+
+### Live WGC pass, corpus audit & 1080p loader follow-up (2026-12-03)
+
+- **Deferred BGRA→RGB & recycled ring buffers (`da25556`):** A 15 s live human
+  Windows recording (`ep_a55c3fb821`, 69 steps) measured `pass_rate=1.00`,
+  `qa_p95_sync=3.90 ms`, `non_wait_p95=3.90 ms`, `atomic_p95_sync=4.05 ms`,
+  `cpu_overhead_pct_total_capacity=1.9348%`, and `sync_within_5ms=True`. That
+  single episode leaves **499 episodes remaining** toward the 500-episode Gate 2
+  Golden Diagnostic target (`right_click`, `drag_start`, and `stop` still have 0
+  passing steps).
+- **Corpus audit & clean export (`d88c0f2`, `8ccf842`):** Read-only
+  `python -m avcs.data.native_recorder --audit-corpus --corpus-root runs/recordings`
+  reported `63` episodes (`1` pass, `62` fail) and `1` mixed shard
+  (`runs/recordings/live_sync_probe`). `export_passing_lerobot_v3_corpus`
+  (`--export-passing-corpus`) extracted the 1 passing episode cleanly into
+  `runs/golden_corpus_verified` with `0` failing episodes and `0` mixed shards.
+- **1080p LeRobot v3.0 DataLoader benchmark (`8ccf842`):**
+  `python -m benchmarks.benchmark_lerobot_v3_loader --workers 0 --batch-size 4 --epochs 2`
+  verified LeRobot Issues `#3513` and `#3080` patches on compressed `1920x1080`
+  Parquet+MP4 shards and measured **`25.9` decoded frames/sec** on CPU
+  (`benchmarks/results/phase2_lerobot_v3_loader.json`; below the `>120` target-GPU
+  Gate 2 bar pending CUDA/TorchCodec NVDEC benchmarking).

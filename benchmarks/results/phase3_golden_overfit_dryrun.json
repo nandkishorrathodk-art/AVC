@@ -1,0 +1,299 @@
+{
+  "phase": "phase3_gate3_overfit_check",
+  "model_backend": "gui_actor_3b",
+  "dry_run": true,
+  "checkpoint": null,
+  "checkpoint_provenance": {
+    "path": null,
+    "sha256": null,
+    "loaded": false,
+    "run_metadata": {},
+    "freshness_status": "unverified",
+    "latest_status": "not_asserted",
+    "run_label": "unspecified_run"
+  },
+  "split_provenance": {
+    "split_name": "checkpoint_recorded_windows_train_vs_evaluation_episodes",
+    "checkpoint_training_episode_ids": [],
+    "checkpoint_validation_episode_ids": [],
+    "checkpoint_train_validation_overlap": [],
+    "checkpoint_split_disjoint": false,
+    "evaluation_episode_ids": [
+      "ep_a55c3fb821"
+    ],
+    "evaluation_train_overlap": [
+      "ep_a55c3fb821"
+    ],
+    "evaluation_validation_overlap": [],
+    "held_out_from_checkpoint_training": false,
+    "checkpoint_split_claim": null,
+    "held_out_validation_verified": false
+  },
+  "checkpoint_loaded": false,
+  "seed": 42,
+  "saved_model_path": null,
+  "model_initialization": "dry_run_initialization",
+  "class_balanced": true,
+  "preserve_aspect": true,
+  "rolling_kv_enabled": false,
+  "flow_drag_enabled": false,
+  "micro_batch_size": 16,
+  "episode_count": 1,
+  "qa_eligible_episode_ids": [
+    "ep_a55c3fb821"
+  ],
+  "qa_passed_episodes": 1,
+  "action_counts": {
+    "mouse_move": 49,
+    "scroll": 2,
+    "left_click": 3,
+    "wait": 5,
+    "double_click": 1,
+    "type_text": 3,
+    "hotkey": 6
+  },
+  "sampled_action_counts": {
+    "left_click": 3,
+    "double_click": 1,
+    "mouse_move": 2,
+    "scroll": 2,
+    "hotkey": 3,
+    "type_text": 3,
+    "wait": 2
+  },
+  "missing_primitives": [
+    "right_click",
+    "drag_start",
+    "stop"
+  ],
+  "overfit_samples": 16,
+  "training_samples": 16,
+  "evaluation_samples": 16,
+  "training_episode_ids": [
+    "ep_a55c3fb821"
+  ],
+  "evaluation_episode_ids": [
+    "ep_a55c3fb821"
+  ],
+  "train_eval_episode_overlap": [
+    "ep_a55c3fb821"
+  ],
+  "evaluation_independence": "same_samples_as_overfit_training",
+  "held_out_validation_passed": false,
+  "held_out_validation_blockers": [
+    "checkpoint_not_loaded",
+    "evaluation_dataset_also_used_for_training",
+    "training_evaluation_episode_overlap",
+    "checkpoint_train_validation_split_not_verified_disjoint",
+    "evaluation_episodes_not_in_checkpoint_validation_split"
+  ],
+  "metric_scope": "memorization_diagnostic_not_held_out_validation",
+  "spatial_bbox_samples": 6,
+  "spatial_supervision_samples": 6,
+  "subpixel_gate_positive_samples_per_forward": 0.867,
+  "subpixel_gate_candidate_samples_per_forward": 6.0,
+  "subpixel_gate_positive_fraction": 0.1444,
+  "subpixel_local_supervision_fraction": 1.0,
+  "spatial_sample_diagnostics": [
+    {
+      "episode_id": "ep_a55c3fb821",
+      "step_index": 45,
+      "action": "double_click",
+      "predicted_action": "mouse_move",
+      "action_correct": false,
+      "target_xy_norm": [
+        0.092708,
+        0.415
+      ],
+      "sharp_xy_norm": [
+        0.093749,
+        0.450002
+      ],
+      "subpixel_xy_norm": [
+        0.09375,
+        0.45
+      ],
+      "sharp_error_px": 42.05,
+      "subpixel_error_px": 42.048,
+      "sharp_bbox_hit": false,
+      "subpixel_bbox_hit": true
+    },
+    {
+      "episode_id": "ep_a55c3fb821",
+      "step_index": 19,
+      "action": "left_click",
+      "predicted_action": "mouse_move",
+      "action_correct": false,
+      "target_xy_norm": [
+        0.708333,
+        0.981667
+      ],
+      "sharp_xy_norm": [
+        0.033198,
+        0.542616
+      ],
+      "subpixel_xy_norm": [
+        0.03125,
+        0.55
+      ],
+      "sharp_error_px": 1399.239,
+      "subpixel_error_px": 1399.401,
+      "sharp_bbox_hit": false,
+      "subpixel_bbox_hit": false
+    },
+    {
+      "episode_id": "ep_a55c3fb821",
+      "step_index": 0,
+      "action": "mouse_move",
+      "predicted_action": "mouse_move",
+      "action_correct": true,
+      "target_xy_norm": [
+        0.675521,
+        0.229167
+      ],
+      "sharp_xy_norm": [
+        0.033025,
+        0.543642
+      ],
+      "subpixel_xy_norm": [
+        0.03125,
+        0.55
+      ],
+      "sharp_error_px": 1290.022,
+      "subpixel_error_px": 1295.528,
+      "sharp_bbox_hit": false,
+      "subpixel_bbox_hit": false
+    },
+    {
+      "episode_id": "ep_a55c3fb821",
+      "step_index": 44,
+      "action": "left_click",
+      "predicted_action": "mouse_move",
+      "action_correct": false,
+      "target_xy_norm": [
+        0.092708,
+        0.415
+      ],
+      "sharp_xy_norm": [
+        0.093749,
+        0.450002
+      ],
+      "subpixel_xy_norm": [
+        0.09375,
+        0.45
+      ],
+      "sharp_error_px": 42.05,
+      "subpixel_error_px": 42.048,
+      "sharp_bbox_hit": false,
+      "subpixel_bbox_hit": true
+    },
+    {
+      "episode_id": "ep_a55c3fb821",
+      "step_index": 3,
+      "action": "mouse_move",
+      "predicted_action": "mouse_move",
+      "action_correct": true,
+      "target_xy_norm": [
+        0.674479,
+        0.2225
+      ],
+      "sharp_xy_norm": [
+        0.032959,
+        0.543735
+      ],
+      "subpixel_xy_norm": [
+        0.03125,
+        0.55
+      ],
+      "sharp_error_px": 1290.631,
+      "subpixel_error_px": 1296.022,
+      "sharp_bbox_hit": false,
+      "subpixel_bbox_hit": false
+    },
+    {
+      "episode_id": "ep_a55c3fb821",
+      "step_index": 58,
+      "action": "left_click",
+      "predicted_action": "mouse_move",
+      "action_correct": false,
+      "target_xy_norm": [
+        0.422917,
+        0.381667
+      ],
+      "sharp_xy_norm": [
+        0.747344,
+        0.250253
+      ],
+      "subpixel_xy_norm": [
+        0.78125,
+        0.25
+      ],
+      "sharp_error_px": 642.552,
+      "subpixel_error_px": 705.909,
+      "sharp_bbox_hit": false,
+      "subpixel_bbox_hit": false
+    }
+  ],
+  "overlays_exported": 0,
+  "overlays_dir": null,
+  "steps": 30,
+  "training_performed": true,
+  "evaluation_mode": "overfit",
+  "initial_loss": 45.1908,
+  "final_loss": 28.4708,
+  "action_type_acc_pct": 50.0,
+  "macro_action_recall_pct": 42.86,
+  "per_primitive_recall": {
+    "left_click": {
+      "correct": 0,
+      "total": 3,
+      "recall_pct": 0.0
+    },
+    "double_click": {
+      "correct": 0,
+      "total": 1,
+      "recall_pct": 0.0
+    },
+    "mouse_move": {
+      "correct": 2,
+      "total": 2,
+      "recall_pct": 100.0
+    },
+    "scroll": {
+      "correct": 0,
+      "total": 2,
+      "recall_pct": 0.0
+    },
+    "hotkey": {
+      "correct": 3,
+      "total": 3,
+      "recall_pct": 100.0
+    },
+    "type_text": {
+      "correct": 3,
+      "total": 3,
+      "recall_pct": 100.0
+    },
+    "wait": {
+      "correct": 0,
+      "total": 2,
+      "recall_pct": 0.0
+    }
+  },
+  "payload_metrics": {
+    "scroll_eval_samples": 2,
+    "scroll_delta_l1": 0.0295,
+    "drag_eval_samples": 0,
+    "drag_waypoint_l1": null,
+    "drag_endpoint_l1": null,
+    "key_eval_samples": 3,
+    "hid_acc_pct": 100.0,
+    "modifier_acc_pct": 100.0
+  },
+  "sharp_bbox_acc_pct": 0.0,
+  "subpixel_bbox_acc_pct": 33.33,
+  "overall_sharp_bbox_acc_pct": 0.0,
+  "overall_subpixel_bbox_acc_pct": 12.5,
+  "elapsed_s": 36.8,
+  "gate3_passed": false
+}
