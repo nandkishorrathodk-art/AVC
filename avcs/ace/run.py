@@ -13,6 +13,7 @@ if (
     and Path(sys.executable).resolve() != _venv_python.resolve()
 ):
     try:
+        import numpy
         import PIL
         import torch
     except ImportError:

@@ -48,9 +48,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TelemetryHotspot": ("avcs_sdk.telemetry", "TelemetryHotspot"),
     "HandMotor": ("avcs_sdk.hand_motor", "HandMotor"),
     "RippleResult": ("avcs_sdk.hand_motor", "RippleResult"),
-    "LLMBridge": ("avcs_sdk.llm_bridge", "LLMBridge"),
-    "LLMCommand": ("avcs_sdk.llm_bridge", "LLMCommand"),
-    "describe_screen": ("avcs_sdk.llm_bridge", "describe_screen"),
+    "LocalVLABridge": ("avcs_sdk.local_vla_bridge", "LocalVLABridge"),
+    "VLACommand": ("avcs_sdk.local_vla_bridge", "VLACommand"),
+    "describe_screen": ("avcs_sdk.local_vla_bridge", "describe_screen"),
     "run_agent": ("avcs_sdk.run_live_agent", "run_agent"),
     "run_monitor": ("avcs_sdk.run_live_agent", "run_monitor"),
 }

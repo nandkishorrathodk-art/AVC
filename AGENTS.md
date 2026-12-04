@@ -681,7 +681,7 @@ Two honesty bugs in `--check`:
   `[CHECKS INCOMPLETE]`. Exit 0 means a checkpoint actually loaded.
 - Do not read `--check` exit 0 as a perception pass; it only means plumbing.
 
-Boundary rule: the active packaged VLA uses `LLMBridge` in-process with a local
+Boundary rule: the active packaged VLA uses `LocalVLABridge` in-process with a local
 engine and no external cloud/API fallback. `vision_enabled` defaults to
 **False**; screen description uses local pixel summaries. Legacy voice/planner
 modules elsewhere in the repository are separate paths and are not part of the
@@ -1113,7 +1113,7 @@ Four bugs this path exposed, all fixed:
   still clicked save. A new spoken instruction now replaces the task; an
   autonomous step (empty text) keeps it.
 
-`avcs_sdk.llm_bridge.LLMBridge` uses the same resolver and extractor, so the
+`avcs_sdk.local_vla_bridge.LocalVLABridge` uses the same resolver and extractor, so the
 packaged `python3 -m avcs_sdk.run_live_agent` is live too (`planner=llm`).
 
 ### A natural-language target reaches the closed vocabulary (`LexiconPerception`)

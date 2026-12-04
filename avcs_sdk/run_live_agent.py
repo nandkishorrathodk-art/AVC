@@ -33,7 +33,7 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
 
 from .rgb_capture import PureRGBFrameCapture
 from .hand_motor import HandMotor
-from .llm_bridge import LLMBridge
+from .local_vla_bridge import LocalVLABridge
 from avcs.control.capability import CapabilityKernel, GroundingEvidence, MUTATING_OPS as KERNEL_MUTATING_OPS
 
 if TYPE_CHECKING:
@@ -349,7 +349,7 @@ def run_agent(
     eye = PureRGBFrameCapture(fixture_frame=fixture_frame)
     motor = HandMotor()
     # Active actuation is in-process and never uses API credentials or endpoints.
-    brain = LLMBridge(vla_engine=vla_engine, in_process_only=True)
+    brain = LocalVLABridge(vla_engine=vla_engine, in_process_only=True)
     if sys.platform != "win32":
         print("[Hand Motor] Non-Windows host: motor actuation is disabled (read-only perception).")
 
@@ -800,7 +800,7 @@ def run_check(api_key: Optional[str] = None) -> int:
 
     # 5. Local VLA Bridge
     try:
-        bridge = LLMBridge()
+        bridge = LocalVLABridge()
         print(f"[*] Local VLA Bridge: OK (Endpoint: {bridge.base_url}, Model: {bridge.model_name}, Mode: 100% offline local VLA)")
     except Exception as e:
         print(f"[!] Local VLA Bridge: FAILED ({e})")

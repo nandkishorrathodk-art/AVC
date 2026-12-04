@@ -265,6 +265,36 @@ def export_split_openvino_ir(
     if processor is not None:
         proc_dir = out_path / "processor"
         processor.save_pretrained(str(proc_dir))
+        image_processor = getattr(processor, "image_processor", None)
+        legacy_image_config = proc_dir / "preprocessor_config.json"
+        if image_processor is not None and not legacy_image_config.is_file():
+            # Transformers 5 writes image settings into processor_config.json;
+            # AVCS runtime is pinned to Transformers 4.51.3, which loads this
+            # component from preprocessor_config.json instead.
+            image_processor.save_pretrained(str(proc_dir))
+        processor_config = proc_dir / "processor_config.json"
+        if processor_config.is_file():
+            processor_data = json.loads(processor_config.read_text(encoding="utf-8"))
+            processor_class = processor_data.get("processor_class")
+            if processor_class:
+                # Drop Transformers 5's nested component configs. In 4.51.3,
+                # AutoProcessor loads image settings and tokenizer separately.
+                processor_config.write_text(
+                    json.dumps({"processor_class": processor_class}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+        tokenizer_config = proc_dir / "tokenizer_config.json"
+        if tokenizer_config.is_file():
+            tokenizer_data = json.loads(tokenizer_config.read_text(encoding="utf-8"))
+            extra_tokens = tokenizer_data.get("extra_special_tokens")
+            if isinstance(extra_tokens, list):
+                # Transformers 5 emits this list, but 4.51.3 expects a mapping.
+                # The tokenizer.json already records these as special added tokens.
+                tokenizer_data.pop("extra_special_tokens")
+                tokenizer_config.write_text(
+                    json.dumps(tokenizer_data, indent=2, ensure_ascii=True) + "\n",
+                    encoding="utf-8",
+                )
         print(f"[EXPORT] Saved processor -> {proc_dir}", flush=True)
 
     # Save FP32 VisionHead_MultiPatch state_dict (~34 MB for 3B)

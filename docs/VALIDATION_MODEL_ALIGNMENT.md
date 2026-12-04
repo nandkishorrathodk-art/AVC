@@ -34,7 +34,7 @@ the local `MSGUIActorSinglePassVLA` path documented in the root README.
   planner, and client stack. Those exports still load if explicitly requested.
 - `avcs_sdk` and `avcs.models` package exports are lazy. The active live-agent
   module defers `EyeStream`, `FoveaReader`, narrator, and cognitive-planner
-  imports to their legacy diagnostic/monitor paths. `LLMBridge` no longer
+  imports to their legacy diagnostic/monitor paths. `LocalVLABridge` no longer
   imports narrator classes at runtime for type annotations.
 
 ## Adjacent validation packages
@@ -49,7 +49,7 @@ the local `MSGUIActorSinglePassVLA` path documented in the root README.
 
 These paths are present in the repository but are not the active GUI policy.
 The active runtime path inspected here is `avcs_sdk/run_live_agent.py` calling
-`LLMBridge.act_from_rgb`, which delegates to the checkpoint-backed local
+`LocalVLABridge.act_from_rgb`, which delegates to the checkpoint-backed local
 `FastVLAInferenceEngine`; the active method disables fallback when invoking the
 engine.
 
@@ -62,7 +62,7 @@ engine.
 | `forge/` | Separate CPU-oriented language/vision/control prototype | Not the active GUI policy; some shared/legacy imports exist, so do not delete the package without dependency analysis |
 | `avcs/system1/`, `avcs/streaming_v1/`, `avcs/cortex/`, `avcs/goal_grounder.py`, `avcs/temporal_cortex.py` | Earlier perception/grounding model paths | Historical or auxiliary; their reported metrics do not establish current VLA gates |
 | `avcs/drivers/ollama.py` | Local Ollama integration | Still an external runtime process/dependency; it is not the active VLA backend |
-| `avcs_sdk/eye_stream.py`, `avcs_sdk/llm_bridge.py` legacy methods, and `run_live_agent.py --check/--monitor` paths | Compatibility/diagnostic surface | The live RGB action loop uses `PureRGBFrameCapture` and `act_from_rgb`; diagnostic/monitor modes must not be counted as active-policy evaluation |
+| `avcs_sdk/eye_stream.py`, `avcs_sdk/local_vla_bridge.py` legacy methods, and `run_live_agent.py --check/--monitor` paths | Compatibility/diagnostic surface | The live RGB action loop uses `PureRGBFrameCapture` and `act_from_rgb`; diagnostic/monitor modes must not be counted as active-policy evaluation |
 | `avcs/runtime/runner.py` and `avcs/runtime/vla_server.py` | Older ACE runner and alternate Qwen server path | Not the active CLI/model path; server no longer auto-loads its legacy Qwen model by default and loads files locally only if explicitly enabled, but retains alternative inference implementations and must not be used to claim active-VLA results |
 
 The active model still uses the pretrained GUI-Actor/Qwen2.5-VL-3B backbone and

@@ -11,7 +11,7 @@ from avcs.protocol.actions import Action, ActionKind
 from avcs.runtime.agent import AceAgent
 from avcs.runtime.client import AceClientError, CustomLLMClient, is_local_endpoint
 from avcs.voice.tts import NeuralVoiceModelEngine, Speaker
-from avcs_sdk.llm_bridge import LLMBridge
+from avcs_sdk.local_vla_bridge import LocalVLABridge
 from avcs_sdk.narrator import LiveCommentary
 
 
@@ -70,11 +70,11 @@ def test_ace_agent_vla_failure_returns_fail_closed_wait_without_cloud_fallback()
     assert (act.metadata or {}).get("fail_closed") is True
 
 
-def test_sdk_llm_bridge_rejects_external_urls_and_runs_locally():
+def test_sdk_local_vla_bridge_rejects_external_urls_and_runs_locally():
     with pytest.raises(ValueError):
-        LLMBridge(base_url="https://api.parthlabs.in/v1")
+        LocalVLABridge(base_url="https://api.parthlabs.in/v1")
 
-    bridge = LLMBridge()
+    bridge = LocalVLABridge()
     assert "127.0.0.1" in bridge.base_url or "localhost" in bridge.base_url
 
     commentary = LiveCommentary(

@@ -161,12 +161,15 @@ async def test_vla_backend_executes_when_granted_and_high_confidence_and_enforce
         with pytest.raises(StaleTargetError):
             await client.find_targets("Old frame query", observation=obs1)
 
-    assert first.status == ActionStatus.CONFIRMED
+    assert first.status == ActionStatus.AMBIGUOUS
+    assert first.evidence is not None
+    assert first.evidence.verified is False
+    assert first.evidence.method == "vla_capability_kernel_dispatch_only"
     assert replay == first
     assert len(driver.click_history) == 1
     assert driver.click_history[0][0] == pytest.approx(0.5, abs=0.02)
     assert driver.click_history[0][1] == pytest.approx(0.625, abs=0.02)
-    assert scroll_res.status == ActionStatus.CONFIRMED
+    assert scroll_res.status == ActionStatus.AMBIGUOUS
 
 
 @pytest.mark.asyncio

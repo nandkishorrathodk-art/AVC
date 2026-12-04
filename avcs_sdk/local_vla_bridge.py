@@ -1,4 +1,4 @@
-"""[5] llm_bridge.py: Local Single-Brain VLA Bridge (AVCS <---> Local VLA Engine).
+"""[5] local_vla_bridge.py: Local Single-Brain VLA Bridge (AVCS <---> Local VLA Engine).
 
 Connects the real-time visual narrator, foveal vision streams, and motor hands
 strictly through the self-contained local VLA engine (Qwen2.5-VL-3B + GUI-Actor +
@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import re
 import urllib.parse
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+logger = logging.getLogger("avcs_sdk.local_vla_bridge")
 
 
 def _is_local_url(url: str) -> bool:
@@ -150,7 +152,7 @@ _POINTER_COMMANDS = frozenset(
 
 
 def _map_action_name(raw_action: str) -> str:
-    """Map raw VLA/runtime action primitive names onto canonical LLMCommand actions."""
+    """Map raw VLA/runtime action primitive names onto canonical VLACommand actions."""
     return _ACTION_MAP.get(str(raw_action or "").strip().lower(), "wait")
 
 
@@ -188,7 +190,7 @@ def _coerce_scroll_delta(value: Any) -> Optional[Tuple[int, int]]:
 
 
 @dataclass(frozen=True)
-class LLMCommand:
+class VLACommand:
     """Action directive emitted by the local VLA engine."""
     action: str                  # "click", "right_click", "double_click", "triple_click", "mouse_move", "left_click_drag", "scroll", "type", "hotkey", "wait", "finish", "abort", "switch_app", "recover"
     target: Optional[str] = None # Description of target element
@@ -203,7 +205,7 @@ class LLMCommand:
     confidence: float = 0.0
 
 
-class LLMBridge:
+class LocalVLABridge:
     """Local single-brain VLA bridge between AVCS perception and motor control.
 
     All external cloud LLM endpoints (OpenAI, Anthropic, Gemini, api.parthlabs.in)
@@ -251,6 +253,7 @@ class LLMBridge:
         self._vla_engine_attempted = False
         self._embedded_runtime: Optional[Any] = None
         self._embedded_attempted = False
+        self._last_vla_error: Optional[str] = None
         self.conversation_history: List[Dict[str, Any]] = []
 
     def _get_local_vla_engine(self) -> Optional[Any]:
@@ -289,7 +292,7 @@ class LLMBridge:
         frame: Optional[np.ndarray] = None,
         *,
         allow_fallback: bool = True,
-    ) -> Optional[LLMCommand]:
+    ) -> Optional[VLACommand]:
         """Run local single-brain VLA inference without any external cloud calls."""
         # Encode frame or representative patch for in-process VLA runtime
         img_array = frame if isinstance(frame, np.ndarray) and frame.size > 0 else None
@@ -354,7 +357,7 @@ class LLMBridge:
                         conf_val = float(raw_conf) if raw_conf is not None and np.isfinite(float(raw_conf)) else 0.0
                     except (TypeError, ValueError):
                         conf_val = 0.0
-                    return LLMCommand(
+                    return VLACommand(
                         action=mapped,
                         target=target_val,
                         text=text_val,
@@ -367,8 +370,9 @@ class LLMBridge:
                         scroll_delta=scroll_delta,
                         confidence=conf_val,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_vla_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Local FastVLAInferenceEngine inference failed: %s", self._last_vla_error)
 
         # 2. In-process EmbeddedVAMRuntime (zero-network local CPU neural weights)
         runtime = self._get_embedded_runtime() if allow_fallback else None
@@ -377,7 +381,7 @@ class LLMBridge:
                 act_obj, _lat = runtime.predict(image_bytes, user_goal, step_index=len(self.conversation_history) // 2 + 1)
                 act_kind = getattr(act_obj.kind, "value", str(act_obj.kind)).strip().lower()
                 mapped = _map_action_name(act_kind)
-                return LLMCommand(
+                return VLACommand(
                     action=mapped,
                     target=user_goal if mapped in _POINTER_COMMANDS else None,
                     text=getattr(act_obj, "text", None),
@@ -395,7 +399,7 @@ class LLMBridge:
 
         return None
 
-    def act_from_rgb(self, user_goal: str, frame: np.ndarray) -> LLMCommand:
+    def act_from_rgb(self, user_goal: str, frame: np.ndarray) -> VLACommand:
         """Run the sovereign single-pass model directly on one RGB frame.
 
         This active VLA path skips commentary, foveal summaries, embedded-model
@@ -403,12 +407,13 @@ class LLMBridge:
         """
         engine = self._vla_engine
         if engine is None or not bool(getattr(engine, "checkpoint_loaded", False)):
-            return LLMCommand(
+            return VLACommand(
                 action="wait",
                 reason="No trained local VLA checkpoint is loaded; failing closed.",
                 source="local_vla",
                 confidence=0.0,
             )
+        self._last_vla_error = None
         command = self._call_local_vla(
             user_goal,
             commentary=None,
@@ -417,15 +422,16 @@ class LLMBridge:
         )
         if command is not None:
             return command
-        return LLMCommand(
+        detail = f" ({self._last_vla_error})" if self._last_vla_error else ""
+        return VLACommand(
             action="wait",
-            reason="Local single-pass VLA unavailable or inference failed; failing closed.",
+            reason=f"Local single-pass VLA unavailable or inference failed{detail}; failing closed.",
             source="local_vla",
             confidence=0.0,
         )
 
     @staticmethod
-    def _parse_command(content: str, goal: str) -> LLMCommand:
+    def _parse_command(content: str, goal: str) -> VLACommand:
         """Extract a single JSON directive emitted by the local VLA model."""
         match = re.search(r"\{.*\}", content, re.DOTALL)
         if not match:
@@ -439,7 +445,7 @@ class LLMBridge:
 
         target = data.get("target")
         text = data.get("text")
-        return LLMCommand(
+        return VLACommand(
             action=action,
             target=str(target) if target else None,
             text=str(text) if text else None,
@@ -462,7 +468,7 @@ class LLMBridge:
         commentary: LiveCommentary,
         fovea_patches: Optional[List[np.ndarray]] = None,
         frame: Optional[np.ndarray] = None,
-    ) -> LLMCommand:
+    ) -> VLACommand:
         """Route visual commentary and patches through the local VLA engine."""
         prompt_sections = [
             f"Goal: {user_goal}",
@@ -519,7 +525,7 @@ class LLMBridge:
         user_goal: str,
         commentary: LiveCommentary,
         fovea_patches: Optional[List[np.ndarray]] = None,
-    ) -> LLMCommand:
+    ) -> VLACommand:
         """Offline planner used only when no model is reachable.
 
         Results are tagged ``source="heuristic_fallback"`` so callers never
@@ -528,7 +534,7 @@ class LLMBridge:
         goal_lower = user_goal.lower()
 
         if commentary.has_popup:
-            return LLMCommand(
+            return VLACommand(
                 action="click",
                 target="Dismiss or OK button",
                 reason="Dismissing unexpected screen dialog.",
@@ -536,14 +542,14 @@ class LLMBridge:
             )
 
         if not commentary.is_stable and commentary.surprise_score > 0.35:
-            return LLMCommand(
+            return VLACommand(
                 action="wait",
                 reason="Screen content is actively loading or rendering.",
                 source="heuristic_fallback",
             )
 
         if "switch" in goal_lower or "focus" in goal_lower:
-            return LLMCommand(
+            return VLACommand(
                 action="switch_app",
                 target=user_goal.replace("switch to", "").replace("focus", "").strip(),
                 reason="Switching active desktop window context.",
@@ -551,14 +557,14 @@ class LLMBridge:
             )
 
         if "type" in goal_lower or "write" in goal_lower:
-            return LLMCommand(
+            return VLACommand(
                 action="type",
                 text=user_goal.replace("type", "").replace("write", "").strip(),
                 reason="Executing user requested typing operation.",
                 source="heuristic_fallback",
             )
 
-        return LLMCommand(
+        return VLACommand(
             action="finish",
             reason="Goal completed or waiting for next user instruction.",
             source="heuristic_fallback",
@@ -568,13 +574,13 @@ class LLMBridge:
 def describe_screen(
     frame_or_patches: Union[np.ndarray, List[np.ndarray]],
     prompt: str = "Describe what is visible on this screen in detail.",
-    bridge: Optional[LLMBridge] = None,
+    bridge: Optional[LocalVLABridge] = None,
 ) -> str:
-    """Module-level screen describer using LLMBridge.
+    """Module-level screen describer using LocalVLABridge.
 
     When vision_enabled=True on the bridge, sends pixels to the LLM.
     When vision_enabled=False (or if bridge is omitted), raises PermissionError.
     """
     if bridge is None:
-        bridge = LLMBridge(vision_enabled=False)
+        bridge = LocalVLABridge(vision_enabled=False)
     return bridge.describe_screen(frame_or_patches, prompt=prompt)

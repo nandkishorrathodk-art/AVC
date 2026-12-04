@@ -85,7 +85,7 @@ def test_fast_vla_engine_gui_actor_3b_from_checkpoint_subpixel_and_fp32(tmp_path
 def test_run_live_agent_dry_run_overlay_and_fail_closed_payload_guards(tmp_path, monkeypatch):
     from PIL import Image
     import numpy as np
-    from avcs_sdk.llm_bridge import LLMCommand, LLMBridge
+    from avcs_sdk.local_vla_bridge import VLACommand, LocalVLABridge
 
     fixture = tmp_path / "screen.png"
     arr = np.zeros((300, 480, 3), dtype=np.uint8)
@@ -118,18 +118,20 @@ def test_run_live_agent_dry_run_overlay_and_fail_closed_payload_guards(tmp_path,
 
     # Sequence covering click + untrained/empty non-click primitives -> must save overlays & fail closed
     cmds = iter([
-        LLMCommand(action="click", target="Launch button", coordinate=(120, 65), source="local_vla", confidence=0.92),
-        LLMCommand(action="scroll", target="Scroll down", scroll_delta=None, source="local_vla", confidence=0.88),
-        LLMCommand(action="hotkey", target="Save file", keys=None, source="local_vla", confidence=0.88),
-        LLMCommand(action="type", target="Type text", text=None, source="local_vla", confidence=0.88),
-        LLMCommand(action="left_click_drag", target="Drag slider", coordinate=(100, 100), end_coordinate=None, source="local_vla", confidence=0.88),
+        VLACommand(action="click", target="Launch button", coordinate=(120, 65), source="local_vla", confidence=0.92),
+        VLACommand(action="scroll", target="Scroll down", scroll_delta=None, source="local_vla", confidence=0.88),
+        VLACommand(action="hotkey", target="Save file", keys=None, source="local_vla", confidence=0.88),
+        VLACommand(action="type", target="Type text", text=None, source="local_vla", confidence=0.88),
+        VLACommand(action="left_click_drag", target="Drag slider", coordinate=(100, 100), end_coordinate=None, source="local_vla", confidence=0.88),
     ])
-    monkeypatch.setattr(LLMBridge, "act_from_rgb", lambda self, *a, **kw: next(cmds))
+    monkeypatch.setattr(LocalVLABridge, "act_from_rgb", lambda self, *a, **kw: next(cmds))
     for legacy_name in ("FoveaReader", "LiveNarrator", "CognitivePlanner", "WorkflowCoordinator", "ObstacleRecoveryManager"):
+        assert not hasattr(run_live_agent, legacy_name)
         monkeypatch.setattr(
             run_live_agent,
             legacy_name,
             lambda *a, _name=legacy_name, **kw: pytest.fail(f"single-brain path constructed {_name}"),
+            raising=False,
         )
 
     run_live_agent.run_agent(
@@ -199,7 +201,7 @@ def test_pr2_payload_drag_auth_and_coordinate_alignment(tmp_path):
     from avcs.runtime.vla_engine import FastVLAInferenceEngine
     from avcs.voice.perception import LocalVLAPerception
     from avcs_sdk.eye_stream import DisplayGeometry
-    from avcs_sdk.llm_bridge import LLMBridge
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
 
     # C-022: FastVLAInferenceEngine never fabricates center click when coords are absent
     class _NoCoordModel(torch.nn.Module):
@@ -213,7 +215,7 @@ def test_pr2_payload_drag_auth_and_coordinate_alignment(tmp_path):
     assert out_nc["coordinate"] is None
     assert out_nc["authorized"] is False
 
-    # D-002: FastVLAInferenceEngine + LLMBridge unify text_payload/type_text_payload/text
+    # D-002: FastVLAInferenceEngine + LocalVLABridge unify text_payload/type_text_payload/text
     class _TypeModel(torch.nn.Module):
         def forward(self, images, **kwargs):
             b = images.shape[0]
@@ -228,7 +230,7 @@ def test_pr2_payload_drag_auth_and_coordinate_alignment(tmp_path):
 
     eng_t = FastVLAInferenceEngine(model=_TypeModel(), precision="fp32")
     eng_t.checkpoint_loaded = True
-    bridge = LLMBridge(in_process_only=True)
+    bridge = LocalVLABridge(in_process_only=True)
     bridge._vla_engine = eng_t
     cmd = bridge.act_from_rgb("type meeting notes", np.zeros((120, 200, 3), dtype=np.uint8))
     assert cmd.action == "type"

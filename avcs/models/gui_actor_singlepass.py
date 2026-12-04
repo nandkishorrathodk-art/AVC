@@ -659,6 +659,58 @@ class PatchLocalOffsetHead(nn.Module):
         return 0.5 * torch.tanh(self.proj(features))
 
 
+def prepare_qwen25vl_inputs(
+    processor: Any,
+    pil_images: List[Image.Image],
+    batch_queries: List[str],
+    max_pixels: int = 0,
+) -> Dict[str, Any]:
+    """Build Qwen2.5-VL processor inputs without requiring torchvision."""
+    try:
+        from qwen_vl_utils import process_vision_info
+    except ImportError:
+        process_vision_info = None
+
+    if max_pixels > 0:
+        min_px = min(256 * 28 * 28, int(max_pixels))
+        ip = getattr(processor, "image_processor", None)
+        if ip is not None:
+            if hasattr(ip, "min_pixels"):
+                ip.min_pixels = min_px
+            if hasattr(ip, "max_pixels"):
+                ip.max_pixels = int(max_pixels)
+
+    texts: List[str] = []
+    image_inputs_all: List[Any] = []
+    for img, instr in zip(pil_images, batch_queries):
+        img_entry: Dict[str, Any] = {"type": "image", "image": img}
+        if max_pixels > 0:
+            img_entry["min_pixels"] = min(256 * 28 * 28, int(max_pixels))
+            img_entry["max_pixels"] = int(max_pixels)
+        conv = [
+            {"role": "system", "content": [{"type": "text", "text": MS_GUI_ACTOR_SYSTEM_PROMPT}]},
+            {"role": "user", "content": [img_entry, {"type": "text", "text": instr}]},
+        ]
+        txt = processor.apply_chat_template(
+            conv,
+            tokenize=False,
+            add_generation_prompt=False,
+            chat_template=MS_GUI_ACTOR_CHAT_TEMPLATE,
+        )
+        texts.append(txt + MS_POINTER_ASSISTANT_PREFIX)
+        if process_vision_info is not None:
+            imgs_i, _ = process_vision_info(conv)
+            if imgs_i:
+                image_inputs_all.extend(imgs_i)
+
+    return processor(
+        text=texts,
+        images=image_inputs_all if image_inputs_all else pil_images,
+        padding=True,
+        return_tensors="pt",
+    )
+
+
 class MSGUIActorSinglePassVLA(nn.Module):
     """Single-pass (0-generate) GUI-Actor-3B + AVCS ParallelActionHeads VLA.
 
@@ -1403,36 +1455,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
             batch_queries.append("Click the target UI element")
         batch_queries = batch_queries[:b]
 
-        from qwen_vl_utils import process_vision_info
-
         device = next(self.query_proj.parameters()).device
-        texts: List[str] = []
-        image_inputs_all: List[Any] = []
-        for img, instr in zip(pil_images, batch_queries):
-            img_entry: Dict[str, Any] = {"type": "image", "image": img}
-            if self.max_pixels > 0:
-                img_entry["min_pixels"] = min(256 * 28 * 28, self.max_pixels)
-                img_entry["max_pixels"] = self.max_pixels
-            conv = [
-                {"role": "system", "content": [{"type": "text", "text": MS_GUI_ACTOR_SYSTEM_PROMPT}]},
-                {"role": "user", "content": [img_entry, {"type": "text", "text": instr}]},
-            ]
-            txt = self.processor.apply_chat_template(
-                conv,
-                tokenize=False,
-                add_generation_prompt=False,
-                chat_template=MS_GUI_ACTOR_CHAT_TEMPLATE,
-            )
-            texts.append(txt + MS_POINTER_ASSISTANT_PREFIX)
-            imgs_i, _ = process_vision_info(conv)
-            if imgs_i:
-                image_inputs_all.extend(imgs_i)
-
-        inputs = self.processor(
-            text=texts,
-            images=image_inputs_all if image_inputs_all else pil_images,
-            padding=True,
-            return_tensors="pt",
+        inputs = prepare_qwen25vl_inputs(
+            self.processor,
+            pil_images,
+            batch_queries,
+            max_pixels=self.max_pixels,
         )
         inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
 
@@ -1692,6 +1720,7 @@ __all__ = [
     "install_fp16_overflow_guards",
     "load_ms_gui_actor_backbone",
     "ms_region_point_from_attn",
+    "prepare_qwen25vl_inputs",
     "preserve_aspect_resize",
     "resolve_backbone_dtype",
     "sanitize_fp16_value",

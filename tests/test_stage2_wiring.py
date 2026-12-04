@@ -55,7 +55,8 @@ def test_type_text_burst_decoder_failure_fails_closed():
 def test_bridge_routes_local_type_text_payload_to_live_command():
     import numpy as np
 
-    from avcs_sdk.llm_bridge import LLMBridge, LiveCommentary
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
+    from avcs_sdk.narrator import LiveCommentary
 
     class FakeEngine:
         checkpoint_loaded = True
@@ -67,7 +68,7 @@ def test_bridge_routes_local_type_text_payload_to_live_command():
                 "peak_probability": 0.91,
             }
 
-    bridge = LLMBridge(vla_engine=FakeEngine())
+    bridge = LocalVLABridge(vla_engine=FakeEngine())
     commentary = LiveCommentary(
         narrative="",
         active_window="",
@@ -87,7 +88,7 @@ def test_bridge_routes_local_type_text_payload_to_live_command():
 def test_direct_rgb_bridge_fails_closed_without_embedded_or_heuristic_fallback():
     import numpy as np
 
-    from avcs_sdk.llm_bridge import LLMBridge
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
 
     class BrokenEngine:
         checkpoint_loaded = True
@@ -95,7 +96,7 @@ def test_direct_rgb_bridge_fails_closed_without_embedded_or_heuristic_fallback()
         def act(self, *_args, **_kwargs):
             raise RuntimeError("inference failed")
 
-    bridge = LLMBridge(vla_engine=BrokenEngine())
+    bridge = LocalVLABridge(vla_engine=BrokenEngine())
     bridge._get_embedded_runtime = lambda: pytest.fail("single-brain bridge used embedded fallback")
     command = bridge.act_from_rgb("save the file", np.zeros((8, 8, 3), dtype=np.uint8))
     assert command.action == "wait"
@@ -106,7 +107,7 @@ def test_direct_rgb_bridge_fails_closed_without_embedded_or_heuristic_fallback()
 def test_direct_rgb_bridge_waits_without_trained_checkpoint():
     import numpy as np
 
-    from avcs_sdk.llm_bridge import LLMBridge
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
 
     class UntrainedEngine:
         checkpoint_loaded = False
@@ -114,7 +115,7 @@ def test_direct_rgb_bridge_waits_without_trained_checkpoint():
         def act(self, *_args, **_kwargs):
             pytest.fail("untrained VLA must not be invoked")
 
-    bridge = LLMBridge(vla_engine=UntrainedEngine())
+    bridge = LocalVLABridge(vla_engine=UntrainedEngine())
     command = bridge.act_from_rgb("save the file", np.zeros((8, 8, 3), dtype=np.uint8))
     assert command.action == "wait"
     assert command.confidence == 0.0
@@ -123,9 +124,9 @@ def test_direct_rgb_bridge_waits_without_trained_checkpoint():
 def test_direct_rgb_bridge_does_not_lazily_create_a_model():
     import numpy as np
 
-    from avcs_sdk.llm_bridge import LLMBridge
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
 
-    bridge = LLMBridge()
+    bridge = LocalVLABridge()
     bridge._get_local_vla_engine = lambda: pytest.fail("active RGB path lazily created an unconfigured model")
     bridge._get_embedded_runtime = lambda: pytest.fail("active RGB path constructed the legacy embedded runtime")
     command = bridge.act_from_rgb("save the file", np.zeros((8, 8, 3), dtype=np.uint8))
@@ -135,10 +136,10 @@ def test_direct_rgb_bridge_does_not_lazily_create_a_model():
 
 
 def test_active_bridge_ignores_external_endpoint_environment(monkeypatch):
-    from avcs_sdk.llm_bridge import LLMBridge
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
 
     monkeypatch.setenv("AVCS_VLA_SERVER_URL", "https://example.invalid/v1")
-    bridge = LLMBridge(in_process_only=True)
+    bridge = LocalVLABridge(in_process_only=True)
     assert bridge.base_url == "http://127.0.0.1"
 
 

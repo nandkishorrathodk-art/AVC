@@ -53,6 +53,9 @@ onnx = [
     "onnx>=1.15.0",
     "onnxruntime>=1.17.0",
 ]
+openvino = [
+    "openvino>=2025.0",
+]
 desktop = [
     "mss>=9.0.0",
 ]
@@ -71,9 +74,10 @@ client = [
     "requests>=2.31.0",
 ]
 vla = [
-    "transformers>=4.49.0",
+    "transformers==4.51.3",
     "peft>=0.14.0",
     "accelerate>=1.0.0",
+    "qwen-vl-utils==0.0.8",
 ]
 
 [project.urls]
