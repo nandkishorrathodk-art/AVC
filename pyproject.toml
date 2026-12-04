@@ -83,8 +83,8 @@ Repository = "https://github.com/nandkishorrathodk-art/AVCS-v1.git"
 Issues = "https://github.com/nandkishorrathodk-art/AVCS-v1/issues"
 
 [project.scripts]
-avcs-ace = "avcs.ace.runner:main"
-avcs-vla = "avcs.runtime.runner:main"
+avcs-ace = "avcs_sdk.run_live_agent:main"
+avcs-vla = "avcs_sdk.run_live_agent:main"
 avcs-benchmark = "avcs.benchmark:main"
 avcs-hud = "avcs.dashboard:main"
 avcs-gui = "avcs.gui:launch_gui"

@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -31,24 +31,19 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-from .eye_stream import EyeStream, UI_CATEGORIES
-from .fovea_reader import FovealElement, FoveaReader
+from .rgb_capture import PureRGBFrameCapture
 from .hand_motor import HandMotor
 from .llm_bridge import LLMBridge
-from .narrator import LiveCommentary, LiveNarrator
-from .cognitive import (
-    ApplicationRole,
-    CognitivePlanner,
-    ObstacleRecoveryManager,
-    ObstacleType,
-    WorkflowCoordinator,
-)
 from avcs.control.capability import CapabilityKernel, GroundingEvidence, MUTATING_OPS as KERNEL_MUTATING_OPS
+
+if TYPE_CHECKING:
+    from .fovea_reader import FovealElement
 
 # Category tokens the eye stream actually emits. The scoring below used to test
 # for "text_like"/"graphic", which no producer emits, so those branches were
 # dead. Derive from the single vocabulary source so the two cannot drift.
 TEXT_CATEGORIES = frozenset({"text_input"})
+UI_CATEGORIES = frozenset({"interactive_control", "text_input", "toggle_icon", "modal_dialog", "content_region"})
 INTERACTIVE_CATEGORIES = UI_CATEGORIES - TEXT_CATEGORIES - {"content_region"}
 
 
@@ -112,7 +107,7 @@ def resolve_semantic_target(
 
 
 def _resolve_screen_point(
-    eye: EyeStream,
+    eye: PureRGBFrameCapture,
     elements: List[FovealElement],
     coord: Optional[Tuple[float, float]],
     target_desc: Optional[str],
@@ -127,8 +122,8 @@ def _resolve_screen_point(
             if frame_size is not None and frame_size[0] > 0 and frame_size[1] > 0:
                 ref_w, ref_h = float(frame_size[0]), float(frame_size[1])
             else:
-                ref_w = float(max(1, getattr(eye.geometry, "virtual_width", 1920)))
-                ref_h = float(max(1, getattr(eye.geometry, "virtual_height", 1080)))
+                ref_w = float(max(1, getattr(eye.geometry, "width", 1920)))
+                ref_h = float(max(1, getattr(eye.geometry, "height", 1080)))
             norm_x = max(0.0, min(1.0, cx / ref_w))
             norm_y = max(0.0, min(1.0, cy / ref_h))
         sx, sy = eye.geometry.to_screen(norm_x, norm_y)
@@ -296,6 +291,9 @@ def run_agent(
     external service participates in this active control path. A missing trained
     checkpoint produces WAIT. Motor actions remain capability-gated.
     """
+    if fixture_image and not dry_run:
+        raise ValueError("--fixture-image is restricted to --dry-run; live actuation requires a fresh desktop capture")
+
     dpi_mode = ensure_windows_dpi_awareness()
     print("\n[AVCS Agent] Initializing Single-Brain VLA Agent...")
     print(f"[Objective]: {goal}")
@@ -343,16 +341,15 @@ def run_agent(
     else:
         print("[Single-Brain VLA] No trained checkpoint supplied; model actions are disabled and WAIT is enforced.")
 
-    eye = EyeStream(capture_only=True)
-    motor = HandMotor()
-    # Active actuation is in-process and never uses API credentials or endpoints.
-    brain = LLMBridge(vla_engine=vla_engine, in_process_only=True)
     fixture_frame: Optional[np.ndarray] = None
     if fixture_image:
         with Image.open(fixture_image) as fim:
             fixture_frame = np.asarray(fim.convert("RGB"), dtype=np.uint8)
-        eye.grab_screen = lambda: fixture_frame  # type: ignore[method-assign]
 
+    eye = PureRGBFrameCapture(fixture_frame=fixture_frame)
+    motor = HandMotor()
+    # Active actuation is in-process and never uses API credentials or endpoints.
+    brain = LLMBridge(vla_engine=vla_engine, in_process_only=True)
     if sys.platform != "win32":
         print("[Hand Motor] Non-Windows host: motor actuation is disabled (read-only perception).")
 
@@ -725,6 +722,10 @@ def run_agent(
         eye.close()
 
 def run_monitor(seconds: int = 10, api_key: Optional[str] = None) -> None:
+    from .eye_stream import EyeStream
+    from .fovea_reader import FoveaReader
+    from .narrator import LiveNarrator
+
     print(f"\n[AVCS Monitor] Streaming live screen commentary for {seconds} seconds...")
     eye = EyeStream()
     fovea = FoveaReader()
@@ -747,6 +748,10 @@ def run_monitor(seconds: int = 10, api_key: Optional[str] = None) -> None:
 
 
 def run_check(api_key: Optional[str] = None) -> int:
+    from .cognitive import CognitivePlanner
+    from .eye_stream import EyeStream
+    from .fovea_reader import FoveaReader
+
     print("[AVCS Diagnostic Health Check]")
     print("Version: 0.2.0")
     print(f"Host OS: {sys.platform}")

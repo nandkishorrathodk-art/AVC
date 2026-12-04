@@ -1,7 +1,8 @@
-"""CLI runner for AVCS Suite A.
+"""CLI runner for the architecture-neutral AVCS Suite A fixture benchmark.
 
-An adapter is project-specific because this bundle intentionally does not assume
-an undocumented AVCS SDK API. Example:
+This runner currently requires an adapter; it does not ship an active-VLA task
+executor. Do not report a run as active-VLA validation until such an adapter is
+implemented and the checkpoint identity is recorded. Example:
     AVCS_SUITE_ADAPTER=my_project.avcs_adapter:create_adapter python -m avcs_suite_a.runner
 """
 from __future__ import annotations

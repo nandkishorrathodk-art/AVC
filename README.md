@@ -4,7 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE.md)
 [![Architecture: Pure-RGB Local VLA](https://img.shields.io/badge/architecture-Pure--RGB%20Local%20VLA-orange.svg)](#locked-architecture-invariants)
 
-**AVCS** (`avcs-sdk` v0.3.0) is a local-inference Pure-RGB desktop Vision-Language-Action (VLA) project. Its active GUI policy combines the Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone, a visual patch pointer, action heads, bounded summary memory, and an external fail-closed capability kernel. Inference does not depend on a cloud LLM; model weights and a trained checkpoint must be present locally for offline use.
+**AVCS** (`avcs-sdk` v0.3.0) is a local-inference Pure-RGB desktop Vision-Language-Action (VLA) project. Its AVCS policy, pointer/action heads, runtime, and capability kernel run locally around a pretrained Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone. Inference does not call a cloud LLM or planner. The backbone is not trained from scratch by this repository; the checkpoint, backbone assets, and GUI-Actor source must be staged locally because model loading is offline-only.
 
 > [!IMPORTANT]
 > **Architecture decision ([`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md)):** The active GUI-control path is one local, instruction-conditioned policy; it does not use a System 1 / System 2 split or a cloud planner. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
@@ -105,8 +105,8 @@ AVCS-v1/
 │   ├── planning/            # Local ACE roadmap draft (gitignored)
 │   ├── CV_PROJECT_LAYOUT.md # Framework-neutral research-to-deployment layout guide
 │   └── ...                  # Model guide, gate evidence and deployment notes
-├── adapters/, examples/     # Integration adapters and usage examples
-├── avcs_m7_validation/, avcs_pilot/, avcs_suite_a/ # Separate validation/pilot packages
+├── adapters/, examples/     # Legacy external-provider/browser integrations and examples
+├── avcs_m7_validation/, avcs_pilot/, avcs_suite_a/ # Historical/fixture validation harnesses; see docs/VALIDATION_MODEL_ALIGNMENT.md
 ├── dashboard/, orchestration/, notebooks/, tools/ # Supporting applications and utilities
 └── scripts/
     ├── avc/                 # Locked AVC distribution builder
@@ -114,9 +114,12 @@ AVCS-v1/
 ```
 
 `avcs/` is the active VLA package; `avcs_sdk/` and `sdk/` are different
-packages with different responsibilities. `forge/`, `avc/`, the validation
-packages, and older AVCS modules are separate prototypes or supporting code,
-not additional brains in the active VLA path. `runs/` is not wholly ignored:
+packages with different responsibilities. `forge/`, `avc/`, `packages/avc/`,
+`sdk/`, the M6/M7 validation runners, and older AVCS modules are separate
+prototypes or supporting code, not additional brains in the active VLA path.
+The legacy packages' model alignment and integration gaps are listed in
+[`docs/VALIDATION_MODEL_ALIGNMENT.md`](docs/VALIDATION_MODEL_ALIGNMENT.md).
+`runs/` is not wholly ignored:
 some model artifacts are tracked, while generated run outputs are generally
 kept out of version control. See [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md)
 and [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md) for active-model
@@ -195,6 +198,10 @@ python -m avcs.train.trt_export
 python -m avcs_sdk.run_live_agent --goal "save the file" --dry-run
 python -m avcs_sdk.run_live_agent --goal "save the file" --live
 ```
+
+The installed `avcs-vla` and `avcs-ace` commands both launch this same
+single-policy runtime. The older `avcs.runtime.runner` remains available for
+legacy compatibility, but is not the roadmap launch command.
 
 Installed console entry points from `pyproject.toml` also include `avcs-vla`, `avcs-ace`, `avcs-benchmark`, `avcs-hud`, and `avcs-gui`.
 

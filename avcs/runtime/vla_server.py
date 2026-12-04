@@ -149,7 +149,9 @@ async def startup_event():
     except ImportError:
         has_cuda = False
 
-    auto_load = os.environ.get("VLA_AUTO_LOAD", "1") == "1"
+    # Do not implicitly start the legacy autoregressive Qwen server on GPU.
+    # The active single-policy VLA is loaded explicitly by the desktop runtime.
+    auto_load = os.environ.get("VLA_AUTO_LOAD", "0") == "1"
     if auto_load and has_cuda:
         logger.info("[STARTUP] GPU detected: Loading real Qwen/Qwen2.5-VL-3B-Instruct in pure FP16 (device_map={'': 0})...")
         load_vla_model(
@@ -188,19 +190,20 @@ def load_vla_model(
             torch_dtype=dtype,
             device_map={"": 0} if _device == "cuda" else None,
             attn_implementation="sdpa",
+            local_files_only=True,
         )
 
         if adapter_path and os.path.exists(adapter_path):
             logger.info(f"Merging LoRA adapter from {adapter_path} into base model...")
             try:
                 from peft import PeftModel
-                model = PeftModel.from_pretrained(model, adapter_path)
+                model = PeftModel.from_pretrained(model, adapter_path, local_files_only=True)
                 model = model.merge_and_unload()
                 logger.info("LoRA successfully merged and unloaded into pure FP16.")
             except Exception as exc:
                 logger.error(f"Failed to merge LoRA adapter: {exc}")
 
-        processor = AutoProcessor.from_pretrained(model_id)
+        processor = AutoProcessor.from_pretrained(model_id, local_files_only=True)
         model.eval()
         _model = model
         _processor = processor

@@ -19,12 +19,13 @@ import os
 import re
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
 
-from .narrator import LiveCommentary
+if TYPE_CHECKING:
+    from .narrator import LiveCommentary
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})

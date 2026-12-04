@@ -17,10 +17,7 @@ import math
 import re
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -470,12 +467,21 @@ def _attach_instance_compat_shims(ms_model: Any) -> None:
 
 
 def load_ms_gui_actor_backbone(
-    model_name: str = "microsoft/GUI-Actor-3B-Qwen2.5-VL",
+    model_name: Optional[str] = None,
     max_pixels: int = 1003520,
     backbone_dtype: str = "auto",
 ) -> Tuple[Any, Any]:
-    """Loads `microsoft/GUI-Actor-3B-Qwen2.5-VL` model and pixel-bounded AutoProcessor."""
+    """Load the GUI-Actor backbone from local files/cache only.
+
+    Set ``AVCS_GUI_ACTOR_MODEL_PATH`` to a local model directory, or ensure the
+    named model is already present in the Hugging Face cache. This function
+    never clones source code or downloads model files.
+    """
     import types
+
+    model_name = model_name or os.environ.get(
+        "AVCS_GUI_ACTOR_MODEL_PATH", "microsoft/GUI-Actor-3B-Qwen2.5-VL"
+    )
 
     try:
         import transformers.trainer
@@ -500,33 +506,22 @@ def load_ms_gui_actor_backbone(
 
     try:
         from gui_actor.modeling_qwen25vl import Qwen2_5_VLForConditionalGenerationWithPointer
-    except ImportError:
-        local_ref = Path(__file__).resolve().parent.parent.parent / "runs" / "_ref_gui_actor"
-        ms_repo_dir = local_ref if (local_ref / "src" / "gui_actor" / "modeling_qwen25vl.py").is_file() else Path("/tmp/GUI-Actor")
-        ready_file = ms_repo_dir / "src" / "gui_actor" / "modeling_qwen25vl.py"
-        if not ready_file.is_file():
-            is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
-            my_rank = torch.distributed.get_rank() if is_dist else 0
-            if my_rank == 0 and not ready_file.is_file():
-                tmp_clone = Path(f"{ms_repo_dir}.tmp.{os.getpid()}")
-                shutil.rmtree(tmp_clone, ignore_errors=True)
-                logger.info("Cloning https://github.com/microsoft/GUI-Actor.git to %s...", ms_repo_dir)
-                subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", str(tmp_clone)])
-                if not ready_file.is_file():
-                    shutil.rmtree(ms_repo_dir, ignore_errors=True)
-                    try:
-                        os.replace(tmp_clone, ms_repo_dir)
-                    except OSError:
-                        if not ready_file.is_file():
-                            shutil.move(str(tmp_clone), str(ms_repo_dir))
-                shutil.rmtree(tmp_clone, ignore_errors=True)
-            if is_dist:
-                torch.distributed.barrier()
-            else:
-                for _ in range(60):
-                    if ready_file.is_file():
-                        break
-                    time.sleep(0.5)
+    except ImportError as import_error:
+        repo_local_ref = Path(__file__).resolve().parent.parent.parent / "runs" / "_ref_gui_actor"
+        configured_source = os.environ.get("AVCS_GUI_ACTOR_SOURCE_PATH")
+        source_candidates = ([Path(configured_source)] if configured_source else []) + [repo_local_ref, Path("/tmp/GUI-Actor")]
+        ms_repo_dir = next(
+            (candidate for candidate in source_candidates
+             if (candidate / "src" / "gui_actor" / "modeling_qwen25vl.py").is_file()),
+            None,
+        )
+        if ms_repo_dir is None:
+            raise ImportError(
+                "GUI-Actor model code is not installed or staged locally. "
+                "Set AVCS_GUI_ACTOR_SOURCE_PATH to a local GUI-Actor repository, "
+                "stage it under runs/_ref_gui_actor, or install its gui_actor "
+                "package; automatic network cloning is disabled."
+            ) from import_error
         ms_src = str(ms_repo_dir / "src")
         if ms_src not in sys.path:
             sys.path.insert(0, ms_src)
@@ -535,7 +530,7 @@ def load_ms_gui_actor_backbone(
     _apply_transformers_compat_shims(Qwen2_5_VLForConditionalGenerationWithPointer)
 
     from transformers import AutoConfig, AutoProcessor
-    ms_config = AutoConfig.from_pretrained(model_name)
+    ms_config = AutoConfig.from_pretrained(model_name, local_files_only=True)
     if not hasattr(ms_config, "hidden_size") and hasattr(ms_config, "text_config"):
         ms_config.hidden_size = ms_config.text_config.hidden_size
     if not getattr(ms_config, "pointer_pad_token_id", None):
@@ -545,7 +540,7 @@ def load_ms_gui_actor_backbone(
     if not getattr(ms_config, "pointer_end_token_id", None):
         ms_config.pointer_end_token_id = 151668
 
-    ms_processor = AutoProcessor.from_pretrained(model_name)
+    ms_processor = AutoProcessor.from_pretrained(model_name, local_files_only=True)
     if max_pixels > 0:
         min_px = min(256 * 28 * 28, int(max_pixels))
         ip = getattr(ms_processor, "image_processor", None)
@@ -563,6 +558,7 @@ def load_ms_gui_actor_backbone(
         model_name,
         config=ms_config,
         torch_dtype=dtype,
+        local_files_only=True,
     )
     if not getattr(ms_model.config, "pointer_pad_token_id", None):
         ms_model.config.pointer_pad_token_id = 151669
