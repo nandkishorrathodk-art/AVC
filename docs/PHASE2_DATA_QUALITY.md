@@ -160,3 +160,7 @@ started.
   Parquet+MP4 shards and measured **`25.9` decoded frames/sec** on CPU
   (`benchmarks/results/phase2_lerobot_v3_loader.json`; below the `>120` target-GPU
   Gate 2 bar pending CUDA/TorchCodec NVDEC benchmarking).
+
+### Capture-only raw-frame copy reduction (2026-12-03)
+
+The capture-only WGC benchmark now uses the raw sequence-aware accessor and passes the last observed frame sequence. It avoids RGB conversion and avoids copying pixel buffers for duplicate polls; frame timestamps, sequence checks, and the 20 ms freshness schedule remain unchanged. Focused tests passed **21/21** across checkpoint-config and capture-benchmark coverage. A 6.0018 s Windows capture-only measurement at requested 240 Hz reported 235 polls, 131 fresh frames (21.827 FPS), 104 duplicates, zero errors/invalid sequences, and 2.5253% normalized CPU across 10 logical CPUs. It reduced measured CPU from the earlier 6.6854% sample, but was not a controlled same-load comparison and remains above the `<2%` target; fresh-frame rate was also lower. It sent no input, wrote no dataset, and did not measure event sync or full recording/encoding cost. Gate 2 remains open.

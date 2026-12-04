@@ -77,10 +77,10 @@ vla = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Parth-labs-in/AVCS"
-Documentation = "https://github.com/Parth-labs-in/AVCS/tree/main/docs"
-Repository = "https://github.com/Parth-labs-in/AVCS.git"
-Issues = "https://github.com/Parth-labs-in/AVCS/issues"
+Homepage = "https://github.com/nandkishorrathodk-art/AVCS-v1"
+Documentation = "https://github.com/nandkishorrathodk-art/AVCS-v1/tree/forge-bounded-agency/docs"
+Repository = "https://github.com/nandkishorrathodk-art/AVCS-v1.git"
+Issues = "https://github.com/nandkishorrathodk-art/AVCS-v1/issues"
 
 [project.scripts]
 avcs-ace = "avcs.ace.runner:main"

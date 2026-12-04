@@ -6,11 +6,70 @@ This file's older 8-epoch results below describe the extracted checkpoint with
 SHA-256 `857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66`.
 They are not the later 3-epoch Kaggle run on commit `3111d19`. The later run's
 independent held-out Gate 3 result is 13.50% action accuracy, 24.50% sharp bbox,
-and 25.83% subpixel bbox; the local results ZIP is 0 bytes and does not verify
-its checkpoint. Do not attribute the 8-epoch checkpoint or its 66%/42.39%
+and 25.83% subpixel bbox. Its output ZIP has now been downloaded and passed
+`ZipFile.testzip()`; the recovered best checkpoint is pinned by SHA-256
+`E75FCFB46CC62F109D4A0EB4BAB51AC9C16C10792FEA97D7C642F0DC09576D50`. Do not
+attribute the 8-epoch checkpoint or its 66%/42.39%
 metrics to that later run. The 8-epoch checkpoint is used only for labeled
 local diagnostics, including the 20-sample Showdown report documented in
 `docs/PHASE1_EVAL_STATUS.md`.
+
+### Completed three-epoch Stage 2 rerun: recovered checkpoint and logs
+
+The completed dual-T4 run trained with top-8 LoRA and an unfrozen GUI-Actor
+pointer, pruning disabled. The dataset partition was 1,644 train samples and 93
+validation samples across seven held-out Windows episodes. Epoch 3 was selected
+with Windows guard action accuracy 30.65% and macro recall 10.29%; Epoch 1 and
+2 guard macro recall was 8.50%. The independent checkpoint-backed Gate 3
+evaluation loaded 131 tensors with zero missing or unexpected keys, then failed
+at 13.50% action accuracy, 24.50% sharp bbox, and 25.83% subpixel bbox. It had
+zero correct `mouse_move`, `right_click`, `double_click`, `drag_start`, and
+`stop` samples in its reported held-out slice. Recovered checkpoint metadata
+confirms epoch 3, `pointer_frozen=false`, RollingKV and flow-drag enabled,
+ShowUI pruning untrained, LoRA 8/rank 16, and disjoint split metadata with 33
+training and 7 validation episode IDs. The SHA-256 above identifies this
+checkpoint; the full output ZIP CRC check returned no corrupt member.
+
+The same run's 100-sample Showdown diagnostic reported 23% subpixel argmax
+strict hits / 29% within 15 px and P50 latency 1,797.18 ms. Its loader reported
+131 restored tensors but 22 unexpected keys because that evaluation path did
+not instantiate all checkpoint-declared temporal/drag modules. Treat this
+Showdown figure as a diagnostic pending a configuration-matched rerun. The
+The bundled Gate 3 and Showdown JSON reports are extracted under
+`runs/kaggle_step4_current/extracted/`; logs are in
+`runs/kaggle_step4_remote/logs/`. A configuration-matched held-out evaluation
+and ScreenSpot-Pro run are still needed to reproduce results with this exact
+hash. The 3-epoch checkpoint is staged in private Kaggle dataset
+`nandkishorrathod/avcs-step4-windows-stage2-checkpoint` (dataset status
+`ready`); it is not a public model release. Evaluation kernel version 6 has
+been pushed and failed after 454 seconds. Its environment checks, synthetic
+loader diagnostic, base model load, and ScreenSpot-Pro download completed;
+checkpoint loading did not start because `from kaggle.train_vla_gui_actor`
+resolved against Kaggle's installed client package and raised
+`ModuleNotFoundError`. This run produced no AVCS checkpoint accuracy or
+latency result. The runner now loads the repository helper by explicit file
+path, avoiding the installed-package namespace collision; regression tests
+cover that import path. Kernel version 7 then failed before setup when its
+initial GitHub clone received `fatal: could not read Username` (17.7 seconds);
+this is a transient/noninteractive clone failure, not a checkpoint or model
+failure. The runner now retries Git clones three times with terminal prompts
+disabled. Because repeated worker errors showed the repo could not be fetched
+from GitHub, a private 7 MB evaluation-source bundle was created (5,901 files;
+ZIP CRC and required paths verified) and attached alongside the private
+checkpoint dataset. Kernel version 10 found Kaggle had expanded the uploaded
+ZIP into an `avcs_eval_source/` directory instead of exposing the ZIP itself;
+version 11 failed on that path mismatch. The runner now accepts both layouts
+and validates required paths. Version 13 was cancelled as requested. Version
+14 then failed because the source bundle lacked `forge`, imported indirectly
+by `avcs.eval.screenspot_pro`. Version 15 then exposed that `avcs.runtime`
+imports Python modules under `skills_vault`; the source package import failed
+because those code modules had been excluded with vault data. The bundle now
+includes `forge` and the vault Python modules while excluding vault JSON/images,
+model weights, and screen recordings (422 files; 1.57 MB). ZIP CRC and required
+paths pass, and isolated imports of `avcs.eval.screenspot_pro` and `avcs.runtime`
+pass locally. Evaluation-only kernel version 16 is running against the new
+private dataset version. Local focused tests pass 26/26; this run needs no
+Kaggle GitHub secret.
 
 The local Phase 3 overfit checker now hashes any requested checkpoint, fails
 closed for missing/unloadable checkpoints, records explicit run metadata, and
@@ -48,9 +107,9 @@ an artifact location or modification time.
 
 These checks establish provenance and split integrity, not model quality. The
 existing eight-epoch checkpoint remains historical even when stored beneath a
-`latest` directory. The later three-epoch Kaggle run still has no locally
-verified checkpoint artifact; its recorded evaluation metrics do not acquire
-checkpoint-hash provenance from this code change.
+`latest` directory. The later three-epoch Kaggle checkpoint is now locally
+recovered and hash-pinned as described above; its original held-out metrics
+still need a config-matched rerun to bind the result to that hash.
 
 ## Latest Kaggle run (completed 2026-12-02)
 
@@ -602,3 +661,61 @@ VM adapter and official task verifier must be connected even after assets are
 provided. Regression evidence for these corrections: 46 Phase 2/3 tests passed;
 the added evaluation-coverage tests passed (2/2), and the full Gate 1 preflight
 plus explicit smoke tests passed (2/2).
+
+## Configuration-matched Step 4 checkpoint ScreenSpot-Pro result (kernel v16)
+
+The private source bundle was updated to include the Python modules required by
+the `avcs.eval` import chain while excluding runtime vault data. Kernel v16
+completed on Tesla T4 and evaluated the recovered Stage 2 checkpoint against
+250 stratified real ScreenSpot-Pro samples. The checkpoint SHA-256 was
+`e75fcfb46cc62f109d4a0eb4bab51ac9c16c10792fea97d7c642f0dc09576d50`, matching
+the recovered artifact. It loaded 131 tensors, restored the trainable pointer,
+and kept token pruning off. Results: **4/250 strict hits (1.6%)**, **8/250
+within 15 px (3.2%)**, small-icon recall **0/38**, median center error 642.12
+px. Per-frame VLA model-call latency was P50/P95/P99 **1,691.8 / 1,794.7 /
+1,878.5 ms**; peak VRAM 7,812.02 MB; model load 76.79 s; `generate_calls=0`.
+This does not pass Gate 1. The lightweight profiler output in the same run
+(warm P95 42.188 ms) is a separate lightweight policy benchmark, not 3B model
+latency.
+
+This kernel did not execute the Windows Gate 3 evaluator. The separate Stage 2
+held-out report remains 13.50% action accuracy, 24.50% sharp bbox, and 25.83%
+subpixel bbox. A full 557-sample Showdown evaluation with the exact Step 4
+checkpoint topology and a real OSWorld VM/verifier remain outstanding.
+Artifacts: `runs/kaggle_gate1_gate3_kernel/v16_output/cloud_gpu_results/phase1_screenspot_pro_cuda_summary.json`
+and `runs/kaggle_gate1_gate3_kernel/v16_output/avcs_cloud_gpu_results.zip`
+(ZIP CRC verified).
+
+## Configuration-matched full evaluation result (Kaggle kernel v19)
+
+Kaggle kernel `nandkishorrathod/avcs-gate1-gate3-cloud-gpu` v19 completed Tasks
+1–4 on Tesla T4 FP16 with checkpoint SHA-256
+`e75fcfb46cc62f109d4a0eb4bab51ac9c16c10792fea97d7c642f0dc09576d50` (epoch 3,
+131 tensors restored with exact Stage 2 LoRA, RollingKV, flow-drag, and
+trainable pointer topology; token pruning off; `max_pixels=1003520`;
+`generate_calls=0`), then failed closed on Task 5:
+
+- **Full `generalagents/showdown-clicks-dev` (557/557 samples, `phase1_showdown_step4_cuda.json`):**
+  `subpixel_argmax` **110/557 strict hits (19.75%; Wilson 95% CI 16.65–23.26%)**,
+  **29.08%** within 15 px (`pass_gate_65_pct: false`); `sharpened_centroid`
+  **108/557 (19.39%)**; `soft_centroid` **71/557 (12.75%)**. Latency: mean
+  **1,794.21 ms**, P50 **1,796.52 ms**, P90 **1,847.95 ms** (elapsed
+  `1,246.75 s`). This full run confirms the 3-epoch checkpoint performs far
+  below Gate 1 (65%) and below the older 8-epoch `857d3816...` checkpoint
+  (50.81% strict / 61.76% @ 15 px on OpenVINO Intel GPU).
+- **ScreenSpot-Pro isolated subprocess (250/250 samples, `phase1_screenspot_pro_cuda_summary.json`):**
+  **4/250 strict hits (1.6%)**, **8/250 within 15 px (3.2%)**, small-icon
+  recall **0/38**, median center L2 **642.12 px**, P50/P95/P99
+  **1,787.0 / 1,893.3 / 1,945.5 ms**, peak CUDA VRAM **7,696.07 MB**, model
+  load **92.99 s**.
+- **Task 5 Windows Gate 3 re-evaluation (fail-closed `<5 ms` Golden sync check):**
+  Aborted cleanly with `RuntimeError: Fail-closed Gate 3: No valid LeRobot v3 episodes found`
+  across the 7 held-out validation episodes (`demo_17, 18, 22, 38, 56, 57, 59`).
+  Local audit confirms 0/40 episodes in `runs/kaggle_windows_35_dataset` pass
+  the hardened `<5.0 ms` Golden sync check (their P95 sync errors are
+  `9.99–23.94 ms`; the 7 validation episodes measure `9.99–19.70 ms`, which
+  pass `<=25 ms` operational freshness only).
+- **Runner hardening after v19:** HuggingFace/Showdown caches in
+  `kaggle/run_gate1_gate3_cloud_gpu.py` were moved from `/kaggle/working/` to
+  `/tmp/` so cache lock files do not break `kaggle kernels output`, and result
+  ZIP bundling was wrapped in `finally` so Tasks 1–4 artifacts always bundle cleanly.

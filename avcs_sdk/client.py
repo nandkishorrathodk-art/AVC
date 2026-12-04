@@ -262,6 +262,21 @@ class AVCSClient:
             timeout_s=timeout_s, **({"action_id": action_id} if action_id else {}),
         ))
 
+    async def scroll(
+        self,
+        scroll_delta: int,
+        *,
+        expected_postcondition: str | None = None,
+        action_class: ActionClass = ActionClass.NON_IDEMPOTENT,
+        timeout_s: float = 5.0,
+        action_id: str | None = None,
+    ) -> ActionResult:
+        return await self.act(ActionRequest(
+            kind=ActionKind.SCROLL, scroll_delta=scroll_delta,
+            expected_postcondition=expected_postcondition, action_class=action_class,
+            timeout_s=timeout_s, **({"action_id": action_id} if action_id else {}),
+        ))
+
     def _validate_target_for_action(self, target: Target, action_id: str) -> ActionResult | None:
         known = self._observations.get(target.observation_id)
         if known is None:

@@ -1935,7 +1935,23 @@ def run_capture_only_benchmark(
         capture.close()
         raise RuntimeError("Synthetic capture is not valid for the native Windows capture benchmark")
 
-    has_sequence = callable(getattr(capture, "grab_with_timestamp", None))
+    # WGC's RGB accessor converts every frame, but capture-only accounting does
+    # not inspect pixels. Prefer its raw sequence-aware accessor to avoid a full
+    # BGRA->RGB pass while preserving the backend's timestamp and sequence.
+    raw_timestamp_grab = getattr(capture, "grab_raw_with_timestamp", None)
+    has_raw_sequence = callable(raw_timestamp_grab)
+    timestamp_grab = getattr(capture, "grab_with_timestamp", None)
+    has_sequence = has_raw_sequence or callable(timestamp_grab)
+
+    def _sequence_sample(timeout_s: float, last_seq: int = -1) -> Tuple[Optional[np.ndarray], int, int]:
+        if has_raw_sequence:
+            raw, captured_ns, sequence, _pixel_format = raw_timestamp_grab(
+                timeout_s=timeout_s,
+                last_seq=last_seq,
+            )
+            return raw, captured_ns, sequence
+        assert callable(timestamp_grab)
+        return timestamp_grab(timeout_s=timeout_s)
     interval_ns = max(1, int(1_000_000_000 / target_fps))
     effective_interval_ns = (
         max(interval_ns, int(WGC_STATIC_VERIFY_INTERVAL_S * 1_000_000_000))
@@ -1948,7 +1964,7 @@ def run_capture_only_benchmark(
     try:
         # Warm adapter initialization before starting CPU and wall-clock accounting.
         if has_sequence:
-            _, _, last_sequence = capture.grab_with_timestamp(timeout_s=interval_ns / 1e9)
+            _, _, last_sequence = _sequence_sample(interval_ns / 1e9)
             if isinstance(last_sequence, bool) or not isinstance(last_sequence, (int, np.integer)):
                 raise RuntimeError("Capture backend returned a non-integer frame sequence")
             last_sequence = int(last_sequence)
@@ -1966,7 +1982,7 @@ def run_capture_only_benchmark(
                 continue
             try:
                 if has_sequence:
-                    _, _, sequence = capture.grab_with_timestamp(timeout_s=effective_interval_ns / 1e9)
+                    _, _, sequence = _sequence_sample(effective_interval_ns / 1e9, int(last_sequence))
                     samples += 1
                     if isinstance(sequence, bool) or not isinstance(sequence, (int, np.integer)):
                         invalid_sequences += 1

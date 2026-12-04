@@ -1,10 +1,9 @@
-"""AVCS Official Developer SDK: Real-Time Human Eye Intelligence Platform.
+"""AVCS Legacy Developer SDK: Synchronous HumanEyeClient (Deprecated).
 
-Provides a unified, high-level developer interface for:
-- Continuous 60-120 FPS visual perception (HumanEye)
-- Differential Visual Event Streaming (Scene transitions, alerts, motion)
-- Closed-Loop Biological Hand-Eye Coordination & Hardware Motor Servoing
-- Cryptographic Authentication & Real-Time Usage Metering
+.. deprecated::
+    For new integrations, use ``avcs_sdk`` (``AVCSClient`` + ``VLAExecutionBackend``)
+    in-repo or the standalone IP-isolated ``sdk/`` package (``avcs-client-sdk``).
+    ``HumanEyeClient`` wraps the legacy ``HumanEye`` and ``forge.vision.cortex`` path.
 """
 from __future__ import annotations
 

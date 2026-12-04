@@ -197,13 +197,7 @@ class EyeStream(StreamingVisualCortexV2):
                 is_vault = True
 
         if is_vault:
-            try:
-                from avcs.vault import InvalidKeyError, ModelVault, VaultSecurityError
-            except Exception:
-                try:
-                    from .vault import InvalidKeyError, ModelVault, VaultSecurityError
-                except Exception:
-                    from avc.vault import InvalidKeyError, ModelVault, VaultSecurityError
+            from .vault import InvalidKeyError, ModelVault, VaultSecurityError
 
             key = (
                 api_key
@@ -281,15 +275,8 @@ class EyeStream(StreamingVisualCortexV2):
         self.weights_loaded = True
         self.weights_status = f"loaded {len(matched)}/{len(own)} tensors from {os.path.basename(weights_path)}"
         if is_vault:
-            try:
-                from avcs.vault import apply_anti_dump_guard
-                apply_anti_dump_guard(self)
-            except Exception:
-                try:
-                    from .vault import apply_anti_dump_guard
-                    apply_anti_dump_guard(self)
-                except Exception:
-                    pass
+            from .vault import apply_anti_dump_guard
+            apply_anti_dump_guard(self)
         return True
 
     def _query_geometry(self) -> DisplayGeometry:

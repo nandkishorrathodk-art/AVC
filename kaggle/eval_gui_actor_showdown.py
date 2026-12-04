@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
+import hashlib
 import io
 import json
 import logging
@@ -18,6 +20,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -105,6 +108,44 @@ def _set_model_max_pixels(model: Any, max_pixels: int) -> Tuple[Optional[int], A
     return prev_model_px, prev_ip_max, prev_ip_size
 
 
+def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Recreate the recorded Step 4 topology before loading its checkpoint tensors."""
+    if payload.get("model_backend") != "gui_actor_3b":
+        raise ValueError("Checkpoint is not a GUI-Actor-3B AVCS training checkpoint")
+    lora = payload.get("lora_config") or {}
+    if not isinstance(lora, dict):
+        raise ValueError("Checkpoint lora_config must be a mapping")
+    return {
+        "lora_layers": int(lora.get("lora_layers", 0)),
+        "lora_r": int(lora.get("r", 16)),
+        "train_pointer_head": not bool(payload.get("pointer_frozen", True)),
+        "enable_rolling_kv": bool(payload.get("rolling_kv_enabled", False)),
+        "enable_flow_drag": bool(payload.get("flow_drag_trained", False)),
+        # Token pruning is intentionally disabled until trained weights exist.
+        "enable_token_pruning": False,
+        "train_token_pruner": False,
+    }
+
+
+def _ensure_writable_cache_dir(cache_dir: str) -> Path:
+    """Create cache_dir or fall back to a writable directory when CWD is read-only."""
+    cache_path = Path(cache_dir)
+    try:
+        cache_path.mkdir(parents=True, exist_ok=True)
+        return cache_path
+    except OSError as exc:
+        if cache_path.is_absolute() or exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+            raise
+    for candidate in (Path("/kaggle/working/data_showdown_clicks_dev"), Path(tempfile.gettempdir()) / "data_showdown_clicks_dev"):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            print(f"[BENCHMARK] Cache path {cache_dir!r} is read-only; redirected to {candidate}.")
+            return candidate
+        except OSError:
+            continue
+    return cache_path
+
+
 def run_evaluation(
     checkpoint_path: str = "runs/checkpoints/gui_actor_step6_2_epoch_3.pt",
     limit: Optional[int] = None,
@@ -148,8 +189,7 @@ def run_evaluation(
     print(f"Sharpening Temp:   T = {temperature}")
 
     # 1. Download or load benchmark manifest
-    cache_path = Path(cache_dir)
-    cache_path.mkdir(parents=True, exist_ok=True)
+    cache_path = _ensure_writable_cache_dir(cache_dir)
     local_csv = cache_path / "data.csv"
 
     if not local_csv.exists():
@@ -173,6 +213,8 @@ def run_evaluation(
     ms_model = None
     ms_tokenizer = None
     ms_processor = None
+    checkpoint_load: Optional[Dict[str, Any]] = None
+    checkpoint_sha256: Optional[str] = None
     model = None
     ms_generate_calls = 0
     use_legacy_ms_gen = bool(is_ms_gui_actor and legacy_ms_generate)
@@ -504,26 +546,47 @@ def run_evaluation(
         from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
 
         print(f"Initializing MSGUIActorSinglePassVLA (0-generate single-pass): {model_name} on {device}...")
+        ckpt_file = Path(checkpoint_path) if checkpoint_path else None
+        raw_ckpt: Any = None
+        model_kwargs: Dict[str, Any] = {}
+        if ckpt_file is not None and ckpt_file.is_file():
+            raw_ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+            if isinstance(raw_ckpt, dict) and raw_ckpt.get("model_backend") == "gui_actor_3b":
+                model_kwargs = _checkpoint_model_kwargs(raw_ckpt)
+                checkpoint_sha256 = hashlib.sha256(ckpt_file.read_bytes()).hexdigest()
         model = MSGUIActorSinglePassVLA(
             model_name=model_name,
             max_pixels=max_pixels,
             backbone_dtype=backbone_dtype,
             dry_run=not torch.cuda.is_available(),
+            **model_kwargs,
         ).to(device).eval()
-        ckpt_file = Path(checkpoint_path) if checkpoint_path else None
         if ckpt_file is not None and ckpt_file.is_file():
-            raw_ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
             if isinstance(raw_ckpt, dict) and raw_ckpt.get("model_backend") == "gui_actor_3b":
                 from train_vla_gui_actor import load_checkpoint_into_model
 
-                meta = load_checkpoint_into_model(model, ckpt_file)
+                checkpoint_load = load_checkpoint_into_model(model, ckpt_file)
+                if checkpoint_load.get("unexpected"):
+                    raise RuntimeError(
+                        "Checkpoint topology mismatch; unexpected tensors: "
+                        f"{checkpoint_load['unexpected'][:12]}"
+                    )
+                if checkpoint_load.get("head_missing"):
+                    raise RuntimeError(
+                        "Checkpoint topology mismatch; trainable head tensors were not restored: "
+                        f"{checkpoint_load['head_missing'][:12]}"
+                    )
+                if not checkpoint_load.get("loaded_tensors"):
+                    raise RuntimeError("Checkpoint loader restored zero tensors")
                 model.to(device).eval()
-                print(f"Restored MSGUIActorSinglePassVLA checkpoint ({meta['loaded_tensors']} tensors).")
-            else:
                 print(
-                    f"[BENCHMARK] Ignoring default/incompatible checkpoint {ckpt_file} "
-                    f"(model_backend={raw_ckpt.get('model_backend') if isinstance(raw_ckpt, dict) else None}); "
-                    "running pretrained GUI-Actor-3B single-pass."
+                    "Restored checkpoint with matching topology "
+                    f"(sha256={checkpoint_sha256}, tensors={checkpoint_load['loaded_tensors']})."
+                )
+            else:
+                raise ValueError(
+                    f"Refusing checkpoint with unsupported backend: "
+                    f"{raw_ckpt.get('model_backend') if isinstance(raw_ckpt, dict) else type(raw_ckpt).__name__}"
                 )
     else:
         print(f"Initializing QwenGUIActorModel on {device}...")
@@ -772,7 +835,13 @@ def run_evaluation(
     summary = {
         "benchmark": "generalagents/showdown-clicks-dev",
         "model_name": model_name,
-        "checkpoint": model_name if is_ms_gui_actor else str(checkpoint_path),
+        "checkpoint": str(checkpoint_path),
+        "checkpoint_sha256": checkpoint_sha256 if is_ms_gui_actor else None,
+        "checkpoint_loaded_tensors": (
+            int(checkpoint_load["loaded_tensors"])
+            if is_ms_gui_actor and checkpoint_load is not None
+            else 0
+        ),
         "max_pixels": int(max_pixels),
         "inference_mode": (
             (f"generate_calls_{ms_generate_calls}" if use_legacy_ms_gen else "single_pass_pointer_0_gen")

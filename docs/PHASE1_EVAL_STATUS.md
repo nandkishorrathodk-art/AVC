@@ -33,6 +33,40 @@ benchmark or establish Gate 1. Reports:
 
 The full checkpoint-backed Showdown-Clicks evaluation completed on 2026-12-03 with the 8-epoch checkpoint (`857d3816c1c598d97b37300304198873e4c1f9d9893b23704462b66b72694b66`): **283/557 strict hits (50.81%; Wilson 95% CI 46.66–54.94), 344/557 within 15 px (61.76%; Wilson 95% CI 57.66–65.70)**. Latency: P50 13,080.5 ms, P95 17,104.2 ms, mean 17,404.3 ms, P99 31,363.8 ms. Runtime reports the model host as CPU and all three OpenVINO graphs compiled on Intel `GPU`; the separate graph timings and CPU-side orchestration are recorded in `docs/VLA_LATENCY_GATE.md`. Report: `runs/phase1_showdown_step4_checkpoint_557_20261203.json`. Peak RSS was not recorded in the full run; a separate 10-frame audit measured process-tree RSS. This checkpoint misses the roadmap accuracy and real-time latency targets, so Gate 1 remains open.
 
+## ScreenSpot-Pro FiftyOne loader and cloud retry
+
+The dataset's Hugging Face export stores annotations in FiftyOne `samples.json`
+records (`filepath`, `ui_id`, `application.label`, and normalized
+`action_detection.bounding_box` in `[x, y, width, height]` form). The loader
+now supports that schema, resolves image paths and source dimensions, and keeps
+the dataset evaluation-only. Commit `1067605` is pushed to
+`origin/forge-bounded-agency`; the focused parser fixture passed and the full
+Phase 1 + OSWorld adapter suite passed **19/19**.
+
+The attached Kaggle failure log is from the old v2 run: its clone reports
+commit `73bb3b4`, which predates this loader fix. It fetched all 1,587 files,
+then failed with `No ScreenSpot-Pro annotation records with bbox found`; this
+does not indicate the updated parser failed. Kaggle kernel version 4 completed
+successfully. The fixed parser loaded 1,581 annotations and evaluated 250 RGB
+samples. ScreenSpot-Pro results for the upstream
+`microsoft/GUI-Actor-3B-Qwen2.5-VL` base model on Tesla T4 FP16 were 8/250
+strict hits (**3.2%**) and 14/250 within 15 px (**5.6%**, Wilson 95% CI
+1.63–6.19); median center error was 560.99 px. P50/P95/P99 latency was
+1,795.5/1,880.0/1,984.4 ms, peak CUDA memory 7,799.57 MB, and model load time
+73.46 s. This is a zero-shot upstream baseline, **not AVCS's fine-tuned Step 4
+checkpoint**, and cannot establish that checkpoint's Gate 1 result. Report:
+`runs/kaggle_gate1_gate3_kernel/v4_output/cloud_gpu_results/phase1_screenspot_pro_cuda_summary.json`.
+
+The same completed run measured the synthetic 1080p LeRobot loader at 34.27
+decoded frames/s (120 FPS target not met; batch-consume P50/P95 26.116/48.272
+ms). The lightweight pure-RGB 1080p policy profiler—not the 3B VLA—measured
+warm P50/P95/P99 37.219/41.5/52.566 ms, cold start 4,875.69 ms, and bounded
+history length 16. RSS was 1,289.242 MB at step 1 and 1,289.285 MB at step 100;
+VRAM growth after step 16 was 0.001 MB. TensorRT parity passed at zero observed
+diff, but TensorRT and TensorRT-LLM were not installed (`live_trt_ready=false`),
+so live TRT readiness was not tested. These results do not close Gate 1 or prove
+the roadmap's sub-350 ms end-to-end 3B latency target.
+
 ## Remaining Gate 1 work
 
 - Integrate the completed 557-sample Showdown report into the canonical Gate 1
@@ -66,3 +100,56 @@ python -m avcs.eval.phase1_gate `
   --openvino-dir runs/ov_export_output --ov-device GPU `
   --output runs/phase1_gate1_checkpoint_diagnostic.json
 ```
+
+## Step 4 checkpoint ScreenSpot-Pro slice (Kaggle kernel v16)
+
+The recovered three-epoch checkpoint was evaluated on the real
+`Voxel51/ScreenSpot-Pro` RGB dataset on Tesla T4 FP16. The report identifies
+checkpoint SHA-256
+`e75fcfb46cc62f109d4a0eb4bab51ac9c16c10792fea97d7c642f0dc09576d50`, matching
+the recovered local artifact; epoch 3, 131 tensors loaded, trainable pointer
+restored, and token pruning disabled. Of 1,581 annotations, this stratified
+250-sample slice scored **4/250 strict (1.6%)** and **8/250 within 15 px
+(3.2%)**. Small-icon recall was 0/38. Median center error was 642.12 px.
+Model-call latency on Tesla T4 was P50/P95/P99 **1,691.8 / 1,794.7 / 1,878.5
+ms**, peak CUDA VRAM 7,812.02 MB, and model load 76.79 s. `generate_calls=0`.
+This is checkpoint-backed VLA evidence, but Gate 1 fails both accuracy and
+latency targets. The earlier upstream base-model 250-slice scored 3.2% strict
+and 5.6% within 15 px, so this checkpoint is worse on that diagnostic slice.
+Report: `runs/kaggle_gate1_gate3_kernel/v16_output/cloud_gpu_results/phase1_screenspot_pro_cuda_summary.json`;
+full per-sample JSON and CRC-verified archive are beside it in
+`runs/kaggle_gate1_gate3_kernel/v16_output/`.
+
+Kernel v16 did not run the held-out Windows Gate 3 evaluator. The most recent
+Gate 3 evidence therefore remains the separate Stage 2 held-out report:
+13.50% action accuracy, 24.50% sharp bbox, and 25.83% subpixel bbox. A full
+557-sample Showdown evaluation of the exact three-epoch checkpoint with its
+declared RollingKV/drag/LoRA topology and OSWorld with a real VM/verifier remain
+open. Do not treat the kernel's lightweight policy profiler (42.188 ms warm
+P95) as 3B VLA model latency; the direct VLA latency above is the applicable
+measurement.
+
+## Configuration-matched CUDA evaluation (Kaggle kernel v19)
+
+Kaggle kernel `nandkishorrathod/avcs-gate1-gate3-cloud-gpu` v19 evaluated the
+recovered three-epoch checkpoint
+(`e75fcfb46cc62f109d4a0eb4bab51ac9c16c10792fea97d7c642f0dc09576d50`, epoch 3,
+131 tensors loaded with exact Stage 2 LoRA/RollingKV/drag topology, trainable
+pointer restored, token pruning disabled, `max_pixels=1003520`, Tesla T4 FP16,
+`generate_calls=0`) on both **ScreenSpot-Pro** (isolated subprocess) and the
+**full 557-sample `generalagents/showdown-clicks-dev`**:
+
+- **Showdown-Clicks-Dev (557/557 samples, CUDA single-pass):**
+  - `subpixel_argmax` (best): **110/557 strict hits (19.75%; Wilson 95% CI 16.65–23.26%)**, **29.08%** within 15 px (`pass_gate_65_pct: false`).
+  - `sharpened_centroid`: **108/557 (19.39%)**, **28.90%** within 15 px.
+  - `soft_centroid`: **71/557 (12.75%)**, **20.11%** within 15 px.
+  - Latency: mean **1,794.21 ms**, P50 **1,796.52 ms**, P90 **1,847.95 ms** (elapsed `1,246.75 s`).
+  - Report: `runs/kaggle_gate1_gate3_kernel/v19_output/cloud_gpu_results/phase1_showdown_step4_cuda.json`.
+  - Compared with the older 8-epoch checkpoint (`857d3816...`: 283/557 = 50.81% strict, 61.76% @ 15 px on OpenVINO Intel GPU), this three-epoch checkpoint regressed substantially on held-out Showdown grounding as well as Gate 1 latency.
+- **ScreenSpot-Pro (250 stratified samples of 1,581 annotations, CUDA FP16):**
+  - **4/250 strict hits (1.6%; Wilson 95% CI 0.62–4.04%)**, **8/250 within 15 px (3.2%)**, small-icon recall **0/38 (0.0%)**, median center L2 **642.12 px**.
+  - Latency: P50 **1,787.0 ms**, P95 **1,893.3 ms**, P99 **1,945.5 ms**, peak CUDA VRAM **7,696.07 MB**, model load **92.99 s**.
+  - Report: `runs/kaggle_gate1_gate3_kernel/v19_output/cloud_gpu_results/phase1_screenspot_pro_cuda_summary.json`.
+- **Stage-2 held-out Windows Gate 3 task (`overfit_check.py`, Task 5):**
+  - Failed closed as designed (`RuntimeError: Fail-closed Gate 3: No valid LeRobot v3 episodes found`) on the 7 archived held-out Windows episodes (`demo_17, 18, 22, 38, 56, 57, 59`). Under the hardened `<5.0 ms` Golden sync rule in `docs/PHASE2_DATA_QUALITY.md`, 0/40 archived episodes in `avcs-windows-clean-demos` pass `<5 ms` P95 sync (the 7 validation episodes measure `9.99–19.70 ms` P95 sync, passing `<=25 ms` operational freshness only). Gate 3 held-out re-certification requires Golden `<5 ms` Windows validation episodes (e.g. captured via `avcs.data.native_recorder` with WGC sync `<5 ms`).
+- **Auxiliary Task 1 & 2 diagnostics (v19):** LeRobot v3 synthetic 1080p loader measured `30.98` decoded frames/s (`clears_120fps_target: false`); lightweight `PureRGBVLAPolicy` profiler (`1080x1920`, rolling history `16`, not 3B VLA) measured warm P50 `34.796 ms`, P95 `36.563 ms`, `0.0 MB` CUDA growth after step 16, and TRT parity max diff `0.0` (`live_trt_ready: false`).

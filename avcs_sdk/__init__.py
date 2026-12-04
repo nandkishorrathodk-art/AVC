@@ -1,4 +1,4 @@
-from .adapters import RepositoryAVCSBackend
+from .adapters import RepositoryAVCSBackend, VLAExecutionBackend
 from .backend import AVCSBackend
 from .client import AVCSClient
 from .errors import (
@@ -34,7 +34,7 @@ __all__ = [
     "DuplicateActionIdError", "ObservationNotKnownError", "StaleTargetError",
     "ActionClass", "ActionKind", "ActionRequest", "ActionResult", "ActionStatus",
     "BoundingBox", "NormalizedPoint", "Observation", "RiskLevel", "Target",
-    "TargetProvenance", "VerificationEvidence", "RepositoryAVCSBackend",
+    "TargetProvenance", "VerificationEvidence", "RepositoryAVCSBackend", "VLAExecutionBackend",
     "EyeStream", "EyeObservation", "FoveaReader", "FovealElement",
     "LiveNarrator", "LiveCommentary", "HandMotor", "RippleResult",
     "SceneCategory", "StabilityState", "RecommendedAction", "AffordanceKind",

@@ -10,7 +10,12 @@ Runs inside Kaggle Tesla T4 (CUDA, internet enabled):
 """
 from __future__ import annotations
 
+import argparse
+import base64
 import dataclasses
+import gc
+import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -39,6 +44,149 @@ def run_live(cmd: List[str], log_path: str, env: Dict[str, str]) -> int:
         return proc.wait()
 
 
+def _resolve_github_token() -> Optional[str]:
+    """Read GITHUB_TOKEN from Kaggle UserSecretsClient or process environment."""
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+        secret = UserSecretsClient().get_secret("GITHUB_TOKEN")
+        if isinstance(secret, str) and secret.strip():
+            return secret.strip()
+    except Exception:
+        pass
+    env_tok = os.environ.get("GITHUB_TOKEN", "").strip()
+    return env_tok or None
+
+
+def _git_clone_with_retry(
+    url: str,
+    destination: str,
+    *,
+    branch: Optional[str] = None,
+    token: Optional[str] = None,
+) -> None:
+    """Retry transient Kaggle worker GitHub failures without interactive auth prompts."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    command = ["git"]
+    if token and "github.com" in url:
+        basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        command.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+    command.extend(["clone", "--depth", "1"])
+    if branch:
+        command.extend(["-b", branch])
+    command.extend([url, destination])
+    for attempt in range(1, 4):
+        if os.path.exists(destination):
+            shutil.rmtree(destination, ignore_errors=True)
+        try:
+            subprocess.run(command, check=True, env=env)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == 3:
+                raise
+            delay = 5 * attempt
+            print(
+                f"[network-retry] Git clone failed (attempt {attempt}/3); "
+                f"retrying in {delay}s.",
+                flush=True,
+            )
+            time.sleep(delay)
+
+
+def _prepare_source_repo(dataset_root: Path, work_root: Path) -> Path:
+    """Resolve either Kaggle's pre-extracted dataset layout or a raw source ZIP."""
+    extracted = dataset_root / "avcs_eval_source"
+    archive = dataset_root / "avcs_eval_source.zip"
+    if (extracted / "avcs" / "models" / "gui_actor_singlepass.py").is_file():
+        repo = extracted
+    elif archive.is_file():
+        import zipfile
+
+        work_root.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive) as bundle:
+            bad_member = bundle.testzip()
+            if bad_member is not None:
+                raise RuntimeError(f"Corrupt AVCS source bundle member: {bad_member}")
+            bundle.extractall(work_root)
+        repo = work_root
+    else:
+        raise FileNotFoundError(
+            "AVCS evaluation source dataset contains neither the extracted "
+            f"`avcs_eval_source/` tree nor `avcs_eval_source.zip`: {dataset_root}"
+        )
+
+    required = (
+        repo / "avcs" / "models" / "gui_actor_singlepass.py",
+        repo / "avcs" / "eval" / "screenspot_pro.py",
+        repo / "kaggle" / "train_vla_gui_actor.py",
+    )
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"AVCS source bundle is incomplete: {missing}")
+    return repo
+
+
+def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the inference model with the recorded Stage 2 module topology."""
+    if payload.get("model_backend") != "gui_actor_3b":
+        raise ValueError("Checkpoint is not a GUI-Actor-3B AVCS training checkpoint")
+    lora = payload.get("lora_config") or {}
+    if not isinstance(lora, dict):
+        raise ValueError("Checkpoint lora_config must be a mapping")
+    return {
+        "lora_layers": int(lora.get("lora_layers", 0)),
+        "lora_r": int(lora.get("r", 16)),
+        "enable_rolling_kv": bool(payload.get("rolling_kv_enabled", False)),
+        "enable_flow_drag": bool(payload.get("flow_drag_trained", False)),
+        # Pruning remains fail-closed until it has trained weights.
+        "enable_token_pruning": False,
+        "train_token_pruner": False,
+    }
+
+
+def _load_checkpoint_into_model(repo: str, model: Any, checkpoint_path: Path) -> Dict[str, Any]:
+    """Load the repo's checkpoint helper by file path, avoiding Kaggle package shadowing."""
+    loader_path = Path(repo) / "kaggle" / "train_vla_gui_actor.py"
+    if not loader_path.is_file():
+        raise FileNotFoundError(f"Repository checkpoint loader is missing: {loader_path}")
+    spec = importlib.util.spec_from_file_location(
+        "avcs_repo_train_vla_gui_actor_checkpoint_loader", loader_path
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load checkpoint helper from {loader_path}")
+    module = importlib.util.module_from_spec(spec)
+    # Some decorators and type helpers expect their executing module in sys.modules.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    loader = getattr(module, "load_checkpoint_into_model", None)
+    if not callable(loader):
+        raise ImportError(f"Checkpoint loader function is missing in {loader_path}")
+    return loader(model, checkpoint_path)
+
+
+def _assert_trainable_pointer_restored(
+    payload: Dict[str, Any], checkpoint_state: Dict[str, Any], model_state_keys: List[str]
+) -> None:
+    """Reject a nominally trainable pointer checkpoint if any pointer tensors are absent."""
+    if bool(payload.get("pointer_frozen", True)):
+        return
+    expected = {
+        key for key in model_state_keys if key.startswith("backbone.multi_patch_pointer_head.")
+    }
+    normalized_checkpoint_keys = {
+        key[len("module."):] if key.startswith("module.") else key
+        for key in checkpoint_state
+    }
+    restored = expected.intersection(normalized_checkpoint_keys)
+    if not expected or restored != expected:
+        missing = sorted(expected - restored)
+        raise RuntimeError(
+            "Checkpoint says its pointer was trainable, but the complete "
+            f"GUI-Actor pointer head was not restored (missing={missing[:8]})"
+        )
+
+
 def evaluate_screenspot_pro_cuda(
     *,
     repo: str,
@@ -46,6 +194,7 @@ def evaluate_screenspot_pro_cuda(
     max_samples: int,
     max_pixels: int,
     out_dir: Path,
+    checkpoint_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     sys.path.insert(0, repo)
     import numpy as np
@@ -56,7 +205,8 @@ def evaluate_screenspot_pro_cuda(
     from avcs.eval.showdown import bootstrap_confidence_interval, wilson_score_interval
     from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
 
-    ss_dir = Path("/kaggle/working/data_screenspot_pro")
+    ss_dir = Path("/tmp/data_screenspot_pro")
+    ss_dir.mkdir(parents=True, exist_ok=True)
     print(f"\n[ScreenSpot-Pro] Downloading Voxel51/ScreenSpot-Pro -> {ss_dir} ...", flush=True)
     snapshot_download(
         repo_id="Voxel51/ScreenSpot-Pro",
@@ -96,13 +246,45 @@ def evaluate_screenspot_pro_cuda(
     if not valid_img_samples:
         raise RuntimeError("No ScreenSpot-Pro RGB images found after snapshot_download!")
 
+    checkpoint_payload: Optional[Dict[str, Any]] = None
+    checkpoint_state: Optional[Dict[str, Any]] = None
+    checkpoint_sha256: Optional[str] = None
+    model_kwargs: Dict[str, Any] = {}
+    if checkpoint_path is not None:
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Requested AVCS checkpoint is missing: {checkpoint_path}")
+        checkpoint_sha256 = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+        loaded = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(loaded, dict):
+            raise ValueError("AVCS checkpoint payload must be a mapping")
+        checkpoint_payload = loaded
+        checkpoint_state = loaded.get("model_state_dict")
+        if not isinstance(checkpoint_state, dict) or not checkpoint_state:
+            raise ValueError("AVCS checkpoint has no non-empty model_state_dict")
+        model_kwargs = _checkpoint_model_kwargs(loaded)
+
     t_load0 = time.perf_counter()
     model = MSGUIActorSinglePassVLA(
         model_name=model_id,
         max_pixels=max_pixels,
         backbone_dtype="float16",
         dry_run=False,
+        **model_kwargs,
     )
+    checkpoint_load: Optional[Dict[str, Any]] = None
+    if checkpoint_path is not None:
+        checkpoint_load = _load_checkpoint_into_model(repo, model, checkpoint_path)
+        if checkpoint_load["unexpected"]:
+            raise RuntimeError(
+                f"AVCS checkpoint contains unexpected model keys: {checkpoint_load['unexpected'][:8]}"
+            )
+        if not checkpoint_load["loaded_tensors"]:
+            raise RuntimeError("AVCS checkpoint loader restored zero tensors")
+        _assert_trainable_pointer_restored(
+            checkpoint_payload,
+            checkpoint_state,
+            list(model.state_dict().keys()),
+        )
     if torch.cuda.is_available():
         model = model.to("cuda")
     model.eval()
@@ -193,8 +375,18 @@ def evaluate_screenspot_pro_cuda(
     report = {
         "benchmark": "screenspot-pro",
         "dataset_source": "Voxel51/ScreenSpot-Pro",
-        "evaluation_mode": "cuda_zero_shot_single_pass",
+        "evaluation_mode": (
+            "cuda_finetuned_checkpoint_single_pass"
+            if checkpoint_path is not None
+            else "cuda_zero_shot_single_pass"
+        ),
         "model": model_id,
+        "checkpoint": str(checkpoint_path) if checkpoint_path else None,
+        "checkpoint_sha256": checkpoint_sha256,
+        "checkpoint_epoch": int(checkpoint_payload.get("epoch", 0)) if checkpoint_payload else None,
+        "checkpoint_loaded_tensors": int(checkpoint_load["loaded_tensors"]) if checkpoint_load else 0,
+        "checkpoint_pointer_frozen": bool(checkpoint_payload.get("pointer_frozen", True)) if checkpoint_payload else None,
+        "token_pruning_enabled": False,
         "hardware": torch.cuda.get_device_name(0),
         "precision": "fp16",
         "max_pixels": max_pixels,
@@ -225,6 +417,10 @@ def evaluate_screenspot_pro_cuda(
     (out_dir / "phase1_screenspot_pro_cuda_summary.json").write_text(
         json.dumps(summary_only, indent=2), encoding="utf-8"
     )
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return summary_only
 
 
@@ -260,24 +456,31 @@ def main() -> None:
         check=True,
     )
 
-    repo = "/tmp/AVCS-v1"
-    if not os.path.exists(repo):
-        subprocess.run(
-            ["git", "clone", "-b", "forge-bounded-agency", "https://github.com/nandkishorrathodk-art/AVCS-v1.git", repo],
-            check=True,
+    source_dataset_root = Path("/kaggle/input/avcs-eval-source-bundle")
+    if source_dataset_root.exists():
+        repo = str(_prepare_source_repo(
+            source_dataset_root,
+            Path("/kaggle/working/avcs_eval_source"),
+        ))
+        print(f"[source-bundle] Using AVCS source tree at {repo}.", flush=True)
+    else:
+        gh_token = _resolve_github_token()
+        repo = "/tmp/AVCS-v1"
+        _git_clone_with_retry(
+            "https://github.com/nandkishorrathodk-art/AVCS-v1.git",
+            repo,
+            branch="forge-bounded-agency",
+            token=gh_token,
         )
+        print("[git] Using AVCS source tree cloned from GitHub.", flush=True)
     os.chdir(repo)
-    subprocess.run(["git", "fetch", "origin", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "checkout", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "pull", "origin", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
 
     if not os.path.isfile("/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"):
         if os.path.exists("/tmp/GUI-Actor"):
             shutil.rmtree("/tmp/GUI-Actor", ignore_errors=True)
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", "/tmp/GUI-Actor"],
-            check=True,
+        _git_clone_with_retry(
+            "https://github.com/microsoft/GUI-Actor.git",
+            "/tmp/GUI-Actor",
         )
 
     out_dir = Path("/kaggle/working/cloud_gpu_results")
@@ -319,28 +522,158 @@ def main() -> None:
     )
     print(f"[Task 2] CUDA Profiler exit={rc2}, TRT Parity exit={rc3}", flush=True)
 
-    # 3. Phase 1 ScreenSpot-Pro real dataset evaluation on CUDA FP16
-    ss_summary = evaluate_screenspot_pro_cuda(
-        repo=repo,
-        model_id="microsoft/GUI-Actor-3B-Qwen2.5-VL",
-        max_samples=250,
-        max_pixels=1003520,
-        out_dir=out_dir,
+    checkpoint_path = Path(
+        "/kaggle/input/avcs-step4-windows-stage2-checkpoint/gui_actor_step6_2_best.pt"
     )
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(
+            "Required trained AVCS checkpoint dataset is not attached: "
+            f"{checkpoint_path}"
+        )
+
+    # Pre-validate held-out Windows demo dataset mount BEFORE running long GPU evals.
+    import torch
+
+    step4_runner_path = Path(repo) / "kaggle" / "run_step4_windows_stage2.py"
+    step4_spec = importlib.util.spec_from_file_location(
+        "avcs_step4_windows_validation_helpers", step4_runner_path
+    )
+    if step4_spec is None or step4_spec.loader is None:
+        raise ImportError(f"Could not load Windows validation helpers from {step4_runner_path}")
+    step4_helpers = importlib.util.module_from_spec(step4_spec)
+    sys.modules[step4_spec.name] = step4_helpers
+    step4_spec.loader.exec_module(step4_helpers)
+
+    demo_dirs = step4_helpers.find_verified_demo_dirs()
+    checkpoint_metadata = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    validation_dirs = step4_helpers.select_validation_demo_dirs(demo_dirs, checkpoint_metadata)
+    del checkpoint_metadata
+    print(f"[preflight] Verified {len(validation_dirs)} held-out Windows validation episodes.", flush=True)
+
+    # 3. Phase 1 ScreenSpot-Pro real dataset evaluation in an isolated subprocess
+    # so the CUDA driver reclaims 100% of the ~8.6 GiB VRAM before Showdown starts.
+    ss_summary_path = out_dir / "phase1_screenspot_pro_cuda_summary.json"
+    rc_screenspot = run_live(
+        [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            "--screenspot-only",
+            "--repo",
+            repo,
+            "--checkpoint",
+            str(checkpoint_path),
+            "--out-dir",
+            str(out_dir),
+            "--max-samples",
+            "250",
+            "--max-pixels",
+            "1003520",
+        ],
+        "/kaggle/working/phase1_screenspot_pro.log",
+        env,
+    )
+    if rc_screenspot != 0 or not ss_summary_path.is_file():
+        raise RuntimeError(f"ScreenSpot-Pro CUDA evaluation failed with exit code {rc_screenspot}")
+    ss_summary = json.loads(ss_summary_path.read_text(encoding="utf-8"))
     print("SCREENSPOT-PRO-SUMMARY:", json.dumps(ss_summary, indent=2), flush=True)
 
-    # Copy summaries directly to /kaggle/working and bundle zip
-    for jf in out_dir.glob("*.json"):
-        shutil.copy2(jf, Path("/kaggle/working") / jf.name)
+    # 4. Full held-out Showdown evaluation with the checkpoint's exact LoRA,
+    # RollingKV, pointer, and drag topology (the evaluator refuses key mismatch).
+    showdown_out = out_dir / "phase1_showdown_step4_cuda.json"
+    showdown_cache = Path("/tmp/data_showdown_clicks_dev")
+    showdown_cache.mkdir(parents=True, exist_ok=True)
+    try:
+        rc_showdown = run_live(
+            [
+                sys.executable,
+                "-u",
+                "kaggle/eval_gui_actor_showdown.py",
+                "--model-name",
+                "microsoft/GUI-Actor-3B-Qwen2.5-VL",
+                "--checkpoint",
+                str(checkpoint_path),
+                "--cache-dir",
+                str(showdown_cache),
+                "--max-pixels",
+                "1003520",
+                "--limit",
+                "557",
+                "--output",
+                str(showdown_out),
+            ],
+            "/kaggle/working/phase1_showdown.log",
+            env,
+        )
+        if rc_showdown != 0:
+            raise RuntimeError(f"Checkpoint-matched Showdown evaluation failed with exit code {rc_showdown}")
 
-    zip_path = Path("/kaggle/working/avcs_cloud_gpu_results.zip")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in out_dir.glob("*.json"):
-            zf.write(f, arcname=f"cloud_gpu_results/{f.name}")
-        for lf in Path("/kaggle/working").glob("*.log"):
-            zf.write(lf, arcname=f"logs/{lf.name}")
-    print(f"Cloud GPU bundle complete: {zip_path}", flush=True)
+        # 5. Re-evaluate the checkpoint on its declared, episode-disjoint Windows
+        # validation set. This is evaluation only; no optimizer or training path runs.
+        windows_out = out_dir / "phase3_gate3_windows_checkpoint.json"
+        rc_windows = run_live(
+            [
+                sys.executable,
+                "-u",
+                "-m",
+                "avcs.train.overfit_check",
+                "--model-backend",
+                "gui_actor_3b",
+                "--checkpoint",
+                str(checkpoint_path),
+                "--dataset-paths",
+                *validation_dirs,
+                "--max-samples",
+                "200",
+                "--steps",
+                "0",
+                "--micro-batch-size",
+                "1",
+                "--output",
+                str(windows_out),
+            ],
+            "/kaggle/working/phase3_gate3_windows.log",
+            env,
+        )
+        if rc_windows != 0:
+            raise RuntimeError(f"Checkpoint-matched Windows Gate 3 evaluation failed with exit code {rc_windows}")
+    finally:
+        # Always copy completed summaries and bundle zip even if a fail-closed gate aborts later.
+        for jf in out_dir.glob("*.json"):
+            shutil.copy2(jf, Path("/kaggle/working") / jf.name)
+
+        zip_path = Path("/kaggle/working/avcs_cloud_gpu_results.zip")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in out_dir.glob("*.json"):
+                zf.write(f, arcname=f"cloud_gpu_results/{f.name}")
+            for lf in Path("/kaggle/working").glob("*.log"):
+                zf.write(lf, arcname=f"logs/{lf.name}")
+        print(f"Cloud GPU bundle complete: {zip_path}", flush=True)
+
+
+def _cli_main() -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--screenspot-only", action="store_true")
+    parser.add_argument("--repo", type=str, default="/tmp/AVCS-v1")
+    parser.add_argument("--checkpoint", type=str, default="")
+    parser.add_argument("--out-dir", type=str, default="/kaggle/working/cloud_gpu_results")
+    parser.add_argument("--max-samples", type=int, default=250)
+    parser.add_argument("--max-pixels", type=int, default=1003520)
+    args, _ = parser.parse_known_args()
+    if args.screenspot_only:
+        out_path = Path(args.out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        evaluate_screenspot_pro_cuda(
+            repo=args.repo,
+            model_id="microsoft/GUI-Actor-3B-Qwen2.5-VL",
+            max_samples=int(args.max_samples),
+            max_pixels=int(args.max_pixels),
+            out_dir=out_path,
+            checkpoint_path=Path(args.checkpoint) if args.checkpoint else None,
+        )
+        return
+    main()
 
 
 if __name__ == "__main__":
-    main()
+    _cli_main()

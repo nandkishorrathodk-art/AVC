@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avcs-client-sdk"
+version = "0.3.0"
+description = "Standalone Pure-RGB Thin-Client SDK for the AVCS Local/Remote VLA Server (zero PyTorch/model-weight dependencies)."
+readme = "README.md"
+authors = [
+    { name = "Parth Labs", email = "contact@parthlabs.in" },
+]
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.22.0",
+    "Pillow>=9.0.0",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "mss>=9.0.0",
+]
+dev = [
+    "pytest>=7.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/nandkishorrathodk-art/AVCS-v1"
+Repository = "https://github.com/nandkishorrathodk-art/AVCS-v1.git"
+Issues = "https://github.com/nandkishorrathodk-art/AVCS-v1/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["avcs_client*"]
+
+[tool.setuptools.package-data]
+avcs_client = ["py.typed"]

@@ -48,6 +48,24 @@ class InvalidSequenceCapture(SequenceCapture):
         return np.zeros((4, 4, 3), dtype=np.uint8), 0, None
 
 
+class RawSequenceCapture(SequenceCapture):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rgb_calls = 0
+        self.raw_calls = 0
+
+    def grab_with_timestamp(self, timeout_s: float = 0.0):
+        self.rgb_calls += 1
+        return super().grab_with_timestamp(timeout_s)
+
+    def grab_raw_with_timestamp(self, timeout_s: float = 0.0, *, last_seq: int = -1):
+        del last_seq
+        self.raw_calls += 1
+        self.timeouts.append(timeout_s)
+        self.sequence += 1
+        return np.zeros((4, 4, 4), dtype=np.uint8), self.sequence, self.sequence, "bgra"
+
+
 def test_sequence_backend_reports_verified_frames_cpu_and_no_event_sync(tmp_path):
     capture = SequenceCapture()
     result = native_recorder.run_capture_only_benchmark(
@@ -65,6 +83,19 @@ def test_sequence_backend_reports_verified_frames_cpu_and_no_event_sync(tmp_path
     assert result["user_input_sent"] is False
     assert capture.closed
     assert list(tmp_path.iterdir()) == []
+
+
+def test_capture_only_benchmark_uses_raw_sequence_path_when_available():
+    capture = RawSequenceCapture()
+    result = native_recorder.run_capture_only_benchmark(
+        duration_s=0.1, target_fps=50, capture_adapter=capture, backend_name="wgc",
+    )
+
+    assert capture.raw_calls == result["capture_samples"] + 1  # includes warm-up
+    assert capture.rgb_calls == 0
+    assert result["fresh_frame_count"] == result["capture_samples"]
+    assert result["dataset_written"] is False
+    assert result["user_input_sent"] is False
 
 
 def test_repeated_sequence_is_not_counted_as_fresh_frame():
