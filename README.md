@@ -68,25 +68,63 @@ Detailed audit logs: [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md),
 
 ## 4. Repository Layout
 
+The repository contains the active VLA, earlier AVCS/Forge prototypes, and
+supporting evaluation, data, and release projects. This overview names the
+actual top-level locations; it is intentionally not a file-by-file inventory.
+
 ```text
 AVCS-v1/
-├── avcs/
-│   ├── ace/                # Desktop autopilot loop (python -m avcs.ace.run)
-│   ├── control/            # Fail-closed CapabilityKernel, controller, servoing, verifier
-│   ├── data/               # Windows WGC recorder, LeRobot v3 dataset/loader, provenance gate
-│   ├── eval/               # Phase 1 Gate, Showdown, ScreenSpot-Pro, OSWorld Pure-RGB runner
-│   ├── models/             # MSGUIActorSinglePassVLA, PureRGBVLAPolicy, ParallelActionHeads, Stage-2 wiring
-│   ├── runtime/            # OpenVINO VLA engine, server/client, stress profiler, deployment specs
-│   ├── train/              # SFT/VLA training, overfit check, TRT export/parity validation
-│   ├── cortex/, system1/, streaming_v2/, voice/, gui/   # Legacy/supporting modules
-├── avcs_sdk/               # In-repo SDK runtime, CapabilityKernel-gated VLA backend & Windows HandMotor
-├── benchmarks/             # Reproducible grounder, loader, soak, and Phase 1–3 benchmark scripts
-├── configs/                # model_pure_rgb_vla.yaml, phase1_eval.yaml, DATA_PROVENANCE.yaml
-├── docs/                   # Phase 1–3 status & audit reports
-├── kaggle/                 # Cloud GPU evaluation & training kernels (e.g. run_gate1_gate3_cloud_gpu.py)
-├── sdk/                    # Standalone IP-isolated thin-client package (`avcs-client-sdk`, zero torch/avcs deps)
-└── tests/                  # Automated unit, contract, and harness suites
+├── README.md, AGENTS.md, ARCHITECTURE*.md # Project overview, agent rules, architecture history
+├── pyproject.toml, setup.py, uv.lock       # Build metadata/lockfile; root also has repo metadata
+├── DATA_PROVENANCE.yaml                    # Root manifest consumed by Kaggle Stage 3 ingestion
+├── run_ace.bat, run_ace.ps1                # Windows launch helpers
+├── avcs/                   # Main AVCS Python package
+│   ├── models/             # MSGUIActorSinglePassVLA, GUI-Actor pointer, action heads, Stage 2 wiring
+│   ├── runtime/            # VLA engine/client/server, capture adapters, session state, profiler
+│   ├── control/            # Capability kernel, controller, motor/verifier interfaces
+│   ├── data/               # Native recorder, LeRobot v3, provenance and dataset preparation
+│   ├── eval/               # Phase 1, Showdown, ScreenSpot-Pro and OSWorld evaluation
+│   ├── train/              # VLA training, overfit diagnostics and TensorRT export tooling
+│   └── ace/, cortex/, system1/, streaming_v1/, streaming_v2/, voice/, gui/, ... # Other/legacy modules
+├── avcs_sdk/               # Packaged in-repo SDK and live-agent adapters
+├── sdk/                    # Separate `avcs-client-sdk` thin-client package
+├── forge/                  # Separate agent, control, language-model and vision prototype
+├── avc/                    # Standalone AVC package and its setup entry point
+├── packages/avc/           # Packaged AVC source distribution
+├── benchmarks/             # Evaluation and performance benchmark programs
+│   └── results/             # Benchmark reports and historical artifacts
+├── tests/                  # Unit, integration, contract and runner tests
+├── datasets/, data/         # Dataset assets and supporting visual data
+├── runs/weights/            # Checkpoint and model artifacts (some artifacts are tracked)
+├── release/                 # Versioned release packages and manifests
+├── kaggle/                  # Kaggle training, export and evaluation entry points
+│   └── train_objectness_standalone.py # Generated standalone objectness runner
+├── configs/, config/        # Model/data/evaluation settings and release-gate configuration
+├── docs/                    # Architecture, model guide, roadmap-gate evidence and deployment notes
+├── adapters/, examples/     # Integration adapters and usage examples
+├── avcs_m7_validation/, avcs_pilot/, avcs_suite_a/ # Separate validation/pilot packages
+├── dashboard/, orchestration/, notebooks/, tools/ # Supporting applications and utilities
+└── scripts/
+    ├── avc/                 # Locked AVC distribution builder
+    └── legacy/              # Compatibility launchers for retired prototypes
 ```
+
+`avcs/` is the active VLA package; `avcs_sdk/` and `sdk/` are different
+packages with different responsibilities. `forge/`, `avc/`, the validation
+packages, and older AVCS modules are separate prototypes or supporting code,
+not additional brains in the active VLA path. `runs/` is not wholly ignored:
+some model artifacts are tracked, while generated run outputs are generally
+kept out of version control. See [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md)
+and [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md) for active-model
+details and measured serving status.
+
+`scripts/avc/build_locked_avc.py` builds the locked AVC distribution;
+`scripts/legacy/demo_system2_avcs.py` preserves the old demo launcher. The root
+`DATA_PROVENANCE.yaml` is the source-schema manifest consumed by the
+Kaggle Stage 3 ingestion path; `configs/DATA_PROVENANCE.yaml` is the separate
+dataset-policy manifest used by the in-repo provenance gate. They have
+different schemas and must not be copied over one another. Root-level files
+are limited to project metadata, launch helpers, and manifests.
 
 ---
 

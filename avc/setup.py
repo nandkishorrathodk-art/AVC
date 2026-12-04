@@ -1,5 +1,8 @@
-"""Standalone Distribution Setup for the 'avc' (Artificial Visual Cortex) package."""
+"""Legacy setuptools entry point for the root ``avc`` package."""
+from pathlib import Path
 from setuptools import find_packages, setup
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 setup(
     name="avc",
@@ -37,7 +40,8 @@ print("Hotspots:", state.action_hotspots)
     author="Parth Labs",
     author_email="contact@parthlabs.in",
     url="https://github.com/Parth-labs-in/AVCS",
-    packages=find_packages(include=["avc*"]),
+    packages=find_packages(where=str(REPO_ROOT), include=["avc", "avc.*"]),
+    package_dir={"": str(REPO_ROOT)},
     package_data={"avc": ["py.typed", "weights/*.pt"]},
     include_package_data=True,
     python_requires=">=3.9",

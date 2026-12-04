@@ -16,7 +16,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = ROOT_DIR / "packages" / "avc"
 sys.path.insert(0, str(PACKAGE_DIR))
 

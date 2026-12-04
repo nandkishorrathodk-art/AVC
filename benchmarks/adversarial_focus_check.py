@@ -9,6 +9,7 @@ Tests:
 import math
 import sys
 import time
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -401,7 +402,9 @@ def main():
         "test4_typing_gating": r4,
     }
 
-    with open("adversarial_focus_report.json", "w") as f:
+    report_path = Path("benchmarks/results/adversarial_focus_report.json")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    with report_path.open("w", encoding="utf-8") as f:
         json.dump(full_report, f, indent=2)
 
     print("\n=== SUMMARY RESULTS ===")

@@ -1,14 +1,14 @@
 """Self-Contained Kaggle GPU Training Script for AVCS UI Objectness Model.
 
 Run on Kaggle GPU:
-  python kaggle_train_objectness.py --epochs 25 --batch-size 32 --device cuda
+  python kaggle/train_objectness_standalone.py --epochs 25 --batch-size 32 --device cuda
 """
 import argparse
 import sys
 from pathlib import Path
 
 # Add project root to path
-repo_root = Path(__file__).resolve().parent
+repo_root = Path(__file__).resolve().parents[1]
 if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 

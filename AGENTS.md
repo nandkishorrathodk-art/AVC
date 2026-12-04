@@ -57,8 +57,9 @@ platform-managed key, so it is live without any setup in a managed runtime. With
 no key anywhere it degrades to the offline `RuleBrain` and says so
 (`brain=rule_fallback`).
 
-`runs/` is gitignored and holds checkpoints. `PYTHONPATH` must point at the
-repo root when running scripts from outside it.
+`runs/weights/` contains some tracked model/checkpoint artifacts; most generated
+run outputs are ignored. Check `git status` before handling artifacts.
+`PYTHONPATH` must point at the repo root when running scripts from outside it.
 
 ## Measured facts (do not re-derive, but do re-verify if you change the code)
 
