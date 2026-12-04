@@ -13,5 +13,5 @@ do not remove them as part of this decision.
 the full desktop loop currently meets real-time latency. The `<350 ms` target is
 unmet by measured production 3B runs. Local inference requires model weights and
 a trained AVCS checkpoint that are not bundled in this repository. See
-[`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) for model, memory,
+[`docs/VLA_MODEL_GUIDE.md`](../VLA_MODEL_GUIDE.md) for model, memory,
 generation, and checkpoint scope.

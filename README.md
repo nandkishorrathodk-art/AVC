@@ -7,7 +7,7 @@
 **AVCS** (`avcs-sdk` v0.3.0) is a local-inference Pure-RGB desktop Vision-Language-Action (VLA) project. Its active GUI policy combines the Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone, a visual patch pointer, action heads, bounded summary memory, and an external fail-closed capability kernel. Inference does not depend on a cloud LLM; model weights and a trained checkpoint must be present locally for offline use.
 
 > [!IMPORTANT]
-> **Architecture decision (`ARCHITECTURE_DECISIONS.md`):** The active GUI-control path is one local, instruction-conditioned policy; it does not use a System 1 / System 2 split or a cloud planner. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
+> **Architecture decision ([`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md)):** The active GUI-control path is one local, instruction-conditioned policy; it does not use a System 1 / System 2 split or a cloud planner. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
 
 ### What the model actually does
 
@@ -21,7 +21,7 @@ The base model config has a nominal 128,000-position limit. That is not 128,000 
 
 ## 1. Locked Architecture Invariants
 
-Defined in [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md), [`AGENTS.md`](AGENTS.md), and [`configs/model_pure_rgb_vla.yaml`](configs/model_pure_rgb_vla.yaml):
+Defined in [`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md), [`AGENTS.md`](AGENTS.md), and [`configs/model_pure_rgb_vla.yaml`](configs/model_pure_rgb_vla.yaml):
 
 1. **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero Set-of-Marks (SoM) overlays, and zero Win32 window-title scraping during inference and control (`observation_type: screenshot`, `require_a11y_tree: false`, `use_dom: false`, `use_ocr: false`).
 2. **Single local action policy (350 ms target, not met):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) normally makes one Qwen forward call per observation, then uses the GUI-Actor patch-attention pointer and [`ParallelActionHeads`](avcs/models/vla_cortex.py) to predict among the 10 actions in `ACTION_VOCAB_10`. It bypasses autoregressive generation on this normal path. If flow drag is enabled, its expert runs five integration steps on every forward call to produce a 16-waypoint candidate, which the runtime uses only for predicted drag actions. Optional `type_text` generation is a separate constrained path. Its at-most-16-step `RollingKVMemory` is pooled summary memory, not transformer `past_key_values` reuse; Qwen runs with `use_cache=False` on each frame.
@@ -74,10 +74,10 @@ actual top-level locations; it is intentionally not a file-by-file inventory.
 
 ```text
 AVCS-v1/
-├── README.md, AGENTS.md, ARCHITECTURE*.md # Project overview, agent rules, architecture history
-├── pyproject.toml, setup.py, uv.lock       # Build metadata/lockfile; root also has repo metadata
-├── DATA_PROVENANCE.yaml                    # Root manifest consumed by Kaggle Stage 3 ingestion
-├── run_ace.bat, run_ace.ps1                # Windows launch helpers
+├── README.md, AGENTS.md, LICENSE.md         # Project overview, agent rules, license
+├── pyproject.toml, setup.py, uv.lock        # Build metadata and dependency lockfile
+├── DATA_PROVENANCE.yaml                     # Root manifest consumed by Kaggle Stage 3 ingestion
+├── run_ace.bat, run_ace.ps1                 # Windows launch helpers bound to the root .venv
 ├── avcs/                   # Main AVCS Python package
 │   ├── models/             # MSGUIActorSinglePassVLA, GUI-Actor pointer, action heads, Stage 2 wiring
 │   ├── runtime/            # VLA engine/client/server, capture adapters, session state, profiler
@@ -99,8 +99,12 @@ AVCS-v1/
 ├── release/                 # Versioned release packages and manifests
 ├── kaggle/                  # Kaggle training, export and evaluation entry points
 │   └── train_objectness_standalone.py # Generated standalone objectness runner
-├── configs/, config/        # Model/data/evaluation settings and release-gate configuration
-├── docs/                    # Architecture, model guide, roadmap-gate evidence and deployment notes
+├── configs/                 # Model, data, evaluation, pilot and release settings
+├── docs/
+│   ├── architecture/        # Current architecture decision and legacy architecture record
+│   ├── planning/            # Local ACE roadmap draft (gitignored)
+│   ├── CV_PROJECT_LAYOUT.md # Framework-neutral research-to-deployment layout guide
+│   └── ...                  # Model guide, gate evidence and deployment notes
 ├── adapters/, examples/     # Integration adapters and usage examples
 ├── avcs_m7_validation/, avcs_pilot/, avcs_suite_a/ # Separate validation/pilot packages
 ├── dashboard/, orchestration/, notebooks/, tools/ # Supporting applications and utilities
@@ -119,12 +123,16 @@ and [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md) for active-model
 details and measured serving status.
 
 `scripts/avc/build_locked_avc.py` builds the locked AVC distribution;
-`scripts/legacy/demo_system2_avcs.py` preserves the old demo launcher. The root
+`scripts/legacy/demo_system2_avcs.py` preserves the old demo launcher. All
+versioned application settings live in `configs/`; the former `config/`
+directory has been folded into it. The root
 `DATA_PROVENANCE.yaml` is the source-schema manifest consumed by the
 Kaggle Stage 3 ingestion path; `configs/DATA_PROVENANCE.yaml` is the separate
 dataset-policy manifest used by the in-repo provenance gate. They have
 different schemas and must not be copied over one another. Root-level files
-are limited to project metadata, launch helpers, and manifests.
+are limited to project metadata, repository instructions, launch helpers, and
+manifests. See [`docs/CV_PROJECT_LAYOUT.md`](docs/CV_PROJECT_LAYOUT.md) for a
+production-oriented structure for a new computer-vision model project.
 
 ---
 
@@ -195,7 +203,9 @@ Installed console entry points from `pyproject.toml` also include `avcs-vla`, `a
 ## 6. Key Documentation
 
 - [`AGENTS.md`](AGENTS.md) — Engineering rules, locked invariants, negative results, and verified measurements
-- [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md) — Locked Pure-RGB Single-Brain VLA decision
+- [`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md) — Locked Pure-RGB Single-Brain VLA decision
+- [`docs/architecture/legacy/ARCHITECTURE.md`](docs/architecture/legacy/ARCHITECTURE.md) — Historical architecture record
+- [`docs/CV_PROJECT_LAYOUT.md`](docs/CV_PROJECT_LAYOUT.md) — Suggested framework-neutral CV research, training and deployment layout
 - [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) — What the active VLA does, its generative components, memory/context, training, and limits
 - [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md) — Showdown-Clicks, ScreenSpot-Pro, and OSWorld status
 - [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md) — WGC recorder QA, Golden corpus count, and 1080p DataLoader benchmarks

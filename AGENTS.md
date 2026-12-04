@@ -685,7 +685,7 @@ Boundary rule: the active packaged VLA uses `LLMBridge` in-process with a local
 engine and no external cloud/API fallback. `vision_enabled` defaults to
 **False**; screen description uses local pixel summaries. Legacy voice/planner
 modules elsewhere in the repository are separate paths and are not part of the
-active VLA. See [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md) and
+active VLA. See [`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md) and
 [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
 
 Verified: `python3 -m avcs_sdk.run_live_agent --goal "..." --dry-run` now

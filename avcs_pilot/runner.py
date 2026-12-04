@@ -268,7 +268,7 @@ def load_scenarios(path: Path) -> list[PilotScenario]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the AVCS controlled Windows pilot harness")
-    parser.add_argument("--scenarios", type=Path, default=Path("config/pilot_scenarios.json"))
+    parser.add_argument("--scenarios", type=Path, default=Path("configs/pilot_scenarios.json"))
     parser.add_argument("--adapter", default=os.environ.get("AVCS_PILOT_ADAPTER", ""), help="module.path:factory that returns an adapter implementing async execute(PublicTask)")
     parser.add_argument("--runs-per-workflow", type=int, default=100)
     parser.add_argument("--seed", type=int, default=20261009)

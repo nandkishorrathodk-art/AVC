@@ -5,8 +5,8 @@
 > prototype, including its cloud Vision-Action Model and System 2 reasoning
 > components. It does **not** describe the active local, single-policy
 > `MSGUIActorSinglePassVLA` path. For the current model and measured limits, see
-> [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md), [`README.md`](README.md),
-> and [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md). Keep this file as
+> [`docs/VLA_MODEL_GUIDE.md`](../../VLA_MODEL_GUIDE.md), [`README.md`](../../../README.md),
+> and [`docs/VLA_LATENCY_GATE.md`](../../VLA_LATENCY_GATE.md). Keep this file as
 > historical reference; do not use its cloud or latency claims as current VLA
 > behavior.
 
@@ -14,7 +14,7 @@
 
 ## 1. System Module Architecture
 
-![AVCS-Biological Multimodal Neural Network Architecture](docs/assets/avcs_biological_multimodal_architecture.jpg)
+![AVCS-Biological Multimodal Neural Network Architecture](../../assets/avcs_biological_multimodal_architecture.jpg)
 
 ```mermaid
 graph TD
