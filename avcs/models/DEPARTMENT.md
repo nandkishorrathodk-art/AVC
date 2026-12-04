@@ -1,16 +1,19 @@
 # Department: Models (`avcs.models`)
 
 ## 1. Responsibilities & Boundaries
-- Neural network architectures and forward policies for real-time desktop agency.
-- Pure-RGB Vision-Language-Action (VLA) policy (`PureRGBVLAPolicy`, `VLACortexModel`).
-- ShowUI Token Pruner (`ShowUITokenPruner`) for visual compression preserving cursor and interactive buttons.
-- GUI Actor Patch Pointer (`GUIActorPatchPointer`) for coordinate prediction via cross-attention.
-- Parallel Action Heads (`ParallelActionHeads`) for discrete action classes and continuous arguments.
-- Flow Matching Drag Expert (`FlowMatchingDragExpert`) for continuous smooth dragging trajectories.
-- Bounded pooled visual-summary memory (legacy class name `RollingKVMemory`); this is not transformer KV-cache reuse. It averages retained summaries; prior action input is embedded separately.
-- Stage 3 DAgger Recovery Policy (`DAggerRecoveryPolicy`) for hunting loop and modal popup mitigation.
-- Multi-task loss functions (`AVCSPhase4MultiTaskLoss`).
-- Local VAM client and Fast Brain grounding engines (`LocalVAMClient`, `LocalVAMEngine`).
+- Hosts neural architectures for several distinct project prototypes; these are
+  not one interchangeable model family.
+- The active desktop VLA is `MSGUIActorSinglePassVLA` with the
+  `GUI-Actor-3B-Qwen2.5-VL` backbone, patch pointer, parallel action heads, and
+  optional pooled temporal summaries. See `docs/VLA_MODEL_GUIDE.md` for the
+  active-path scope and measured checkpoint limits.
+- `PureRGBVLAPolicy` / `VLACortexModel`, `ShowUITokenPruner`, DAgger modules,
+  and local VAM/grounding classes are separate supporting or experimental
+  paths; their metrics must not be attributed to the 3B checkpoint.
+- `RollingKVMemory` is a legacy name for bounded pooled visual summaries, not
+  transformer KV-cache reuse. The Qwen backbone currently recomputes each frame.
+- `FlowMatchingDragExpert` can produce a 16-waypoint candidate in five
+  integration steps when enabled; see the model guide for when runtime uses it.
 
 ## 2. Allowed Imports
 - Standard Library (`math`, `typing`, `dataclasses`, `time`).
@@ -23,6 +26,9 @@
 - NEVER import training pipelines (`avcs.train`) or live runners (`avcs.runtime.runner`).
 
 ## 4. Sub-Agent Contract
-- Exposes pure PyTorch `nn.Module` classes and forward callables.
-- Modules must compile cleanly with TorchScript / CUDA Graphs and evaluate within the P95 < 350ms latency budget.
-- Consumed by `avcs.train` during behavioral cloning / DAgger training and by `avcs.runtime` during inference.
+- Exposes model modules and forward callables with documented checkpoint and
+  preprocessing requirements.
+- The `<350 ms` P95 target is currently unmet by the production 3B path. Do not
+  claim compliance from a lightweight surrogate, compile check, or profiler.
+- Training and runtime paths must name the exact model family and checkpoint
+  being measured.

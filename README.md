@@ -4,10 +4,18 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE.md)
 [![Architecture: Pure-RGB Local VLA](https://img.shields.io/badge/architecture-Pure--RGB%20Local%20VLA-orange.svg)](#locked-architecture-invariants)
 
-**AVCS** (`avcs-sdk` v0.3.0) is a **100% self-contained, single-brain Pure-RGB local Vision-Language-Action (VLA)** desktop agent and safety-gated actuation runtime built on `Qwen2.5-VL-3B-Instruct`, `GUI-Actor` patch-attention grounding, parallel action heads, and a fail-closed `CapabilityKernel`.
+**AVCS** (`avcs-sdk` v0.3.0) is a local-inference Pure-RGB desktop Vision-Language-Action (VLA) project. Its active GUI policy combines the Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone, a visual patch pointer, action heads, bounded summary memory, and an external fail-closed capability kernel. Inference does not depend on a cloud LLM; model weights and a trained checkpoint must be present locally for offline use.
 
 > [!IMPORTANT]
-> **Architectural Shift (`ARCHITECTURE_DECISIONS.md`):** The legacy System 1 / System 2 cloud-split design (external `OpenAI` / `Anthropic` / `Gemini` planners) has been superseded and quarantined at runtime. AVCS targets a single sovereign, single-pass local VLA loop directly from raw desktop pixels, with zero DOM, accessibility-tree, OCR, or cloud LLM dependencies. Legacy subsystems (`avcs.streaming_v2`, `HumanEye`, `forge/`) remain isolated in the repository and should not be conflated with 3B VLA metrics.
+> **Architecture decision (`ARCHITECTURE_DECISIONS.md`):** The active GUI-control path is one local, instruction-conditioned policy; it does not use a System 1 / System 2 split or a cloud planner. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
+
+### What the model actually does
+
+For an ordinary control step, the Qwen/GUI-Actor backbone processes the current RGB frame and instruction in one forward call. A pointer head scores image patches and the action heads predict one of ten action types plus available parameters. This is a learned control policy, not a chat model: it does not produce a chain-of-thought, open-ended dialogue, or a general multi-step plan. It observes the result of an action on a later frame and may use a short pooled visual summary of prior steps.
+
+Qwen is generative as a pretrained base model, but the ordinary pointer/action path bypasses autoregressive text generation. The optional flow-matching module generates a candidate 16-point drag trajectory in five steps whenever enabled; the runtime uses that trajectory only when the predicted action is a drag. The built-in text burst is restricted to an explicit literal in the instruction, runs on CPU in the current PyTorch implementation, and is unavailable in the current OpenVINO export. It does not read text from the screen.
+
+The base model config has a nominal 128,000-position limit. That is not 128,000 tokens of retained desktop history: AVCS currently has no transformer `past_key_values` reuse (`use_cache=False`), and its optional history stores at most 16 pooled visual summaries. The `<350 ms` figure is a target, not current performance. See the [model guide](docs/VLA_MODEL_GUIDE.md) for the full architecture, limits, and measured results.
 
 ---
 
@@ -16,20 +24,24 @@
 Defined in [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md), [`AGENTS.md`](AGENTS.md), and [`configs/model_pure_rgb_vla.yaml`](configs/model_pure_rgb_vla.yaml):
 
 1. **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero Set-of-Marks (SoM) overlays, and zero Win32 window-title scraping during inference and control (`observation_type: screenshot`, `require_a11y_tree: false`, `use_dom: false`, `use_ocr: false`).
-2. **Single-Brain Single-Pass Local VLA (`< 350 ms` Target Loop):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) executes a direct forward pass through `Qwen2.5-VL-3B` + `PatchLocalOffsetHead` + [`ParallelActionHeads`](avcs/models/vla_cortex.py) (`10`-primitive `ACTION_VOCAB_10`) + `FlowMatchingDragExpert`, bypassing the 152k-vocab `lm_head` autoregressive `generate()` loop (`generate_calls = 0`). Its bounded 16-step temporal summary memory is exposed under the legacy class name `RollingKVMemory`; it is **not** transformer `past_key_values` reuse, and Qwen runs with `use_cache=False` on each frame.
-3. **Fail-Closed `CapabilityKernel`:** [`CapabilityKernel`](avcs/control/capability.py) blocks every mouse or keyboard actuation by default. Execution requires an explicit capability grant (`AVCSController(granted_ops=..., allowed_queries=...)`), a non-degenerate visual frame, a valid candidate coordinate, and a finite calibrated `peak_probability >= 0.75` — otherwise the agent falls back locally to `WAIT` / `STOP`.
+2. **Single local action policy (350 ms target, not met):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) normally makes one Qwen forward call per observation, then uses the GUI-Actor patch-attention pointer and [`ParallelActionHeads`](avcs/models/vla_cortex.py) to predict among the 10 actions in `ACTION_VOCAB_10`. It bypasses autoregressive generation on this normal path. If flow drag is enabled, its expert runs five integration steps on every forward call to produce a 16-waypoint candidate, which the runtime uses only for predicted drag actions. Optional `type_text` generation is a separate constrained path. Its at-most-16-step `RollingKVMemory` is pooled summary memory, not transformer `past_key_values` reuse; Qwen runs with `use_cache=False` on each frame.
+3. **Fail-Closed `CapabilityKernel`:** [`CapabilityKernel`](avcs/control/capability.py) blocks every mouse or keyboard actuation by default. Execution requires an explicit capability grant (`AVCSController(granted_ops=..., allowed_queries=...)`), a non-degenerate visual frame, a valid candidate coordinate, and a finite `peak_probability >= 0.75` under the configured threshold — otherwise the action is refused or the policy waits/stops.
 
 ---
 
-## 2. Single-Pass Runtime Dataflow
+## 2. Normal action path and conditional branches
 
 ```mermaid
 flowchart LR
     Capture["Desktop Capture<br/>(Windows WGC / mss / PureRGBOSWorldHTTPAdapter)"] --> Pre["Pure-RGB Preprocessor<br/>(max_pixels=501760, zero DOM/OCR)"]
     Pre --> Backbone["MSGUIActorSinglePassVLA<br/>(Qwen2.5-VL-3B + pooled temporal summaries <= 16 steps)"]
     Backbone --> Pointer["GUI-Actor Multi-Patch Pointer<br/>(+ PatchLocalOffsetHead)"]
-    Backbone --> Heads["ParallelActionHeads (ACTION_VOCAB_10)<br/>(+ FlowMatchingDragExpert)"]
+    Backbone --> Heads["ParallelActionHeads<br/>(10 action classes + parameters)"]
+    Heads --> Drag["FlowMatchingDragExpert<br/>(if enabled, computes 5-step candidate each tick;<br/>runtime uses it only for drag_start)"]
+    Heads -- "type_text only; optional" --> Text["Literal-only local text burst<br/>(not available in current OpenVINO export)"]
     Pointer & Heads --> Kernel{"CapabilityKernel (Fail-Closed)<br/>Grant + Allow-List + peak_probability >= 0.75"}
+    Drag --> Kernel
+    Text --> Kernel
     Kernel -- "Authorized" --> Motor["Physical Actuators<br/>(HandMotor Minimum-Jerk / XdotoolHand / Virtual)"]
     Kernel -- "Denied / Low Confidence" --> SafeStop["Local Safe Fallback<br/>(WAIT / STOP)"]
 ```
@@ -44,7 +56,7 @@ AVCS enforces a strict non-cheating measurement rule: synthetic diagnostics, lig
 |---|---|---|---|
 | **Gate 1 — Eval Harnesses** | Pure-RGB grounding & OS task completion | **NOT PASSED** (`gate1_passed: false`) | **Harness checks pass:** 10-primitive protocol roundtrip and mock lifecycle pass (`19` tests in eval + OSWorld adapter suites).<br>**Showdown-Clicks Dev (557 samples, OpenVINO Intel GPU, Step-4 8-epoch ckpt `857d3816...`):** `283/557` (`50.81%` strict, 95% CI `[46.66%, 54.94%]`) / `344/557` (`61.76%` @ 15 px); P50 `13,080.5 ms`, P95 `17,104.2 ms`.<br>**Showdown-Clicks Dev (557 samples, Kaggle Tesla T4 FP16 CUDA single-pass, Step-4 3-epoch ckpt `e75fcfb4...`):** `110/557` (`19.75%` strict, 95% CI `[16.65%, 23.26%]`) / `29.08%` @ 15 px; P50 `1,796.52 ms`, P90 `1,847.95 ms`. Both checkpoints miss `65.0%` strict accuracy and `350 ms` P95.<br>**ScreenSpot-Pro (250 images, Kaggle Tesla T4 FP16, `1,003,520` px):** zero-shot `GUI-Actor-3B` scored `8/250` (`3.2%` strict) / `14/250` (`5.6%` @ 15 px), P50 `1,795.5 ms`; 3-epoch Stage-2 ckpt `e75fcfb4...` (v19) scored `4/250` (`1.6%` strict) / `8/250` (`3.2%` @ 15 px), `small_icon_recall: 0.0%`, P50 `1,787.0 ms`, P95 `1,893.3 ms`.<br>**OSWorld-Verified:** [`PureRGBOSWorldHTTPAdapter`](avcs/eval/osworld_runner.py) and `PureRGBDesktopEnvAdapter` are implemented and offline-tested; live VM task runs pending. |
 | **Gate 2 — Data & Recording** | `<5 ms` Golden Sync, `<2%` CPU, 500-ep corpus, 120 FPS loader | **IN PROGRESS** (`gate2_passed: false`) | **Windows WGC Recorder (`ep_a55c3fb821`, 15 s live capture):** `pass_rate = 1.00`, `qa_p95_sync = 3.90 ms`, `atomic_p95_sync = 4.05 ms`, `cpu = 1.9348%` (`< 5 ms` & `< 2%` verified).<br>**Golden Verified Corpus (`runs/golden_corpus_verified`):** **`1 / 500`** passing human episodes (`499` remaining).<br>**LeRobot v3 1080p Loader:** `25.9 FPS` locally on CPU and `34.27 FPS` on Kaggle 4-CPU Linux host (below `120 FPS` target-GPU feed bar). |
-| **Gate 3 — `<350 ms` Serving & Memory** | Rolling KV stability & TensorRT/OpenVINO latency | **OPEN** (`gate3_passed: false`) | **Lightweight [`PureRGBVLAPolicy`](avcs/models/vla_cortex.py) stress profiler:** CPU (`224x320`) P95 `34.32 ms`; Kaggle Tesla T4 CUDA (`1080x1920`, rolling history bounded at `16`) P50 `37.219 ms`, P95 `41.500 ms`, `0.001 MB` CUDA VRAM growth after step 16; TRT/CUDA parity max diff `0.0 <= 1e-4` (`tensorrt` runtime not installed).<br>**Production 3B VLA latency:** OpenVINO Intel GPU warm P50 `13,352.6 ms` (`visual_graph: 10,232.6 ms`, `language_model_graph: 2,613.6 ms`, `pointer_action_decode: 287.2 ms`, `5.70 GiB` RSS); OpenVINO CPU P50 `56,652.8 ms` / P95 `76,240.1 ms` (`8.33 GiB` RSS). |
+| **Gate 3 — `<350 ms` Serving & Memory** | Pooled summary-state stability & serving latency | **OPEN** (`gate3_passed: false`) | **Lightweight [`PureRGBVLAPolicy`](avcs/models/vla_cortex.py) stress profiler:** CPU (`224x320`) P95 `34.32 ms`; Kaggle Tesla T4 CUDA (`1080x1920`, pooled history bounded at `16`) P50 `37.219 ms`, P95 `41.500 ms`, `0.001 MB` CUDA VRAM growth after step 16; TRT/CUDA parity max diff `0.0 <= 1e-4` (`tensorrt` runtime not installed). This is a surrogate, not the production VLA.<br>**Production 3B VLA latency:** OpenVINO Intel GPU warm P50 `13,352.6 ms` (`visual_graph: 10,232.6 ms`, `language_model_graph: 2,613.6 ms`, `pointer_action_decode: 287.2 ms`, `5.70 GiB` RSS); OpenVINO CPU P50 `56,652.8 ms` / P95 `76,240.1 ms` (`8.33 GiB` RSS). The active model does not reuse transformer KV cache. |
 | **Gate 4 — Provenance & Pretraining** | Commercial-safe data hygiene & multi-GPU training | **HYGIENE ENFORCED** | [`configs/DATA_PROVENANCE.yaml`](configs/DATA_PROVENANCE.yaml) + [`avcs/data/provenance.py`](avcs/data/provenance.py) allow commercial-safe training corpora (`OS-Atlas`, `ShowUI-desktop`, `AgentNet`, `FigmaTrace`, `proprietary-recorded-demos`), block restricted sources (`WebLINX`, `ScaleCUA-Data`), and hold out eval sets (`showdown-clicks-dev`, `screenspot-pro`, `osworld-verified`). Multi-GPU Stages 1–3 are gated behind Gates 1–3. |
 
 Detailed audit logs: [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md), [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md), [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md), and [`benchmarks/results/phase1_gate1_leaderboard.json`](benchmarks/results/phase1_gate1_leaderboard.json).
@@ -146,6 +158,7 @@ Installed console entry points from `pyproject.toml` also include `avcs-vla`, `a
 
 - [`AGENTS.md`](AGENTS.md) — Engineering rules, locked invariants, negative results, and verified measurements
 - [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md) — Locked Pure-RGB Single-Brain VLA decision
+- [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) — What the active VLA does, its generative components, memory/context, training, and limits
 - [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md) — Showdown-Clicks, ScreenSpot-Pro, and OSWorld status
 - [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md) — WGC recorder QA, Golden corpus count, and 1080p DataLoader benchmarks
 - [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md) — `<350 ms` OpenVINO / CUDA / TRT latency measurements

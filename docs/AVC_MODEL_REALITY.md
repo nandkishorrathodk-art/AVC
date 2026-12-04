@@ -1,5 +1,10 @@
 # AVC (Artificial Visual Cortex) — Technical Reality & Architecture Document
 
+> **Scope:** This is a historical audit of the legacy `StreamingVisualCortexV2`
+> subsystem, not the active GUI-control VLA. The active policy is
+> `MSGUIActorSinglePassVLA` and is documented in [`VLA_MODEL_GUIDE.md`](VLA_MODEL_GUIDE.md).
+> Metrics and capabilities here must not be attributed to the 3B VLA.
+
 > **Core Reality Fact:** AVC (`StreamingVisualCortexV2` / `avcs_v2.pt`) is a **real-time neuromorphic computer vision neural network**, not an autoregressive language model. It has **no text decoder, no tokenizer, and no language generation capabilities**. All English sentences previously observed in the console were deterministic Python `f-string` templates populated by numeric sensory telemetry and Win32 OS APIs.
 
 ---

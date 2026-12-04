@@ -1,10 +1,14 @@
 # Department: Data (`avcs.data`)
 
 ## 1. Responsibilities & Boundaries
-- Multi-modal dataset representations, dataloaders, and batch collators.
-- LeRobot v3.0 Canonical Parquet serialization/deserialization schemas.
-- Data hygiene engines: `TrajectoryCleaner` (jitter smoothing, idle frame collapse, action coalescing) and `QADoctor` (temporal leakage detection, clock skew auditing, frame index clamping).
-- Synthetic episode generation and Phase 4 multi-source mixture dataset builders.
+- Dataset representations, loaders, collators, and LeRobot v3 serialization.
+- Recorder QA and admission checks for frame/event synchronization, freshness,
+  provenance, and episode integrity. See `docs/PHASE2_DATA_QUALITY.md`.
+- Synthetic fixtures and multi-source builders are diagnostics or training
+  utilities; synthetic passes do not count as human Golden episodes.
+- Production training ingestion must fail closed when required real data or
+  held-out manifests are absent. Report source counts and fingerprint-check
+  scope; metadata filtering alone does not prove image-level isolation.
 
 ## 2. Allowed Imports
 - Standard Library (`pathlib`, `json`, `dataclasses`, `time`, `typing`).

@@ -1,24 +1,34 @@
 # AGENTS.md
 
-Repository knowledge for agents working on Forge.
+Repository knowledge for agents working on AVCS and its Forge prototype.
 
 ## What this repo is
 
-A small agentic LLM framework and **100% self-contained, single-brain local VLA**
-desktop agent (`Qwen2.5-VL-3B` + `GUI-Actor` + `ParallelActionHeads`) with
-zero runtime dependency on external cloud LLMs.
+A small agentic LLM framework and local-inference, single-policy Pure-RGB VLA
+desktop agent (`GUI-Actor-3B-Qwen2.5-VL` + AVCS action heads) with no cloud LLM
+dependency in the active VLA inference path. Offline deployment requires the
+model weights and a trained checkpoint to be installed locally.
+
+This repository also contains legacy prototypes (`forge/`, `avcs/system1/`,
+voice/planner code, and older cortex/grounder paths). Their historical
+System 1/System 2 and cloud-provider descriptions below document those modules
+only; they are not components of the active desktop VLA. Do not combine their
+metrics or capabilities with the active 3B checkpoint. The current architecture
+and checkpoint status are summarized in `README.md` and `docs/VLA_MODEL_GUIDE.md`.
 
 ### Locked Architecture Invariants
 
 - **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero
   Set-of-Marks hacks, and zero Win32 window-title scraping in inference/control.
-- **Single-Brain Local VLA (`<350ms` Loop):** Single forward pass
-  (`Qwen2.5-VL-3B` backbone + `GUI-Actor` patch pointer + `ParallelActionHeads`)
-  handling motor reflex and native local reasoning/dialogue with zero external
-  cloud LLM fallback (`OpenAI`, `Anthropic`, `Gemini`, `api.parthlabs.in`, or any
-  System 2 cloud planner are quarantined/disabled).
+- **Single local action policy (`<350ms` target, currently unmet):** The normal
+  action/pointer path uses one Qwen forward call plus the GUI-Actor pointer and
+  `ParallelActionHeads`; it does not produce chain-of-thought, general dialogue,
+  or an open-ended task plan. Conditional drag integration and literal-only
+  `type_text` decoding are separate paths. The active VLA does not fall back to
+  external cloud LLMs. See `docs/VLA_MODEL_GUIDE.md` and
+  `docs/VLA_LATENCY_GATE.md` for measured behavior and limitations.
 - **Fail-Closed Capability Kernel:** No mouse/keyboard action can execute
-  without an explicit capability grant, finite (`not math.isnan`) calibrated
+  without an explicit capability grant, a finite
   `peak_probability >= 0.75`, and local `WAIT`/`STOP` fallback on uncertainty.
 
 ## Setup and commands
@@ -299,7 +309,8 @@ refinement head re-validated on the target distribution.
 
 ## Fully-learned cortex (`forge/vision/cortex/`)
 
-`core/learned.py` holds the heads that replaced hand-written inference rules:
+`forge/vision/cortex/core/learned.py` holds the heads that replaced
+hand-written inference rules:
 `LearnedTextEncoder` (trainable byte encoder, replaced the parameter-free hash),
 `SlotDetector` (DETR-style slots, replaced greedy NMS), `SceneUnderstandingHead`
 (multi-label attributes + regressed count), `ActionPolicyHead` (the model now
@@ -327,14 +338,14 @@ Facts to keep straight:
 
 ## Real-time screen vision (`forge/vision/`)
 
-Pure-pixel visual awareness of the desktop. Read `docs/SCREEN_VISION.md`. The
-facts to keep straight:
+Pure-pixel visual awareness of the desktop. This is a separate screen-awareness
+prototype, not the active desktop-control VLA. The facts to keep straight:
 
-- AVCS runs as a **100% self-contained single-brain local VLA** (`Qwen2.5-VL-3B`
-  + `GUI-Actor` + `ParallelActionHeads`). External cloud LLMs (System 2 cloud
-  planners) are disabled at runtime; low-confidence or error states fail closed
-  locally (`WAIT`/`STOP`). Follow the engineering and evidence requirements in
-  `docs/AVCS_ENGINEERING_RULES.md`.
+- `forge/vision/` is a separate pure-pixel screen-awareness pipeline; it is not
+  the active 3B desktop-control VLA. Do not attribute this section's scene
+  descriptions or reflex timings to `MSGUIActorSinglePassVLA`. The active VLA's
+  architecture, actual generated paths, memory limits, and measurements are in
+  `docs/VLA_MODEL_GUIDE.md` and `docs/VLA_LATENCY_GATE.md`.
 
 - The **reflex layer** is non-generative (typed `SceneState`, no text model) and
   runs every captured frame. Measured full-tick p50 ~3.7 ms (reflex + model
@@ -363,8 +374,10 @@ oversight. Traps, both learned the hard way:
 
 ## AVCS System 1 (`avcs/`) — audit facts
 
-`avcs/` is a separate system in this repo from `forge/`. Read
-`docs/REALITY_AUDIT.md` before making any claim about it.
+`avcs/` contains legacy perception and runtime prototypes separate from the
+active MSGUI VLA. For the legacy `StreamingVisualCortexV2` audit, read
+[`docs/AVC_MODEL_REALITY.md`](docs/AVC_MODEL_REALITY.md); for the active VLA,
+read [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
 
 - The packaged `runs/weights/candidates/avcs_streaming_cortex_v1.pt`
   (501,612 params) is **untrained clean random initialization**, reproducible
@@ -469,8 +482,8 @@ win is removed Python/torch dispatch overhead, not a changed computation:
 
 ## AVCS `forge/vision/cortex/` System 1 — what it actually does
 
-Read `docs/AVCS_CORTEX_REALITY.md`. It is the corrected record; an earlier
-version of this section described the model from its code and was wrong.
+This section records the corrected facts for the separate `forge/vision/cortex/`
+prototype. Do not apply these measurements to `MSGUIActorSinglePassVLA`.
 
 - `ArtificialVisualCortex` is **1,678,780 params**. Checkpoint:
   `runs/weights/avcs_cortex_weights.pt` (loads with 0 missing / 0 unexpected).
@@ -507,9 +520,10 @@ version of this section described the model from its code and was wrong.
   `_CATEGORY_TARGET_LABELS` (vocabulary); `CharNGramEncoder`, which is live in
   the separate legacy `avcs/` HumanEye subsystem.
 - It is **not** a screen-understanding model and it has **no text decoder**.
-  Prose about the screen is System 2, which is not in this repo. Describing
-  System 1 output as natural language is the exact overclaim this section
-  corrects.
+  It does not produce prose about the screen. Separate legacy voice/planner
+  modules exist in this repository, but they are not part of this cortex or the
+  active 3B desktop-control VLA. Describing cortex output as natural language is
+  the exact overclaim this section corrects.
 
 
 ## Cross-generator grounding: the gap is corpus diversity, not architecture
@@ -666,10 +680,12 @@ Two honesty bugs in `--check`:
   `[CHECKS INCOMPLETE]`. Exit 0 means a checkpoint actually loaded.
 - Do not read `--check` exit 0 as a perception pass; it only means plumbing.
 
-Boundary rule (see `docs/AVCS_ENGINEERING_RULES.md`): external cloud LLM egress
-is permanently disabled. `LLMBridge(vision_enabled=...)` defaults to **False**
-and routes all perception, action, and dialogue strictly through the local VLA
-engine without outbound HTTP requests to `api.parthlabs.in` or cloud APIs.
+Boundary rule: the active packaged VLA uses `LLMBridge` in-process with a local
+engine and no external cloud/API fallback. `vision_enabled` defaults to
+**False**; screen description uses local pixel summaries. Legacy voice/planner
+modules elsewhere in the repository are separate paths and are not part of the
+active VLA. See [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md) and
+[`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
 
 Verified: `python3 -m avcs_sdk.run_live_agent --goal "..." --dry-run` now
 completes turn 1 (previously `AttributeError`), and

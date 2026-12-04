@@ -1,10 +1,17 @@
 # Department: Train (`avcs.train`)
 
 ## 1. Responsibilities & Boundaries
-- Model training routines, optimization loops, and validation pipelines.
-- Scaled behavioral cloning (BC) and Stage 3 DAgger training orchestration (`run_phase4_scaled_bc_training`).
-- Learning rate schedulers, mixed-precision (torch.amp) training, checkpointing, and metrics reporting.
-- Kaggle GPU automation and headless cluster training execution.
+- Training routines, optimizers, validation, checkpointing, and metrics for
+  multiple separately named model paths.
+- Step 4 Windows Stage 2 training uses the single local VLA policy. Keep whole
+  Windows episodes contiguous for recurrent summary state and split by episode.
+- DAgger/GRPO and scaled multi-source runs are future/experimental stages; do
+  not describe them as completed production training.
+- Production launchers must fail closed on missing real data. Record sample
+  provenance, checkpoint identity, and evaluation split; never use synthetic
+  fallback as evidence of a real-data training run.
+- Kaggle GPU runs consume user quota and must follow explicit authorization in
+  the active task; no run is launched merely because a runner exists.
 
 ## 2. Allowed Imports
 - Standard Library (`os`, `sys`, `time`, `pathlib`, `typing`, `json`).
@@ -16,6 +23,8 @@
 - NEVER import live Windows desktop runners (`avcs.runtime.runner`).
 
 ## 4. Sub-Agent Contract
-- Ingests datasets from `avcs.data` and instantiates model architectures from `avcs.models`.
-- Emits reproducible checkpoints and training diagnostics (`latency_stats`, `loss_curves`, `eval_metrics`).
-- Runs headless across single-GPU (e.g. Kaggle T4/P100), multi-GPU, or CPU dry-run environments.
+- Names the exact architecture, base revision, data sources/splits, trainable
+  modules, and checkpoint hash for each run.
+- Separates training telemetry from held-out evaluation and serving latency.
+- Runs headless where supported; GPU availability does not imply that any
+  roadmap gate has passed.

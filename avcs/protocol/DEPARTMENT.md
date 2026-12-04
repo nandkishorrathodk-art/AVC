@@ -4,6 +4,9 @@
 - Defines standard wire formats, schemas, action specifications (`Action`, `ActionKind`), and coordinate conversion logic.
 - Maintains canonical coordinate representations (e.g. 1000-grid normalized vs pixel coordinates) and HID tables.
 - Pure protocol data contracts; encapsulates serialization, deserialization, and boundary validation.
+- Protocol validity does not authorize actuation, calibrate model confidence, or
+  prove that a dispatched action achieved its intended screen result. Those
+  require the capability kernel and an independent postcondition check.
 
 ## 2. Allowed Imports
 - Standard Library ONLY (`typing`, `dataclasses`, `enum`, `json`, `math`, `re`, `pathlib`).

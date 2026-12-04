@@ -1,5 +1,19 @@
 # AVCS Sub-350ms Production Engine Deployment Specification
 
+> **Status:** This is a deployment design/target document for an earlier serving
+> pipeline, not proof that the current `GUI-Actor-3B-Qwen2.5-VL` meets the
+> sub-350 ms target. The current 3B production-path measurements are recorded in
+> [`../VLA_LATENCY_GATE.md`](../VLA_LATENCY_GATE.md) and are substantially above
+> that target. The smaller legacy pipeline timings below must not be attributed
+> to the 3B VLA.
+
+> **Evidence boundary:** The latency tables, accelerator budgets, and proposed
+> dual-engine/KV-cache build profile below are legacy projections, not validated
+> measurements of the active AVCS model or a deployed service. Do not cite them
+> as achieved latency, Gate 3 evidence, or proof that TensorRT-LLM currently
+> supports this repository's model path. Use the hardware- and checkpoint-scoped
+> measurements in `../VLA_LATENCY_GATE.md` instead.
+
 ## 1. Executive Summary & Latency Architecture
 
 This document outlines the engineering specification to transform the AVCS Vision-Language-Action (VLA) pipeline into a real-time execution engine. We evaluate both empirical local Windows 11 closed-loop performance and realistic Kaggle Dual-T4 remote deployment over Cloudflare Tunnel.
@@ -182,4 +196,4 @@ PyTorch kernel launch overhead incurs 15-25ms of pure CPU overhead when executin
 In real-time streaming, taking action on outdated UI states causes clicks on stale windows. The `AsyncInferencePipeline` decouples frame intake from GPU execution:
 - As frame $N$ is being inferred on GPU, network I/O accepts frame $N+1$.
 - If frame $N+2$ arrives before frame $N$ finishes, frame $N+1$ is dropped in favor of the freshest screen state ($N+2$).
-- This guarantees zero lag queue accumulation, ensuring consistent sub-350ms real-time responsiveness.
+- This is intended to limit stale-frame queue growth. It does not guarantee sub-350 ms inference; the full model loop must be measured independently.

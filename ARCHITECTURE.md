@@ -1,6 +1,15 @@
 # Technical Architecture Specification
 ## Document: ARCHITECTURE.md — Pure Deep Learning Vision-Action Runtime
 
+> **Historical architecture note:** This file describes an earlier multi-module
+> prototype, including its cloud Vision-Action Model and System 2 reasoning
+> components. It does **not** describe the active local, single-policy
+> `MSGUIActorSinglePassVLA` path. For the current model and measured limits, see
+> [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md), [`README.md`](README.md),
+> and [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md). Keep this file as
+> historical reference; do not use its cloud or latency claims as current VLA
+> behavior.
+
 ---
 
 ## 1. System Module Architecture

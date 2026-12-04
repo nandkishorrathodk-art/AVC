@@ -1,9 +1,14 @@
 # Department: OS I/O (`avcs.os_io`)
 
 ## 1. Responsibilities & Boundaries
-- Hardware, display, and operating system integration layer for Windows desktop actuation.
-- Encapsulates Win32 desktop captures, per-monitor DPI awareness calibration, mouse/keyboard input injection (`SendInput`, `mouse_event`), and transparent layered HUD overlays (Dynamic Island HUD).
-- Isolates all platform-specific C/Win32 ctypes code behind clean Python adapter interfaces (`WindowsComputerAdapter`, `AVCSVisualHUD`).
+- Windows capture and input integration behind platform-specific adapters.
+- This layer supplies pixels and dispatches authorized typed actions; it is not
+  a perception model or a task-success oracle.
+- The active VLA must use RGB pixels and must not read DOM, accessibility
+  trees, OCR, or window titles as model observations. Window metadata used by
+  diagnostics must not enter inference/control decisions.
+- Keep Win32 details behind the implemented adapter interfaces; distinguish
+  successful input dispatch from a visually verified outcome.
 
 ## 2. Allowed Imports
 - `ctypes`, `ctypes.windll`, `ctypes.wintypes` (guarded or Windows-only).

@@ -1,10 +1,16 @@
 # Department: Eval (`avcs.eval`)
 
 ## 1. Responsibilities & Boundaries
-- Rigorous benchmarking, offline trajectory evaluation, and statistical validation.
-- Showdown-Clicks benchmark runner (`run_benchmark`, `evaluate_sample`, `generate_synthetic_showdown_suite`).
-- Wilson score interval calculation (exact 95% confidence intervals).
-- Adversarial challenger suites (`AdversarialChallengerM2`) and latency benchmarking.
+- Evaluation runners, offline trajectory scoring, confidence intervals, and
+  latency instrumentation for several separate model paths.
+- Keep synthetic fixtures, lightweight policies, and production 3B checkpoint
+  results explicitly separate. Record checkpoint hash, dataset/split, sample
+  coverage, scoring rule, device, and timing scope.
+- Showdown Dev is development evidence, not a locked confirmatory test. A gate
+  cannot pass on incomplete sample coverage or a benchmark used for model or
+  pointer-strategy selection. See `docs/PHASE1_EVAL_STATUS.md`.
+- A model-call timer is not full capture-to-action latency; report the measured
+  stages and end-to-end scope separately.
 
 ## 2. Allowed Imports
 - Standard Library (`math`, `statistics`, `dataclasses`, `typing`, `time`, `json`, `pathlib`).
@@ -16,4 +22,6 @@
 - Training loop logic (`avcs.train`).
 
 ## 4. Sub-Agent Contract
-- Provides deterministic grading suites to evaluate agent accuracy, Wilson confidence bounds, and P95 latency compliance against the system SLA.
+- Provides reproducible scoring and uncertainty estimates with explicit scope.
+- Do not describe the `<350 ms` target as an achieved SLA: production 3B
+  measurements currently exceed it substantially.

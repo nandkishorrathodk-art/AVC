@@ -1,5 +1,9 @@
 # VLA latency acceptance gate
 
+For model architecture, ordinary versus conditional generation, and memory
+semantics, see [`VLA_MODEL_GUIDE.md`](VLA_MODEL_GUIDE.md). This document is the
+source for latency measurements and their exact scope.
+
 Latency is a first-class roadmap requirement alongside task accuracy. A model
 that clicks correctly but reacts too slowly does not pass the real-time desktop
 agent gate.
