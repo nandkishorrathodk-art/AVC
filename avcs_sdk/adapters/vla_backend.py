@@ -293,15 +293,17 @@ class VLAExecutionBackend:
 
         return ActionResult(
             action_id=request.action_id,
-            status=ActionStatus.CONFIRMED,
+            # Driver completion proves dispatch only. Without a fresh observation
+            # and an evaluated postcondition, the requested UI outcome is unknown.
+            status=ActionStatus.AMBIGUOUS,
             duration_ms=elapsed_ms,
             evidence=VerificationEvidence(
-                verified=True,
-                method="vla_capability_kernel_dispatch",
+                verified=False,
+                method="vla_capability_kernel_dispatch_only",
                 observed_at=time.time(),
                 details={"op": op_name, "peak_probability": f"{peak_prob:.4f}"},
             ),
-            message=f"Authorized and dispatched '{op_name}' ({decision.reason})",
+            message=f"Authorized and dispatched '{op_name}' ({decision.reason}); outcome not verified",
             attempt_count=1,
         )
 

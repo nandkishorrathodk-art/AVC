@@ -122,6 +122,10 @@ class FastVLAInferenceEngine:
         self.session_memories: OrderedDict[str, RollingMemoryState] = OrderedDict()
         self._session_cursors: Dict[str, Tuple[int, Tuple[float, float]]] = {}
         self._memory_lock = threading.Lock()
+        # Per-session locks serialize inference through the memory/cursor update
+        # without blocking unrelated desktop sessions from running concurrently.
+        self._session_inference_locks: Dict[str, threading.Lock] = {}
+        self._session_lock_users: Dict[str, int] = {}
         self._max_sessions = 64
         self._cuda_graph_active = False
         self._cuda_graph: Optional[Any] = None
@@ -560,6 +564,8 @@ class FastVLAInferenceEngine:
                 if len(self.session_memories) >= self._max_sessions:
                     evicted, _ = self.session_memories.popitem(last=False)
                     self._session_cursors.pop(evicted, None)
+                    if self._session_lock_users.get(evicted, 0) == 0:
+                        self._session_inference_locks.pop(evicted, None)
                 self.session_memories[session_id] = RollingMemoryState(
                     max_history_steps=self.max_history_steps
                 )
@@ -568,6 +574,25 @@ class FastVLAInferenceEngine:
             mem_state = self.session_memories[session_id]
             prev_act, prev_xy = self._session_cursors.get(session_id, (len(ACTION_VOCAB_10), (0.5, 0.5)))
         return mem_state, prev_act, prev_xy
+
+    def _acquire_session_inference_lock(self, session_id: str) -> threading.Lock:
+        """Pin and acquire a session lock so LRU eviction cannot split its lock."""
+        with self._memory_lock:
+            lock = self._session_inference_locks.setdefault(session_id, threading.Lock())
+            self._session_lock_users[session_id] = self._session_lock_users.get(session_id, 0) + 1
+        lock.acquire()
+        return lock
+
+    def _release_session_inference_lock(self, session_id: str, lock: threading.Lock) -> None:
+        lock.release()
+        with self._memory_lock:
+            remaining = self._session_lock_users.get(session_id, 1) - 1
+            if remaining <= 0:
+                self._session_lock_users.pop(session_id, None)
+                if session_id not in self.session_memories:
+                    self._session_inference_locks.pop(session_id, None)
+            else:
+                self._session_lock_users[session_id] = remaining
 
     def act(
         self,
@@ -578,6 +603,23 @@ class FastVLAInferenceEngine:
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Executes a single end-to-end forward step in sub-350ms."""
+        if self.enable_rolling_kv and session_id:
+            session_lock = self._acquire_session_inference_lock(session_id)
+            try:
+                return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id)
+            finally:
+                self._release_session_inference_lock(session_id, session_lock)
+        return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id)
+
+    def _act_unlocked(
+        self,
+        image: Union[Image.Image, np.ndarray, bytes],
+        instruction: str,
+        canvas_w: Optional[int],
+        canvas_h: Optional[int],
+        session_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """Run one forward step; caller serializes shared session state when needed."""
         t0 = time.perf_counter()
         mem_state, prev_act_idx, prev_xy = self._get_session_state(session_id)
 
@@ -850,9 +892,13 @@ class FastVLAInferenceEngine:
 
     def clear_session(self, session_id: str) -> None:
         """Clears rolling KV cache for a given session."""
-        with self._memory_lock:
-            self.session_memories.pop(session_id, None)
-            self._session_cursors.pop(session_id, None)
+        lock = self._acquire_session_inference_lock(session_id)
+        try:
+            with self._memory_lock:
+                self.session_memories.pop(session_id, None)
+                self._session_cursors.pop(session_id, None)
+        finally:
+            self._release_session_inference_lock(session_id, lock)
 
 
 # Global singleton instance + creation lock (C-023)
