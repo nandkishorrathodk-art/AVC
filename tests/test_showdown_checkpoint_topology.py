@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 from pathlib import Path
 
 import pytest
+import torch
 
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "kaggle" / "eval_gui_actor_showdown.py"
@@ -48,3 +50,32 @@ def test_checkpoint_model_kwargs_rejects_wrong_backend() -> None:
 ])
 def test_only_complete_locked_test_is_gate_eligible(role, coverage, expected) -> None:
     assert _MODULE._gate_eligible(role, coverage) is expected
+
+
+def test_custom_checkpoint_restore_requires_all_trainable_tensors_and_hashes_file(tmp_path) -> None:
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.adapter = torch.nn.Parameter(torch.tensor([1.0]))
+            self.frozen = torch.nn.Parameter(torch.tensor([2.0]), requires_grad=False)
+
+    model = TinyModel()
+    ckpt = tmp_path / "adapter.pt"
+    torch.save({"model_state_dict": {"adapter": torch.tensor([3.0])}}, ckpt)
+    report = _MODULE._restore_custom_checkpoint(model, ckpt)
+    assert report["loaded_tensors"] == 1
+    assert report["sha256"] == hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    assert model.adapter.item() == 3.0
+
+    torch.save({"model_state_dict": {"frozen": torch.tensor([4.0])}}, ckpt)
+    with pytest.raises(RuntimeError, match="omitted trainable tensors"):
+        _MODULE._restore_custom_checkpoint(model, ckpt)
+
+
+def test_bootstrap_interval_is_deterministic_and_reports_percent() -> None:
+    outcomes = [True, False] * 20
+    first = _MODULE.bootstrap_interval(outcomes, resamples=1000, seed=23)
+    second = _MODULE.bootstrap_interval(outcomes, resamples=1000, seed=23)
+    assert first == second
+    assert 25.0 <= first[0] <= 50.0
+    assert 50.0 <= first[1] <= 75.0

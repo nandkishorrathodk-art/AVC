@@ -10,6 +10,13 @@ a full-coverage locked test set that was not used for checkpoint or pointer
 strategy selection. Existing Showdown numbers in this document remain useful
 development diagnostics, not confirmatory launch-gate evidence.
 
+Custom AVCS checkpoint evaluation now rejects unexpected checkpoint tensors
+and any missing trainable model tensors; artifacts record the checkpoint file
+SHA-256 and number of shape-matched tensors restored. Reports include a
+deterministic percentile-bootstrap 95% interval alongside the existing Wilson
+interval. Bootstrap intervals are descriptive for the dev sample and do not
+remove selection bias or turn this benchmark into a locked test.
+
 The Showdown evaluator now fails the coverage gate if any manifest row is
 skipped because its image path is absent, fetch fails, or decode fails. It also
 reports these rows by ID and reason; accuracy denominators remain the number

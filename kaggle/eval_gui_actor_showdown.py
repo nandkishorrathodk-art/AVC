@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,66 @@ def wilson_interval(successes: int, total: int, z: float = 1.95996) -> Tuple[flo
     lower = max(0.0, (center - spread) / denom)
     upper = min(1.0, (center + spread) / denom)
     return round(lower * 100.0, 2), round(upper * 100.0, 2)
+
+
+def bootstrap_interval(
+    outcomes: List[bool], *, resamples: int = 5000, seed: int = 7
+) -> Tuple[float, float]:
+    """Percentile bootstrap 95% CI for a per-sample binary hit metric."""
+    if not outcomes:
+        return 0.0, 0.0
+    import numpy as np
+
+    values = np.asarray(outcomes, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    estimates = np.empty(resamples, dtype=np.float64)
+    batch_size = 256
+    for start in range(0, resamples, batch_size):
+        size = min(batch_size, resamples - start)
+        indices = rng.integers(0, len(values), size=(size, len(values)))
+        estimates[start : start + size] = values[indices].mean(axis=1)
+    low, high = np.quantile(estimates, [0.025, 0.975])
+    return round(float(low) * 100.0, 2), round(float(high) * 100.0, 2)
+
+
+def _restore_custom_checkpoint(model: Any, checkpoint_path: Path) -> Dict[str, Any]:
+    """Restore a custom AVCS checkpoint or fail on missing trainable weights."""
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Custom AVCS checkpoint not found: {checkpoint_path}")
+    checkpoint_sha256 = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict):
+        raise ValueError("Custom AVCS checkpoint payload must be a dictionary")
+    lora_cfg = payload.get("lora_config")
+    if isinstance(lora_cfg, dict) and lora_cfg.get("lora_layers", 0) > 0 and not getattr(model, "dry_run", False):
+        if getattr(model, "lora_config", None) is None:
+            model.enable_lora(**lora_cfg)
+    state_dict = payload.get("model_state_dict", payload)
+    if not isinstance(state_dict, dict) or not state_dict:
+        raise ValueError("Custom AVCS checkpoint has no non-empty model_state_dict")
+    cleaned = {key.removeprefix("module."): value for key, value in state_dict.items()}
+    missing, unexpected = model.load_state_dict(cleaned, strict=False)
+    trainable_keys = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+    missing_trainable = sorted(trainable_keys.intersection(missing))
+    if unexpected:
+        raise RuntimeError(f"Custom AVCS checkpoint has unexpected tensors: {unexpected[:12]}")
+    if missing_trainable:
+        raise RuntimeError(f"Custom AVCS checkpoint omitted trainable tensors: {missing_trainable[:12]}")
+    model_state = model.state_dict()
+    loaded_tensors = sum(
+        key in model_state
+        and torch.is_tensor(value)
+        and tuple(value.shape) == tuple(model_state[key].shape)
+        for key, value in cleaned.items()
+    )
+    if loaded_tensors == 0 or not trainable_keys.intersection(cleaned):
+        raise RuntimeError("Custom AVCS checkpoint restored no trainable model tensors")
+    return {
+        "sha256": checkpoint_sha256,
+        "loaded_tensors": int(loaded_tensors),
+        "missing_trainable": missing_trainable,
+        "unexpected": list(unexpected),
+    }
 
 
 def compute_edge_distance(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
@@ -605,16 +666,13 @@ def run_evaluation(
 
         ckpt_file = Path(checkpoint_path)
         if ckpt_file.exists():
-            checkpoint_sha256 = hashlib.sha256(ckpt_file.read_bytes()).hexdigest()
             print(f"Loading adapter weights from checkpoint: {ckpt_file}...")
-            ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
-            lora_cfg = ckpt.get("lora_config")
-            if isinstance(lora_cfg, dict) and lora_cfg.get("lora_layers", 0) > 0 and not getattr(model, "dry_run", False):
-                wrapped_lora = model.enable_lora(**lora_cfg)
-                print(f"Restored LoRA structure from checkpoint ({wrapped_lora} projections wrapped).")
-            state_dict = ckpt.get("model_state_dict", ckpt)
-            missing, unexpected = model.load_state_dict(state_dict, strict=False)
-            print(f"Checkpoint loaded: {len(state_dict)} tensors restored (missing={len(missing)}, unexpected={len(unexpected)}).")
+            checkpoint_load = _restore_custom_checkpoint(model, ckpt_file)
+            checkpoint_sha256 = checkpoint_load["sha256"]
+            print(
+                f"Checkpoint restored (sha256={checkpoint_sha256}, "
+                f"tensors={checkpoint_load['loaded_tensors']})."
+            )
         else:
             print(f"WARNING: Checkpoint {checkpoint_path} not found; evaluating un-finetuned adapter head.")
 
@@ -852,11 +910,7 @@ def run_evaluation(
         "model_name": model_name,
         "checkpoint": str(checkpoint_path),
         "checkpoint_sha256": checkpoint_sha256,
-        "checkpoint_loaded_tensors": (
-            int(checkpoint_load["loaded_tensors"])
-            if is_ms_gui_actor and checkpoint_load is not None
-            else 0
-        ),
+        "checkpoint_loaded_tensors": int(checkpoint_load["loaded_tensors"]) if checkpoint_load else 0,
         "max_pixels": int(max_pixels),
         "inference_mode": (
             (f"generate_calls_{ms_generate_calls}" if use_legacy_ms_gen else "single_pass_pointer_0_gen")
@@ -873,6 +927,12 @@ def run_evaluation(
         "confirmatory": False,
         "strategy_selection_uses_evaluation_set": True,
         "gate_eligible": gate_eligible,
+        "confidence_interval_config": {
+            "wilson_z": 1.95996,
+            "bootstrap_method": "percentile",
+            "bootstrap_resamples": 5000,
+            "bootstrap_seed": 7,
+        },
         "elapsed_seconds": round(elapsed_sec, 2),
         "resolution": {
             "mode": "native" if native_size else "canvas",
@@ -885,6 +945,9 @@ def run_evaluation(
             "accuracy_percent": round(acc_sub, 2),
             "hit_15px_percent": round(acc_sub_15, 2),
             "wilson_95_ci": wilson_sub,
+            "bootstrap_95_ci": bootstrap_interval(
+                [bool(row["subpixel_strict"]) for row in results_detail]
+            ),
             "development_threshold_met": acc_sub >= 65.0,
             "pass_gate_65_pct": gate_eligible and acc_sub >= 65.0,
         },
@@ -894,6 +957,9 @@ def run_evaluation(
             "accuracy_percent": round(acc_sharp, 2),
             "hit_15px_percent": round(acc_sharp_15, 2),
             "wilson_95_ci": wilson_sharp,
+            "bootstrap_95_ci": bootstrap_interval(
+                [bool(row["sharpened_strict"]) for row in results_detail]
+            ),
             "development_threshold_met": acc_sharp >= 65.0,
             "pass_gate_65_pct": gate_eligible and acc_sharp >= 65.0,
         },
@@ -903,6 +969,9 @@ def run_evaluation(
             "accuracy_percent": round(acc_soft, 2),
             "hit_15px_percent": round(acc_soft_15, 2),
             "wilson_95_ci": wilson_soft,
+            "bootstrap_95_ci": bootstrap_interval(
+                [bool(row["soft_strict"]) for row in results_detail]
+            ),
             "development_threshold_met": acc_soft >= 65.0,
             "pass_gate_65_pct": gate_eligible and acc_soft >= 65.0,
         },

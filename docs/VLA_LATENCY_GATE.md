@@ -46,6 +46,13 @@ python benchmarks/eval_qwen_showdown.py `
   --output runs/showdown_stage_timing_10.json
 ```
 
+The Kaggle Showdown evaluator's `latency_telemetry` is explicitly scoped to
+the model inference call after image fetch/decode/resize. It now reports P50,
+P90, and P95 for that scope and includes a deterministic percentile-bootstrap
+95% interval for each binary pointer-hit strategy. These are useful diagnostics
+but cannot certify the roadmap's captured-frame-to-action P95 gate; use the
+full-loop measurements below for that acceptance criterion.
+
 Use a dedicated run with no other model/test workload when publishing latency;
 the current full accuracy run overlapped with CPU-side checks and its observed
 latency is consequently provisional.
