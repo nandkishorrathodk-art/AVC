@@ -1137,6 +1137,33 @@ def test_sequential_mixed_grounding_split_holds_out_windows_episodes():
             windows_positions.setdefault(sample["episode_id"], []).append(index)
     for positions in windows_positions.values():
         assert positions == list(range(positions[0], positions[-1] + 1))
+    # Exercise the same episode-boundary memory-state helper used in the
+    # training loop: summaries must accumulate through every step in a block.
+    memory_state = None
+    current_episode_id = None
+    observed_history_lengths = {}
+    for sample in train_ds.samples:
+        episode_id = str(sample.get("episode_id") or sample.get("image_id") or "ep")
+        memory_state, current_episode_id = mod._memory_state_for_episode(
+            memory_state, current_episode_id, episode_id, max_history_steps=16,
+        )
+        memory_state.step_summaries.append(torch.tensor([[float(sample.get("step_index", 0))]]))
+        if sample.get("is_windows"):
+            observed_history_lengths.setdefault(episode_id, []).append(len(memory_state.step_summaries))
+    assert all(lengths == [1, 2, 3, 4] for lengths in observed_history_lengths.values())
+
+    from avcs.data.lerobot_v3 import ContiguousEpisodeShardSampler
+    for rank in range(2):
+        shard_indices = list(ContiguousEpisodeShardSampler(train_ds, num_replicas=2, rank=rank))
+        shard_windows_positions = {}
+        for shard_pos, sample_idx in enumerate(shard_indices):
+            sample = train_ds.samples[sample_idx]
+            if sample.get("is_windows"):
+                shard_windows_positions.setdefault(sample["episode_id"], []).append(shard_pos)
+        assert all(
+            positions == list(range(positions[0], positions[-1] + 1))
+            for positions in shard_windows_positions.values()
+        )
     assert mod._windows_episode_ids(train_ds.samples) == sorted({
         episode_id.split("::rare_replay_", 1)[0].split("::mix_cycle_", 1)[0]
         for episode_id in train_ids

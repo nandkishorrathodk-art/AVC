@@ -3,7 +3,7 @@
 1. Discovers ONLY verified Windows 11 demos (`demo_10..demo_99`, never unaudited `demo_01..09`).
 2. Loads fresh pretrained `microsoft/GUI-Actor-3B-Qwen2.5-VL` with backbone +
    `multi_patch_pointer_head` 100% FROZEN (`--freeze-pointer-head`, `--lora-layers 0`, `backbone_lr=0`).
-3. Trains Stage 2 modules ONLY (~2.75M params: `RollingKVMemory` + `prev_action_embed` +
+3. Trains Stage 2 modules ONLY (~2.75M params: pooled temporal summary memory (legacy `RollingKVMemory` name) + `prev_action_embed` +
    `cursor_proj` + `query_proj` + `ParallelActionHeads` + `FlowMatchingDragExpert`)
    on chronological sequential `lerobot_v3` Windows episodes (`--enable-rolling-kv`,
    `--enable-scroll`, `--enable-flow-drag`, `--enable-key-payload`).

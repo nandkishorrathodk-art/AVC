@@ -16,7 +16,7 @@
 Defined in [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md), [`AGENTS.md`](AGENTS.md), and [`configs/model_pure_rgb_vla.yaml`](configs/model_pure_rgb_vla.yaml):
 
 1. **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero Set-of-Marks (SoM) overlays, and zero Win32 window-title scraping during inference and control (`observation_type: screenshot`, `require_a11y_tree: false`, `use_dom: false`, `use_ocr: false`).
-2. **Single-Brain Single-Pass Local VLA (`< 350 ms` Target Loop):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) executes a direct forward pass through `Qwen2.5-VL-3B` + `PatchLocalOffsetHead` + [`ParallelActionHeads`](avcs/models/vla_cortex.py) (`10`-primitive `ACTION_VOCAB_10`) + `FlowMatchingDragExpert`, bypassing the 152k-vocab `lm_head` autoregressive `generate()` loop (`generate_calls = 0`) with `RollingKVMemory` bounded at `16` history steps.
+2. **Single-Brain Single-Pass Local VLA (`< 350 ms` Target Loop):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) executes a direct forward pass through `Qwen2.5-VL-3B` + `PatchLocalOffsetHead` + [`ParallelActionHeads`](avcs/models/vla_cortex.py) (`10`-primitive `ACTION_VOCAB_10`) + `FlowMatchingDragExpert`, bypassing the 152k-vocab `lm_head` autoregressive `generate()` loop (`generate_calls = 0`). Its bounded 16-step temporal summary memory is exposed under the legacy class name `RollingKVMemory`; it is **not** transformer `past_key_values` reuse, and Qwen runs with `use_cache=False` on each frame.
 3. **Fail-Closed `CapabilityKernel`:** [`CapabilityKernel`](avcs/control/capability.py) blocks every mouse or keyboard actuation by default. Execution requires an explicit capability grant (`AVCSController(granted_ops=..., allowed_queries=...)`), a non-degenerate visual frame, a valid candidate coordinate, and a finite calibrated `peak_probability >= 0.75` — otherwise the agent falls back locally to `WAIT` / `STOP`.
 
 ---
@@ -26,7 +26,7 @@ Defined in [`ARCHITECTURE_DECISIONS.md`](ARCHITECTURE_DECISIONS.md), [`AGENTS.md
 ```mermaid
 flowchart LR
     Capture["Desktop Capture<br/>(Windows WGC / mss / PureRGBOSWorldHTTPAdapter)"] --> Pre["Pure-RGB Preprocessor<br/>(max_pixels=501760, zero DOM/OCR)"]
-    Pre --> Backbone["MSGUIActorSinglePassVLA<br/>(Qwen2.5-VL-3B + RollingKVMemory <= 16 steps)"]
+    Pre --> Backbone["MSGUIActorSinglePassVLA<br/>(Qwen2.5-VL-3B + pooled temporal summaries <= 16 steps)"]
     Backbone --> Pointer["GUI-Actor Multi-Patch Pointer<br/>(+ PatchLocalOffsetHead)"]
     Backbone --> Heads["ParallelActionHeads (ACTION_VOCAB_10)<br/>(+ FlowMatchingDragExpert)"]
     Pointer & Heads --> Kernel{"CapabilityKernel (Fail-Closed)<br/>Grant + Allow-List + peak_probability >= 0.75"}

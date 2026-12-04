@@ -7,7 +7,7 @@
 - GUI Actor Patch Pointer (`GUIActorPatchPointer`) for coordinate prediction via cross-attention.
 - Parallel Action Heads (`ParallelActionHeads`) for discrete action classes and continuous arguments.
 - Flow Matching Drag Expert (`FlowMatchingDragExpert`) for continuous smooth dragging trajectories.
-- Rolling KV Memory (`RollingKVMemory`) for temporal causal continuity.
+- Bounded pooled visual-summary memory (legacy class name `RollingKVMemory`); this is not transformer KV-cache reuse. It averages retained summaries; prior action input is embedded separately.
 - Stage 3 DAgger Recovery Policy (`DAggerRecoveryPolicy`) for hunting loop and modal popup mitigation.
 - Multi-task loss functions (`AVCSPhase4MultiTaskLoss`).
 - Local VAM client and Fast Brain grounding engines (`LocalVAMClient`, `LocalVAMEngine`).

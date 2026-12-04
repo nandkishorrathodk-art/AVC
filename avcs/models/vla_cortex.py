@@ -1119,15 +1119,21 @@ class FlowMatchingDragExpert(nn.Module):
 
 @dataclass
 class RollingMemoryState:
-    """Stateful rolling KV memory buffer across multi-step interaction."""
+    """Per-session pooled visual summaries; this is not a transformer KV cache."""
 
     step_summaries: list[torch.Tensor] = dataclasses.field(default_factory=list)
+    # Kept for serialized/API compatibility; the current memory module does not read it.
     action_history: list[torch.Tensor] = dataclasses.field(default_factory=list)
     max_history_steps: int = 16
 
 
 class RollingKVMemory(nn.Module):
-    """Server-side rolling memory keeping step prefill O(1)."""
+    """Legacy-named bounded summary-vector memory, not transformer KV reuse.
+
+    Each call pools the current visual tokens, appends a detached summary, then
+    averages retained summaries before fusing with the current query. Qwen's
+    transformer still recomputes every frame with ``use_cache=False``.
+    """
 
     def __init__(
         self,
@@ -1152,7 +1158,7 @@ class RollingKVMemory(nn.Module):
         context: torch.Tensor,
         state: RollingMemoryState,
     ) -> torch.Tensor:
-        """Appends pooled step summary and fuses into active context."""
+        """Append a pooled summary and fuse its history mean into current context."""
         b = context.shape[0]
         step_summary = active_tokens.float().mean(dim=1)
 

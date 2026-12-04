@@ -3033,6 +3033,20 @@ def _interleave_grounding_with_episode_blocks(
     return mixed
 
 
+def _memory_state_for_episode(
+    memory_state: Optional[RollingMemoryState],
+    current_episode_id: Optional[str],
+    next_episode_id: str,
+    *,
+    max_history_steps: int = 16,
+) -> Tuple[RollingMemoryState, str]:
+    """Keep summary state across one contiguous episode and reset at boundaries."""
+    episode_id = str(next_episode_id)
+    if memory_state is None or current_episode_id != episode_id:
+        memory_state = RollingMemoryState(max_history_steps=max_history_steps)
+    return memory_state, episode_id
+
+
 def build_mixed_train_val(
     full_dataset: GroundingDataset,
     *,
@@ -3614,9 +3628,12 @@ def run_ddp_training(
                             sub_eps = {str(ep_ids[idx]) for idx in range(s, e)}
                             if len(sub_eps) == 1:
                                 ep_key = next(iter(sub_eps))
-                                if ep_key != cur_ep_id:
-                                    cur_ep_id = ep_key
-                                    ep_memory_state = RollingMemoryState(max_history_steps=16)
+                                ep_memory_state, cur_ep_id = _memory_state_for_episode(
+                                    ep_memory_state,
+                                    cur_ep_id,
+                                    ep_key,
+                                    max_history_steps=16,
+                                )
                                 sub_mem_state = ep_memory_state
                         else:
                             sub_mem_state = ep_memory_state
@@ -4205,7 +4222,7 @@ def main():
     parser.add_argument("--enable-token-pruning", action="store_true", help="Enable ShowUI token pruner (PAUSED by default)")
     parser.add_argument("--target-token-budget", type=int, default=400, help="Target visual token budget when --enable-token-pruning is active (default: 400)")
     parser.add_argument("--weight-pruner", type=float, default=1.0, help="Salience loss weight for ShowUITokenPruner training (default: 1.0)")
-    parser.add_argument("--enable-rolling-kv", action="store_true", help="Enable rolling KV memory (PAUSED by default)")
+    parser.add_argument("--enable-rolling-kv", action="store_true", help="Enable bounded temporal summary memory (legacy flag/class name; not transformer KV-cache reuse; paused by default)")
     parser.add_argument(
         "--model-backend",
         type=str,

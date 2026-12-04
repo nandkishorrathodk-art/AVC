@@ -4,7 +4,7 @@
    mounted from `nandkishorrathod/avcs-windows-clean-demos` under `/kaggle/input/`.
 2. Defaults to LoRA on the top 8 decoder blocks and a trainable `multi_patch_pointer_head`;
    the legacy fully frozen mode requires explicit environment configuration.
-3. Trains Stage 2 modules (`RollingKVMemory` + `temporal_residual_head` +
+3. Trains Stage 2 modules (pooled temporal summary memory, legacy `RollingKVMemory` name + `temporal_residual_head` +
    `prev_action_embed` + `cursor_proj` + `query_proj` + `ParallelActionHeads` +
    `FlowMatchingDragExpert`) on chronological sequential `lerobot_v3` Windows
    episodes (`--enable-rolling-kv`, `--enable-scroll`, `--enable-flow-drag`,

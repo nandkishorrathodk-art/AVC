@@ -146,6 +146,15 @@ latency-parity claim is supported.
   `rss_growth_after_step16_mb=0.016` (`benchmarks/results/phase3_vla_100step_profile.json`).
   Note: this profiles the lightweight `PureRGBVLAPolicy` architecture on synthetic
   tensors, not the 3B OpenVINO Qwen2.5-VL checkpoint.
+
+  Architecture clarification: `RollingKVMemory` is a historical class name for
+  a bounded pooled-summary module, not transformer KV-cache reuse. Each Qwen
+  frame still runs with `use_cache=False`; the module averages retained visual
+  summaries before fusing them with the current query, and the temporal pointer
+  residual also averages its recent summary vectors. Prior action is embedded
+  separately by `prev_action_embed`; `RollingMemoryState.action_history` is
+  currently unused. The profiler validates bounded summary-state overhead only,
+  not cached transformer attention or <350 ms 3B inference.
 - **TensorRT-LLM / FP8 / CUDA Graph gate (`avcs/train/trt_export.py`):**
   Enforces `fp8/fp16` backbone + `bf16/fp16` pointer-head precision policy and
   static `CUDAGraphRunner` parity (`max_coord_diff=0.0 <= 1e-4` in

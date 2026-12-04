@@ -749,3 +749,21 @@ is no longer described as proof of zero image-level contamination. The
 Showdown evaluator binds AVCS and GUI-Actor reports to the checkpoint file's
 SHA-256 and labels its per-sample model-call timing scope separately from the
 captured-frame-to-action full loop.
+
+## Mixed episode continuity and temporal-memory scope (2026-12-04)
+
+The current checkout is `8068290` (remote branch `forge-bounded-agency`), not
+the `7f4f854` revision cited by the follow-up audit. The mixed sequential
+builder interleaves grounding rows only between complete chronological Windows
+episode blocks and rejects reappearing IDs. Its regression test now also
+exercises the training-loop episode-memory reset helper, verifies history grows
+through all four steps, and checks episode blocks remain contiguous in each DDP
+shard.
+
+Architecture naming correction: `RollingKVMemory` is a compatibility-era name
+for pooled temporal summary memory, not transformer KV-cache reuse. The Qwen
+forward path uses `use_cache=False`; its backbone recomputes every frame. The
+summary module averages retained summaries, the temporal residual averages its
+recent summaries, and `action_history` is currently unused. Previous action
+embeddings are handled separately. True transformer KV-cache reuse remains a
+roadmap gap; no latency or quality claim is made for it.
