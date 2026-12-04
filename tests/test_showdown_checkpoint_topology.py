@@ -39,3 +39,12 @@ def test_checkpoint_model_kwargs_recreates_stage2_topology() -> None:
 def test_checkpoint_model_kwargs_rejects_wrong_backend() -> None:
     with pytest.raises(ValueError, match="GUI-Actor-3B"):
         _MODULE._checkpoint_model_kwargs({"model_backend": "custom"})
+
+
+@pytest.mark.parametrize("role, coverage, expected", [
+    ("development", True, False),
+    ("locked_test", False, False),
+    ("locked_test", True, True),
+])
+def test_only_complete_locked_test_is_gate_eligible(role, coverage, expected) -> None:
+    assert _MODULE._gate_eligible(role, coverage) is expected

@@ -4,7 +4,7 @@ Validates the 5 essential pre-flight requirements for kaggle/train_vla_gui_actor
 1. Auto-torchrun launcher self-spawning logic and environment checks.
 2. Dynamic image_grid_thw non-square aspect ratio alignment across diverse screen resolutions.
 3. 512-dim widened projections and parameter accounting (~3.98M trainable parameters).
-4. Fail-closed dataset ingestion and zero-leakage gate against showdown-clicks-dev.
+4. Fail-closed dataset ingestion and metadata-marker filtering for held-out benchmarks.
 5. Multi-resolution overfit sanity verification mode.
 6. Verification that token pruning and rolling KV memory are strictly paused by default.
 """
@@ -191,7 +191,7 @@ def test_512_dim_projections_trainable_param_exact():
 
 
 # --------------------------------------------------------------------------- #
-# 4. Fail-Closed Dataset Ingestion & Zero-Leakage Gate
+# 4. Fail-Closed Dataset Ingestion & Metadata-Marker Filter
 # --------------------------------------------------------------------------- #
 
 def test_fail_closed_dataset_ingestion_empty_raises(tmp_path: Path):
@@ -203,8 +203,16 @@ def test_fail_closed_dataset_ingestion_empty_raises(tmp_path: Path):
         )
 
 
-def test_zero_leakage_gate_comprehensive(tmp_path: Path):
-    """Verifies zero leakage against all variants of showdown-clicks-dev and held-out benchmarks."""
+def test_production_step3_launcher_fails_closed_and_checkpoint_marks_image_check_limit():
+    launcher = (Path(repo_root) / "kaggle" / "run_step3_account2.py").read_text(encoding="utf-8")
+    trainer = (Path(repo_root) / "kaggle" / "train_vla_gui_actor.py").read_text(encoding="utf-8")
+    assert '"--fail-closed"' in launcher
+    assert '"heldout_image_fingerprint_check": "not_performed"' in trainer
+    assert '"ingested_source_counts": dict(full_dataset.source_counts)' in trainer
+
+
+def test_metadata_marker_filter_blocks_known_heldout_names(tmp_path: Path):
+    """Verifies metadata-marker filtering; this does not claim image-level deduplication."""
     sample_jsonl = tmp_path / "leakage_test.jsonl"
     records = [
         # Valid training samples
@@ -232,6 +240,7 @@ def test_golden_directory_clean_skip_and_normalization(tmp_path: Path):
     missing_dir = tmp_path / "missing_golden"
     ds = GroundingDataset(dataset_paths=[str(missing_dir)], allow_synthetic_fallback=True)
     assert len(ds) == 1000  # Fallback triggered cleanly without crash
+    assert ds.source_counts["synthetic"] == 1000
 
     # 2. Existing golden directory with mixed pixel and normalized coords + leakage
     golden_dir = tmp_path / "golden"

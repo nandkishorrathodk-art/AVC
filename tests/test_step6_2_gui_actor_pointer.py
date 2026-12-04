@@ -336,11 +336,11 @@ def test_dynamic_image_grid_thw_non_square_alignment():
 
 
 # --------------------------------------------------------------------------- #
-# 8. Fail-Closed Dataset Ingestion & Zero-Leakage Gate
+# 8. Fail-Closed Dataset Ingestion & Metadata-Marker Filter
 # --------------------------------------------------------------------------- #
 
-def test_fail_closed_dataset_ingestion_and_zero_leakage(tmp_path: Path):
-    """Verifies fail-closed dataset gate and held-out showdown-clicks-dev zero leakage."""
+def test_fail_closed_dataset_ingestion_and_metadata_filter(tmp_path: Path):
+    """Verifies empty-ingestion failure and known held-out metadata marker filtering."""
     # 1. Fail-closed: raises RuntimeError if dataset paths are missing and allow_synthetic_fallback=False
     with pytest.raises(RuntimeError, match="Fail-closed dataset gate"):
         GroundingDataset(
@@ -348,7 +348,7 @@ def test_fail_closed_dataset_ingestion_and_zero_leakage(tmp_path: Path):
             allow_synthetic_fallback=False,
         )
 
-    # 2. Zero-leakage gate against showdown-clicks-dev
+    # 2. Metadata-marker filter for showdown-clicks-dev identifiers
     sample_file = tmp_path / "train_sample.jsonl"
     with open(sample_file, "w", encoding="utf-8") as f:
         # Valid sample

@@ -57,6 +57,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("eval.gui_actor")
 
+
+def _gate_eligible(evaluation_role: str, coverage_complete: bool) -> bool:
+    """Only a full-coverage locked test set can produce a confirmatory gate pass."""
+    return evaluation_role == "locked_test" and coverage_complete
+
 HF_RAW_BASE = "https://huggingface.co/datasets/generalagents/showdown-clicks/resolve/main/showdown-clicks-dev"
 CSV_URL = f"{HF_RAW_BASE}/data.csv"
 
@@ -600,6 +605,7 @@ def run_evaluation(
 
         ckpt_file = Path(checkpoint_path)
         if ckpt_file.exists():
+            checkpoint_sha256 = hashlib.sha256(ckpt_file.read_bytes()).hexdigest()
             print(f"Loading adapter weights from checkpoint: {ckpt_file}...")
             ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
             lora_cfg = ckpt.get("lora_config")
@@ -628,6 +634,7 @@ def run_evaluation(
     total_latency_ms = 0.0
     latencies: List[float] = []
     results_detail: List[Dict[str, Any]] = []
+    skipped_samples: List[Dict[str, str]] = []
 
     print(f"\nEvaluating {total_samples} samples across pointer decoding heads...")
     t_start = time.time()
@@ -636,6 +643,7 @@ def run_evaluation(
         sample_id = row.get("id", str(idx))
         img_rel = row.get("image") or row.get("image_rel_path") or row.get("image_path")
         if not img_rel:
+            skipped_samples.append({"id": str(sample_id), "reason": "missing_image_path"})
             continue
         instruction = row["instruction"]
         x1, y1 = float(row["x1"]), float(row["y1"])
@@ -653,12 +661,14 @@ def run_evaluation(
                 img_file.write_bytes(r_img.content)
             except Exception as e:
                 logger.warning(f"Failed to fetch {img_url}: {e}")
+                skipped_samples.append({"id": str(sample_id), "reason": "image_fetch_failed"})
                 continue
 
         try:
             pil_img = Image.open(img_file).convert("RGB")
         except Exception as e:
             logger.warning(f"Failed to open image {img_file}: {e}")
+            skipped_samples.append({"id": str(sample_id), "reason": "image_decode_failed"})
             continue
 
         # Resize image to canvas size if not in native_size mode
@@ -797,13 +807,15 @@ def run_evaluation(
         })
 
         if (idx + 1) % 25 == 0 or (idx + 1) == total_samples:
-            acc_sub = (sub_strict_hits / (idx + 1)) * 100.0
-            acc_sharp = (sharp_strict_hits / (idx + 1)) * 100.0
-            acc_soft = (soft_strict_hits / (idx + 1)) * 100.0
-            avg_lat = total_latency_ms / (idx + 1)
+            evaluated_so_far = len(results_detail)
+            denom = max(1, evaluated_so_far)
+            acc_sub = (sub_strict_hits / denom) * 100.0
+            acc_sharp = (sharp_strict_hits / denom) * 100.0
+            acc_soft = (soft_strict_hits / denom) * 100.0
+            avg_lat = total_latency_ms / denom
             print(
-                f"[{idx + 1:3d}/{total_samples}] "
-                f"Subpixel (Argmax): {acc_sub:5.2f}% ({sub_strict_hits}/{idx + 1}) | "
+                f"[{evaluated_so_far:3d}/{total_samples} evaluated] "
+                f"Subpixel (Argmax): {acc_sub:5.2f}% ({sub_strict_hits}/{evaluated_so_far}) | "
                 f"Sharpened (T={temperature}): {acc_sharp:5.2f}% | "
                 f"Soft Centroid: {acc_soft:5.2f}% | "
                 f"Latency: {avg_lat:5.1f}ms/step"
@@ -811,6 +823,9 @@ def run_evaluation(
 
     elapsed_sec = time.time() - t_start
     evaluated_count = len(results_detail)
+    coverage_complete = evaluated_count == total_samples
+    evaluation_role = "development"
+    gate_eligible = _gate_eligible(evaluation_role, coverage_complete)
 
     acc_sub = (sub_strict_hits / max(1, evaluated_count)) * 100.0
     acc_sub_15 = (sub_15_hits / max(1, evaluated_count)) * 100.0
@@ -836,7 +851,7 @@ def run_evaluation(
         "benchmark": "generalagents/showdown-clicks-dev",
         "model_name": model_name,
         "checkpoint": str(checkpoint_path),
-        "checkpoint_sha256": checkpoint_sha256 if is_ms_gui_actor else None,
+        "checkpoint_sha256": checkpoint_sha256,
         "checkpoint_loaded_tensors": (
             int(checkpoint_load["loaded_tensors"])
             if is_ms_gui_actor and checkpoint_load is not None
@@ -849,6 +864,15 @@ def run_evaluation(
             else "single_pass_pointer"
         ),
         "total_samples": evaluated_count,
+        "requested_samples": total_samples,
+        "evaluated_samples": evaluated_count,
+        "skipped_samples": skipped_samples,
+        "skipped_count": len(skipped_samples),
+        "coverage_complete": coverage_complete,
+        "evaluation_role": evaluation_role,
+        "confirmatory": False,
+        "strategy_selection_uses_evaluation_set": True,
+        "gate_eligible": gate_eligible,
         "elapsed_seconds": round(elapsed_sec, 2),
         "resolution": {
             "mode": "native" if native_size else "canvas",
@@ -861,7 +885,8 @@ def run_evaluation(
             "accuracy_percent": round(acc_sub, 2),
             "hit_15px_percent": round(acc_sub_15, 2),
             "wilson_95_ci": wilson_sub,
-            "pass_gate_65_pct": acc_sub >= 65.0,
+            "development_threshold_met": acc_sub >= 65.0,
+            "pass_gate_65_pct": gate_eligible and acc_sub >= 65.0,
         },
         "sharpened_centroid": {
             "name": f"sharpened_attention_centroid_T_{temperature}",
@@ -869,7 +894,8 @@ def run_evaluation(
             "accuracy_percent": round(acc_sharp, 2),
             "hit_15px_percent": round(acc_sharp_15, 2),
             "wilson_95_ci": wilson_sharp,
-            "pass_gate_65_pct": acc_sharp >= 65.0,
+            "development_threshold_met": acc_sharp >= 65.0,
+            "pass_gate_65_pct": gate_eligible and acc_sharp >= 65.0,
         },
         "soft_centroid": {
             "name": "soft_unsharpened_centroid_T_1.0",
@@ -877,12 +903,15 @@ def run_evaluation(
             "accuracy_percent": round(acc_soft, 2),
             "hit_15px_percent": round(acc_soft_15, 2),
             "wilson_95_ci": wilson_soft,
-            "pass_gate_65_pct": acc_soft >= 65.0,
+            "development_threshold_met": acc_soft >= 65.0,
+            "pass_gate_65_pct": gate_eligible and acc_soft >= 65.0,
         },
         "latency_telemetry": {
+            "scope": "model_inference_call_only; excludes image fetch, decode, resize, capture, and action safety checks",
             "mean_ms": round(mean_lat, 2),
             "p50_ms": round(p50_lat, 2),
             "p90_ms": round(p90_lat, 2),
+            "p95_ms": round(latencies[min(len(latencies) - 1, max(0, math.ceil(0.95 * len(latencies)) - 1))], 2) if latencies else 0.0,
             "speedup_vs_autoregressive_baseline": round(3580.4 / max(0.1, mean_lat), 1),
         },
         "predictions": results_detail,
@@ -892,12 +921,14 @@ def run_evaluation(
     print("  FINAL EVALUATION REPORT: STEP 6.2 GUI-ACTOR POINTER  ")
     print("=" * 80)
     print(f"Evaluated Samples:              {evaluated_count}/{total_samples}")
+    if not coverage_complete:
+        print(f"Coverage incomplete: {len(skipped_samples)} samples skipped; benchmark gate cannot pass.")
     print(f"Subpixel (Argmax + Offset):     {acc_sub:.2f}% (Wilson 95% CI: [{wilson_sub[0]}%, {wilson_sub[1]}%]) | 15px: {acc_sub_15:.2f}%")
     print(f"Sharpened Centroid (T={temperature}): {acc_sharp:.2f}% (Wilson 95% CI: [{wilson_sharp[0]}%, {wilson_sharp[1]}%]) | 15px: {acc_sharp_15:.2f}%")
     print(f"Soft Centroid (T=1.0):          {acc_soft:.2f}% (Wilson 95% CI: [{wilson_soft[0]}%, {wilson_soft[1]}%]) | 15px: {acc_soft_15:.2f}%")
     print(f"Latency per Step:               {mean_lat:.2f}ms (P50: {p50_lat:.2f}ms, P90: {p90_lat:.2f}ms)")
     print(f"Inference Acceleration:         {3580.4 / max(0.1, mean_lat):.1f}x faster than autoregressive base model")
-    gate_str = "PASS (>= 65.0%)" if best_strict >= 65.0 else "PENDING (< 65.0%)"
+    gate_str = "PASS (>= 65.0%)" if gate_eligible and best_strict >= 65.0 else "NOT CONFIRMATORY (development set; locked full-coverage test required)"
     print(f"Milestone Gate ({best_strategy}): {gate_str}")
     print("=" * 80)
 

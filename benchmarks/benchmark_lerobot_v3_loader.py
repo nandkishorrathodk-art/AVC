@@ -131,25 +131,40 @@ def run_lerobot_v3_loader_benchmark(
             num_workers=max(0, int(num_workers)),
         )
 
-        batch_latencies_ms: List[float] = []
+        loader_wait_latencies_ms: List[float] = []
+        batch_consume_latencies_ms: List[float] = []
         total_frames_yielded = 0
         t_iter_start = time.perf_counter()
         for _ in range(max(1, int(epochs))):
-            for batch in loader:
-                b_t0 = time.perf_counter()
+            iterator = iter(loader)
+            while True:
+                wait_start = time.perf_counter()
+                try:
+                    batch = next(iterator)
+                except StopIteration:
+                    break
+                loader_wait_latencies_ms.append((time.perf_counter() - wait_start) * 1000.0)
+
+                consume_start = time.perf_counter()
                 imgs = batch["image"]
                 if imgs.ndim != 4 or tuple(imgs.shape[1:]) != (3, int(target_size[0]), int(target_size[1])):
                     raise AssertionError(f"Unexpected batch image shape: {tuple(imgs.shape)}")
                 total_frames_yielded += int(imgs.shape[0])
-                batch_latencies_ms.append((time.perf_counter() - b_t0) * 1000.0)
+                batch_consume_latencies_ms.append((time.perf_counter() - consume_start) * 1000.0)
         total_iter_s = max(1e-6, time.perf_counter() - t_iter_start)
 
-        arr_ms = np.array(batch_latencies_ms, dtype=np.float64)
-        p50_ms = float(np.percentile(arr_ms, 50)) if len(arr_ms) else 0.0
-        p95_ms = float(np.percentile(arr_ms, 95)) if len(arr_ms) else 0.0
+        wait_arr_ms = np.array(loader_wait_latencies_ms, dtype=np.float64)
+        consume_arr_ms = np.array(batch_consume_latencies_ms, dtype=np.float64)
+        wait_p50_ms = float(np.percentile(wait_arr_ms, 50)) if len(wait_arr_ms) else 0.0
+        wait_p95_ms = float(np.percentile(wait_arr_ms, 95)) if len(wait_arr_ms) else 0.0
+        wait_p99_ms = float(np.percentile(wait_arr_ms, 99)) if len(wait_arr_ms) else 0.0
+        consume_p50_ms = float(np.percentile(consume_arr_ms, 50)) if len(consume_arr_ms) else 0.0
+        consume_p95_ms = float(np.percentile(consume_arr_ms, 95)) if len(consume_arr_ms) else 0.0
         frames_per_sec = float(total_frames_yielded) / total_iter_s
-        batches_per_sec = float(len(batch_latencies_ms)) / total_iter_s
-        loader_overhead_pct = (p50_ms / max(1e-3, simulated_step_compute_ms)) * 100.0
+        batches_per_sec = float(len(loader_wait_latencies_ms)) / total_iter_s
+        end_to_end_s = max(1e-6, shard_decode_s + total_iter_s)
+        end_to_end_fps = float(total_frames_yielded) / end_to_end_s
+        loader_overhead_pct = (wait_p50_ms / max(1e-3, simulated_step_compute_ms)) * 100.0
 
         return {
             "benchmark": "phase2_lerobot_v3_loader",
@@ -164,10 +179,15 @@ def run_lerobot_v3_loader_benchmark(
             "shard_decode_s": round(shard_decode_s, 4),
             "total_frames_yielded": total_frames_yielded,
             "total_iter_s": round(total_iter_s, 4),
+            "end_to_end_s_including_shard_decode": round(end_to_end_s, 4),
             "decoded_frames_per_sec": round(frames_per_sec, 2),
+            "end_to_end_decoded_frames_per_sec": round(end_to_end_fps, 2),
             "batches_per_sec": round(batches_per_sec, 2),
-            "batch_consume_p50_ms": round(p50_ms, 3),
-            "batch_consume_p95_ms": round(p95_ms, 3),
+            "loader_wait_p50_ms": round(wait_p50_ms, 3),
+            "loader_wait_p95_ms": round(wait_p95_ms, 3),
+            "loader_wait_p99_ms": round(wait_p99_ms, 3),
+            "batch_consume_p50_ms": round(consume_p50_ms, 3),
+            "batch_consume_p95_ms": round(consume_p95_ms, 3),
             "estimated_loader_overhead_pct": round(loader_overhead_pct, 2),
             "target_gpu_fps": 120.0,
             "clears_120fps_target": bool(frames_per_sec > 120.0),

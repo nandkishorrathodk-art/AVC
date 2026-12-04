@@ -378,6 +378,47 @@ def test_win_key_mapping_and_non_overwriting_shards(tmp_path):
     assert all(len(step.image_bytes) > 0 for step in reloaded[0])
 
 
+def test_mp4_shard_decode_uses_fast_jpeg_encoder_without_swapping_rgb(tmp_path):
+    import io
+    from PIL import Image
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
+
+    pytest.importorskip("cv2")
+    pytest.importorskip("pyarrow")
+
+    def png_bytes(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (96, 64), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    base_ns = 5_000_000_000
+    episode = [
+        LeRobotV3TrajectoryEpisode(
+            episode_id="ep_rgb_order",
+            step_index=i,
+            video_frame_index=i,
+            frame_present_ns=base_ns + i * 33_000_000,
+            action_event_ns=base_ns + i * 33_000_000 + 2_000_000,
+            screen_width=96,
+            screen_height=64,
+            action_kind=0,
+            target_xy=(0.5, 0.5),
+            image_bytes=png_bytes(color),
+        )
+        for i, color in enumerate(((220, 30, 20), (20, 30, 220)))
+    ]
+    save_lerobot_v3_shards([episode], tmp_path / "mp4_rgb", video_mp4=True)
+    reloaded = load_lerobot_v3_shards(tmp_path / "mp4_rgb")
+    assert len(reloaded) == 1 and len(reloaded[0]) == 2
+
+    decoded_means = []
+    for step in reloaded[0]:
+        with Image.open(io.BytesIO(step.image_bytes)) as image:
+            decoded_means.append(np.asarray(image.convert("RGB"), dtype=np.float32).mean((0, 1)))
+    assert decoded_means[0][0] > decoded_means[0][2] * 3
+    assert decoded_means[1][2] > decoded_means[1][0] * 3
+
+
 def test_grounding_dataset_ingests_lerobot_v3_mp4_shards(tmp_path):
     """Verifies kaggle.train_vla_gui_actor.GroundingDataset ingests LeRobot v3 parquet+mp4 recordings."""
     import copy

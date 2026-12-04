@@ -52,21 +52,40 @@ class ContaminationError(RuntimeError):
 class ContaminationFirewall:
     """Strict gatekeeper preventing any held-out evaluation sample from leaking into training."""
 
-    def __init__(self, held_out_csv_path: Optional[str] = None) -> None:
+    def __init__(self, held_out_csv_path: Optional[str] = None, *, require_complete_hashes: bool = False) -> None:
         self.blocked_ids: Set[str] = set()
         self.blocked_image_names: Set[str] = set()
         self.blocked_hashes: Set[str] = set()
+        missing_hashes: List[str] = []
 
-        if held_out_csv_path and os.path.exists(held_out_csv_path):
+        if held_out_csv_path and not os.path.isfile(held_out_csv_path):
+            raise FileNotFoundError(
+                f"Held-out manifest is required for the contamination firewall: {held_out_csv_path}. "
+                "Pass held_out_csv=None only for an explicitly non-production dataset build."
+            )
+        if held_out_csv_path:
+            manifest_root = Path(held_out_csv_path).resolve().parent
             with open(held_out_csv_path, "r", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     self.blocked_ids.add(row["id"].strip())
-                    img_name = Path(row["image"]).name
+                    image_rel = Path(row["image"])
+                    img_name = image_rel.name
                     self.blocked_image_names.add(img_name)
+                    held_out_image = manifest_root / image_rel
+                    if held_out_image.is_file():
+                        self.blocked_hashes.add(hashlib.sha256(held_out_image.read_bytes()).hexdigest())
+                    else:
+                        missing_hashes.append(str(image_rel))
+            if require_complete_hashes and missing_hashes:
+                raise FileNotFoundError(
+                    f"Contamination firewall could hash only {len(self.blocked_hashes)}/"
+                    f"{len(self.blocked_ids)} held-out images; first missing: {missing_hashes[:5]}"
+                )
             logger.info(
                 f"ContaminationFirewall initialized: {len(self.blocked_ids)} blocked IDs, "
-                f"{len(self.blocked_image_names)} blocked image signatures from {held_out_csv_path}."
+                f"{len(self.blocked_image_names)} blocked image names, and "
+                f"{len(self.blocked_hashes)} image hashes from {held_out_csv_path}."
             )
 
     def verify_sample(self, sample_id: str, image_path: Optional[str] = None, image_bytes: Optional[bytes] = None) -> None:
@@ -140,7 +159,7 @@ class VLADataEngine:
     def __init__(
         self,
         output_dir: str = "data/vla_dataset",
-        held_out_csv: str = "data/showdown-clicks-dev/data.csv",
+        held_out_csv: Optional[str] = "data/showdown-clicks-dev/data.csv",
         max_pixels: int = MAX_PIXELS_CEILING,
         seed: int = 42,
         provenance_manifest: str = DEFAULT_PROVENANCE_MANIFEST,
@@ -150,7 +169,7 @@ class VLADataEngine:
         self.images_dir = self.output_dir / "images"
         self.images_dir.mkdir(parents=True, exist_ok=True)
 
-        self.firewall = ContaminationFirewall(held_out_csv)
+        self.firewall = ContaminationFirewall(held_out_csv, require_complete_hashes=bool(held_out_csv))
         self.provenance_gate = DataProvenanceGate(provenance_manifest)
         self.approved_sources: List[str] = []
         self.max_pixels = max_pixels
@@ -334,13 +353,27 @@ class VLADataEngine:
         return ingested
 
     def export_splits(self, train_ratio: float = 0.90) -> Tuple[int, int]:
-        """Shuffles and exports dataset into train.jsonl and val.jsonl."""
-        random.shuffle(self.samples)
+        """Split by source image so annotations from one frame cannot cross splits."""
+        if not 0.0 < train_ratio < 1.0:
+            raise ValueError("train_ratio must be strictly between 0 and 1")
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for sample in self.samples:
+            # One source frame can have several target annotations. Keep all
+            # those rows together to avoid frame-level validation leakage.
+            group_key = str(sample.get("image") or sample.get("id") or id(sample))
+            groups.setdefault(group_key, []).append(sample)
+        group_keys = list(groups)
+        random.Random(self.seed).shuffle(group_keys)
+        target_train = int(round(len(self.samples) * train_ratio))
+        train_groups: Set[str] = set()
+        train_count = 0
+        for key in group_keys:
+            if train_count < target_train and len(train_groups) < len(group_keys):
+                train_groups.add(key)
+                train_count += len(groups[key])
+        train_set = [sample for key in group_keys if key in train_groups for sample in groups[key]]
+        val_set = [sample for key in group_keys if key not in train_groups for sample in groups[key]]
         total = len(self.samples)
-        split_idx = int(round(total * train_ratio))
-
-        train_set = self.samples[:split_idx]
-        val_set = self.samples[split_idx:]
 
         train_path = self.output_dir / "train.jsonl"
         val_path = self.output_dir / "val.jsonl"
@@ -360,12 +393,17 @@ class VLADataEngine:
             "train_samples": len(train_set),
             "val_samples": len(val_set),
             "train_ratio": train_ratio,
+            "split_group": "image_path",
+            "split_group_overlap": 0,
             "max_pixels_ceiling": self.max_pixels,
             "canonical_resolution": [CANONICAL_W, CANONICAL_H],
             "action_distribution": self.action_counts,
             "contamination_firewall": {
-                "status": "PASSED",
+                "status": "PASSED" if self.firewall.blocked_ids or self.firewall.blocked_image_names or self.firewall.blocked_hashes else "DISABLED_EXPLICITLY",
                 "held_out_benchmark": "generalagents/showdown-clicks-dev",
+                "blocked_ids": len(self.firewall.blocked_ids),
+                "blocked_image_names": len(self.firewall.blocked_image_names),
+                "blocked_image_hashes": len(self.firewall.blocked_hashes),
                 "leakage_count": 0,
             },
             "provenance_gate": {
@@ -391,6 +429,12 @@ def main() -> None:
     parser.add_argument("--output-dir", type=str, default="data/vla_dataset", help="Output directory")
     parser.add_argument("--manifest", type=str, default="data/manifest.json", help="Path to data/manifest.json")
     parser.add_argument("--screens", type=str, default="data/screens", help="Path to data/screens")
+    parser.add_argument(
+        "--held-out-csv",
+        type=str,
+        default="data/showdown-clicks-dev/data.csv",
+        help="Required held-out manifest used by the contamination firewall",
+    )
     parser.add_argument("--synth-count", type=int, default=2000, help="Synthetic workflow sample count")
     parser.add_argument(
         "--provenance-manifest",
@@ -402,6 +446,7 @@ def main() -> None:
 
     engine = VLADataEngine(
         output_dir=args.output_dir,
+        held_out_csv=args.held_out_csv,
         provenance_manifest=args.provenance_manifest,
     )
     engine.ingest_windows11_manifest(args.manifest, args.screens)

@@ -725,3 +725,27 @@ trainable pointer topology; token pruning off; `max_pixels=1003520`;
 The mixed sequential training path now inserts grounding examples only between complete Windows episode blocks. Windows rows within each block stay chronological and contiguous for `RollingMemoryState`; the interleaver rejects a Windows episode ID that reappears after another block. Non-sequential training retains row-level mixing.
 
 The Step 4 runner now defaults to 50 pretrained pointer/LoRA warmup optimizer steps and a backbone/pointer LoRA learning rate of `0.1 * heads_lr` (`3e-5` at the default `3e-4` head LR). `AVCS_STEP4_HEAD_WARMUP_STEPS` and `AVCS_STEP4_BACKBONE_LR` remain configurable. These safeguards address the Stage 2 forgetting risk; they do not prove accuracy recovery. Targeted regression tests cover episode contiguity, invalid split blocks, default optimizer settings, and overrides. No Kaggle GPU training was launched for this change.
+
+## Evaluation integrity corrections (2026-12-04)
+
+Stage 3 checkpoint selection no longer prefers per-epoch Showdown-Clicks-Dev
+performance. The benchmark can remain enabled as development telemetry, but
+only held-out Windows validation metrics (or the training validation fallback)
+select a checkpoint. The Showdown evaluator reports incomplete image coverage
+explicitly and never calls this development-set run a confirmatory Gate 1 pass.
+Confirmatory Gate 1 evidence requires a separate, locked test set and complete
+sample coverage. The auxiliary VLA dataset prep tool now fails if its configured
+held-out manifest or any referenced frame is missing, hashes held-out image
+bytes, and splits by source image, preventing multiple annotations from the
+same frame crossing train/validation. The local Showdown manifest has 557/557
+frames available. No cloud training run was launched.
+
+The main Stage 3 trainer also now records ingested sample counts by source,
+explicit synthetic sample count, and the limitation that it performs no
+held-out image fingerprint check. Its production launcher passes
+`--fail-closed`; the fallback remains available for explicit offline/test
+paths and is tagged `source=synthetic` if used. Thus metadata-marker filtering
+is no longer described as proof of zero image-level contamination. The
+Showdown evaluator binds AVCS and GUI-Actor reports to the checkpoint file's
+SHA-256 and labels its per-sample model-call timing scope separately from the
+captured-frame-to-action full loop.

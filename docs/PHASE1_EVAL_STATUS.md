@@ -1,5 +1,39 @@
 # Phase 1 evaluation status
 
+## Evaluation integrity corrections (2026-12-04)
+
+`generalagents/showdown-clicks-dev` is a development benchmark. Stage 3 no
+longer uses its per-epoch score to select the best checkpoint; the evaluator
+marks reports as `evaluation_role=development`, reports requested/evaluated/
+skipped counts, and cannot mark any result confirmatory. A Gate 1 pass requires
+a full-coverage locked test set that was not used for checkpoint or pointer
+strategy selection. Existing Showdown numbers in this document remain useful
+development diagnostics, not confirmatory launch-gate evidence.
+
+The Showdown evaluator now fails the coverage gate if any manifest row is
+skipped because its image path is absent, fetch fails, or decode fails. It also
+reports these rows by ID and reason; accuracy denominators remain the number
+actually evaluated. The evaluator currently chooses the better pointer
+strategy on this same development set, which is explicitly recorded in the
+artifact (`strategy_selection_uses_evaluation_set=true`).
+
+`avcs/data/prepare_vla_dataset.py` now requires the configured held-out CSV to
+exist, unless a caller explicitly opts out with `held_out_csv=None` for a
+non-production build. Its production path also requires every held-out frame
+referenced by that CSV to exist so it can hash and block byte-identical copies;
+the local manifest has 557/557 frame files present. Train/validation splitting
+is grouped by image path so multiple annotations from one frame cannot cross
+the split. This auxiliary prep tool has not been established as the production
+checkpoint-training path.
+
+The main Kaggle trainer's blacklist is metadata-marker filtering only; it does
+not compare source-image fingerprints against the Showdown manifest. It now
+records `heldout_image_fingerprint_check=not_performed` and per-source sample
+counts in each checkpoint. The Step 3 production launcher enables
+`--fail-closed`, preventing its empty-ingestion synthetic fallback. Synthetic
+preflight/fallback samples are tagged and counted explicitly; this correction
+does not establish that historical checkpoints used fallback samples.
+
 ## Current evidence
 
 The Phase 1 harness smoke test verifies protocol serialization, the mock agent

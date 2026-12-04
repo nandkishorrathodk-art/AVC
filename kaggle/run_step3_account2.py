@@ -6,8 +6,7 @@
 3. Runs 2-epoch DDP training (`--model-backend gui_actor_3b`, `batch_size=1`, `grad_accum_steps=4`,
    `lr=3e-4` for new `ParallelActionHeads`+`query_proj`, conservative `--backbone-lr 2e-5` +
    `--head-warmup-steps 50` for pretrained `LoRA`+`multi_patch_pointer_head`).
-4. Runs Epoch 1 & 2 Guard Evals (200-sample `showdown-clicks-dev` @ 1M px + `demo_10..19`
-   10-primitive recall), saving `gui_actor_step6_2_best.pt` strictly on highest Showdown score.
+4. Runs epoch monitoring; only held-out Windows validation metrics select the checkpoint.
 5. Runs Final Best-Checkpoint Evals: full 557/557 `showdown-clicks-dev` @ 1,003,520 px + full
    `demo_10..19` 10-primitive recall, packaging `/kaggle/working/avcs_step3_results.zip`.
 """
@@ -120,7 +119,7 @@ def main() -> None:
         "--lr", "3e-4",
         "--backbone-lr", "2e-5",
         "--head-warmup-steps", "50",
-        "--epoch-showdown-samples", "200",
+        "--fail-closed",
         "--showdown-max-pixels", "1003520",
         "--log-interval", "25",
         "--no-early-abort",

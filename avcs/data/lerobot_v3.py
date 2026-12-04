@@ -1595,10 +1595,19 @@ def load_lerobot_v3_shards(
                     ok, frame_bgr = cap.read()
                     if not ok:
                         break
-                    pil_rgb = Image.fromarray(frame_bgr[:, :, ::-1], mode="RGB")
-                    buf = io.BytesIO()
-                    pil_rgb.save(buf, format="JPEG", quality=85)
-                    frames_jpg.append(buf.getvalue())
+                    encoded_ok, encoded = cv2.imencode(
+                        ".jpg",
+                        frame_bgr,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 85],
+                    )
+                    if encoded_ok:
+                        frames_jpg.append(encoded.tobytes())
+                    else:
+                        # Rare codec failure fallback preserves the previous RGB/PIL path.
+                        pil_rgb = Image.fromarray(frame_bgr[:, :, ::-1], mode="RGB")
+                        buf = io.BytesIO()
+                        pil_rgb.save(buf, format="JPEG", quality=85)
+                        frames_jpg.append(buf.getvalue())
                 cap.release()
                 video_frame_cache[rel] = frames_jpg
         except Exception:

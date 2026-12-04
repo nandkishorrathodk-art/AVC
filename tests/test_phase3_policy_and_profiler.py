@@ -145,3 +145,6 @@ def test_lerobot_v3_loader_benchmark_and_patch_invariants() -> None:
     assert rep["patch_invariants"]["passed"] is True
     assert rep["total_frames_yielded"] == 8
     assert rep["decoded_frames_per_sec"] > 0.0
+    assert rep["loader_wait_p95_ms"] >= rep["loader_wait_p50_ms"]
+    assert rep["batch_consume_p95_ms"] >= rep["batch_consume_p50_ms"]
+    assert rep["end_to_end_decoded_frames_per_sec"] <= rep["decoded_frames_per_sec"]

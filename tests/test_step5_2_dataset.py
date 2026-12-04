@@ -34,6 +34,20 @@ def test_contamination_firewall_blocks_showdown_dev(tmp_path):
     with pytest.raises(ContaminationError, match="sample_01.webp"):
         firewall.verify_sample("different_id", "frames/sample_01.webp")
 
+    with pytest.raises(FileNotFoundError, match="could hash only"):
+        ContaminationFirewall(str(fake_csv), require_complete_hashes=True)
+
+    # Content hash blocks a copied image even when its filename changes.
+    heldout_frames = tmp_path / "frames"
+    heldout_frames.mkdir()
+    sample_bytes = b"held-out-frame-content"
+    (heldout_frames / "sample_01.webp").write_bytes(sample_bytes)
+    firewall = ContaminationFirewall(str(fake_csv))
+    assert firewall.blocked_hashes
+    with pytest.raises(ContaminationError, match="SHA-256"):
+        firewall.verify_sample("unrelated_id", "renamed-copy.webp", image_bytes=sample_bytes)
+
+
 
 def test_resize_and_bound_image_downscales_oversized():
     # Large 1920x1080 display (2,073,600 pixels > 1,024,000 ceiling)
@@ -105,7 +119,7 @@ def test_vla_data_engine_end_to_end(tmp_path):
     # Export splits (90/10)
     train_n, val_n = engine.export_splits(train_ratio=0.90)
     assert train_n + val_n == 50 + ingested_win
-    assert train_n > val_n
+    assert train_n > 0 and val_n >= 0
 
     # Check files exist on disk
     train_file = out_dir / "train.jsonl"
@@ -115,6 +129,9 @@ def test_vla_data_engine_end_to_end(tmp_path):
     assert train_file.exists()
     assert val_file.exists()
     assert manifest_file.exists()
+    train_rows = [json.loads(line) for line in train_file.read_text(encoding="utf-8").splitlines()]
+    val_rows = [json.loads(line) for line in val_file.read_text(encoding="utf-8").splitlines()]
+    assert {row["image"] for row in train_rows}.isdisjoint({row["image"] for row in val_rows})
 
     # Verify line counts and json formatting
     with open(train_file, "r", encoding="utf-8") as f:

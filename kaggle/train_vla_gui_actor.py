@@ -11,7 +11,7 @@ Hardware & Optimization Guardrails:
 2. Dynamic `image_grid_thw` alignment: exact non-square patch grid
    (H_patches, W_patches) = (H_grid // 2, W_grid // 2) matching native screen aspect ratios
    with 512-dim widened projections (~3.98M trainable parameters in `GUIActorPatchPointer` and `ParallelActionHeads`).
-3. Fail-closed dataset ingestion: ingests OS-Atlas / ShowUI-desktop with a zero-leakage gate
+3. Fail-closed dataset ingestion: ingests OS-Atlas / ShowUI-desktop with metadata-marker filtering
    against `showdown-clicks-dev`, failing closed if empty in production, and cleanly skipping missing `golden/` directories.
 4. Multi-resolution `--overfit-sanity` mode: rapid convergence verification across diverse resolutions.
 5. Behavioral cloning, DAgger interactive replay, and RL visual-motor policy gradient training.
@@ -1046,14 +1046,15 @@ class QwenGUIActorModel(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
-# 3. Fail-Closed Grounding Dataset Ingestion (Zero-Leakage Gate)
+# 3. Fail-Closed Grounding Dataset Ingestion (Metadata-Marker Filter)
 # --------------------------------------------------------------------------- #
 
 class GroundingDataset(Dataset):
     """Large-scale desktop grounding dataset supporting OS-Atlas, ShowUI-desktop, and Golden trajectories.
 
-    Strictly enforces:
-    1. Zero leakage against held-out evaluation datasets (showdown-clicks-dev).
+    Enforces:
+    1. Metadata-marker filtering for known held-out evaluation identifiers.
+       Pixel/image-level overlap is not checked by this ingestion path.
     2. Fail-closed error if dataset is empty and allow_synthetic_fallback=False.
     3. Cleanly skips missing golden/ directories without throwing errors.
     """
@@ -1089,6 +1090,7 @@ class GroundingDataset(Dataset):
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
         self.sync_filtered_episode_count = 0
+        self.source_counts: Counter[str] = Counter()
 
         default_local_paths = [
             "/kaggle/input/os-atlas-desktop/train.jsonl",
@@ -1229,9 +1231,15 @@ class GroundingDataset(Dataset):
                     f"paths={dataset_paths}). Production training aborted to prevent zero-sample training."
                 )
 
+        self.source_counts = Counter(
+            str(sample.get("source") or ("windows_lerobot" if sample.get("is_windows") else "unknown_local"))
+            for sample in self.samples
+        )
+
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
-            f"[LEAKAGE GATE] {self.leakage_filtered_count} held-out records filtered; "
+            f"[METADATA FILTER] {self.leakage_filtered_count} held-out marker records filtered; "
+            "image-level overlap check=NOT PERFORMED; "
             f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the strict <5ms Gate 2 sync/validity gate."
         )
 
@@ -1368,6 +1376,7 @@ class GroundingDataset(Dataset):
                         "action_idx": action_idx,
                         "target_xy": target_xy,
                         "image_path": resolved_img,
+                        "source": raw_source or f"local_jsonl:{Path(jsonl_path).name}",
                     })
                 except Exception:
                     continue
@@ -2086,6 +2095,7 @@ class GroundingDataset(Dataset):
                 "image_tensor": mock_img,
                 "image_path": None,
                 "image_id": f"synth_img_{i // max(1, self.max_elements_per_image)}",
+                "source": "synthetic",
             })
 
     def split_train_val(self, val_ratio: float = 0.1, seed: int = 42) -> Tuple["GroundingDataset", "GroundingDataset"]:
@@ -4068,9 +4078,9 @@ def run_ddp_training(
                 except Exception as exc:
                     logger.warning(f"[GUARD-EVAL] Windows recall eval skipped: {exc}")
 
-            if ep_showdown_strict >= 0.0:
-                guard_score = ep_showdown_strict
-            elif ep_win_macro_recall >= 0.0:
+            # Showdown-Clicks-Dev is for development reporting only; it must
+            # never influence per-epoch checkpoint selection.
+            if ep_win_macro_recall >= 0.0:
                 guard_score = ep_win_macro_recall
             elif ep_win_action_acc >= 0.0:
                 guard_score = ep_win_action_acc
@@ -4102,6 +4112,14 @@ def run_ddp_training(
                 "windows_episode_split_disjoint": windows_episode_split_disjoint,
                 "windows_train_sample_count": sum(bool(s.get("is_windows", False)) for s in train_dataset.samples),
                 "windows_val_sample_count": sum(bool(s.get("is_windows", False)) for s in val_dataset.samples),
+                "dataset_provenance": {
+                    "requested_mode": dataset_source,
+                    "ingested_source_counts": dict(full_dataset.source_counts),
+                    "total_ingested_samples": len(full_dataset.samples),
+                    "synthetic_sample_count": int(full_dataset.source_counts.get("synthetic", 0)),
+                    "metadata_marker_filtered_count": int(full_dataset.leakage_filtered_count),
+                    "heldout_image_fingerprint_check": "not_performed",
+                },
             }
             ckpt_file = save_path / f"gui_actor_step6_2_epoch_{global_epoch}.pt"
             torch.save(ckpt_payload, ckpt_file)
@@ -4155,7 +4173,7 @@ def main():
     parser.add_argument("--steps-per-res", type=int, default=35, help="Number of steps per resolution in sanity test")
     parser.add_argument("--nproc", type=int, default=None, help="Number of processes for auto-torchrun")
     parser.add_argument("--no-auto-spawn", action="store_true", help="Disable auto-torchrun spawning")
-    parser.add_argument("--fail-closed", action="store_true", help="Strictly enforce fail-closed dataset ingestion")
+    parser.add_argument("--fail-closed", action="store_true", help="Strictly enforce fail-closed dataset ingestion; production launchers must enable this")
     parser.add_argument(
         "--dataset-source",
         type=str,
@@ -4205,7 +4223,7 @@ def main():
     parser.add_argument("--enable-scroll", action="store_true", help="Supervise continuous scroll_head delta on scroll steps")
     parser.add_argument("--enable-flow-drag", action="store_true", help="Enable and supervise FlowMatchingDragExpert on drag steps")
     parser.add_argument("--enable-key-payload", action="store_true", help="Supervise modifier_head and hid_head on hotkey steps")
-    parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Run N showdown-clicks-dev samples in-memory at epoch end on rank 0 for best-checkpoint selection")
+    parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Development-only Showdown-Clicks-Dev monitoring sample count; never selects checkpoints")
     parser.add_argument("--showdown-max-pixels", type=int, default=1003520, help="Visual max_pixels for epoch-end Showdown guard eval (default: 1003520)")
     args = parser.parse_args()
 
