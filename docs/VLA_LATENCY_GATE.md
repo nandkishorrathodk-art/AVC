@@ -164,3 +164,13 @@ latency-parity claim is supported.
   loading and optimization (`30` dry-run steps on `runs/golden_corpus_verified`,
   loss `45.19->28.47`, `gate3_passed=false`). Full `>=98%` overfit and `<350 ms`
   serving remain blocked on CUDA/H100 + 10–20 Golden episodes.
+
+### Gate 3 session-state eviction safety
+
+Per-session inference locks prevent same-session calls from racing, but active
+session state must also be protected from the bounded LRU store. Eviction now
+selects only sessions with no active or waiting calls. If all retained sessions
+are pinned, a new session request fails explicitly and can be retried after an
+inference finishes; temporal state is not evicted underneath in-flight work.
+This preserves state continuity and makes no inference-latency claim. Regression
+coverage is in `tests/test_vla_engine_sub350ms.py`.

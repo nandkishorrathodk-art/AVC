@@ -55,6 +55,42 @@ from avcs.runtime.vla_server import (
 )
 
 
+class TestSessionMemoryLifecycle(unittest.TestCase):
+    def _engine(self, max_sessions: int) -> FastVLAInferenceEngine:
+        import torch
+
+        engine = FastVLAInferenceEngine(model=torch.nn.Identity(), precision="fp32")
+        engine._max_sessions = max_sessions
+        return engine
+
+    def test_lru_eviction_skips_inference_active_sessions(self):
+        engine = self._engine(max_sessions=2)
+        state_a, _, _ = engine._get_session_state("a")
+        state_b, _, _ = engine._get_session_state("b")
+        lock_b = engine._acquire_session_inference_lock("b")
+        try:
+            state_c, _, _ = engine._get_session_state("c")
+            self.assertIsNotNone(state_c)
+            self.assertEqual(list(engine.session_memories), ["b", "c"])
+            self.assertIs(engine.session_memories["b"], state_b)
+            self.assertNotIn("a", engine.session_memories)
+            self.assertIsNotNone(state_a)
+        finally:
+            engine._release_session_inference_lock("b", lock_b)
+
+    def test_full_capacity_of_active_sessions_rejects_without_dropping_state(self):
+        engine = self._engine(max_sessions=1)
+        state_a, _, _ = engine._get_session_state("a")
+        lock_a = engine._acquire_session_inference_lock("a")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "every retained session is active"):
+                engine._get_session_state("b")
+            self.assertEqual(list(engine.session_memories), ["a"])
+            self.assertIs(engine.session_memories["a"], state_a)
+        finally:
+            engine._release_session_inference_lock("a", lock_a)
+
+
 class TestTurboJPEGOptimizations(unittest.TestCase):
     """Verifies low-latency TurboJPEG buffer optimizations and zero-copy passthrough."""
 

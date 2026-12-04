@@ -562,7 +562,20 @@ class FastVLAInferenceEngine:
         with self._memory_lock:
             if session_id not in self.session_memories:
                 if len(self.session_memories) >= self._max_sessions:
-                    evicted, _ = self.session_memories.popitem(last=False)
+                    evicted = next(
+                        (
+                            candidate
+                            for candidate in self.session_memories
+                            if self._session_lock_users.get(candidate, 0) == 0
+                        ),
+                        None,
+                    )
+                    if evicted is None:
+                        raise RuntimeError(
+                            "VLA session capacity is full and every retained session is active; "
+                            "retry after an inference finishes."
+                        )
+                    self.session_memories.pop(evicted)
                     self._session_cursors.pop(evicted, None)
                     if self._session_lock_users.get(evicted, 0) == 0:
                         self._session_inference_locks.pop(evicted, None)

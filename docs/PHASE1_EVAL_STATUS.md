@@ -20,9 +20,15 @@ remove selection bias or turn this benchmark into a locked test.
 The Showdown evaluator now fails the coverage gate if any manifest row is
 skipped because its image path is absent, fetch fails, or decode fails. It also
 reports these rows by ID and reason; accuracy denominators remain the number
-actually evaluated. The evaluator currently chooses the better pointer
-strategy on this same development set, which is explicitly recorded in the
-artifact (`strategy_selection_uses_evaluation_set=true`).
+actually evaluated. The evaluator now predeclares `subpixel_argmax` as its
+primary pointer metric; the score-maximizing strategy on the evaluated set is
+retained only as a diagnostic (`best_strategy_on_evaluation_set`). New
+artifacts record `primary_strategy_selection_uses_evaluation_set=false`.
+Historical artifacts containing `strategy_selection_uses_evaluation_set=true`
+retain their original meaning and remain post-hoc development diagnostics.
+This removes evaluator-side strategy selection for future reports; it does not
+make Showdown Dev confirmatory or remove the checkpoint-selection risk from
+older runs.
 
 `avcs/data/prepare_vla_dataset.py` now requires the configured held-out CSV to
 exist, unless a caller explicitly opts out with `held_out_csv=None` for a

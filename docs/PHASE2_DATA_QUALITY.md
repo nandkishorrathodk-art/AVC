@@ -33,6 +33,17 @@ strict `<5 ms` threshold and quarantine episodes that fail strict causality or
 freshness. Historical manifests are never trusted directly. Other generic
 diagnostics may still report the separate 25 ms freshness budget.
 
+Golden export also quarantines **all copies** of any repeated `episode_id`.
+The corpus auditor reports duplicate IDs; because identity/provenance is
+ambiguous, export does not choose a passing copy based on shard ordering.
+Resolve the source duplication and rerun the audit before those episodes can
+count toward the Golden corpus.
+
+For exported corpora, the auditor reads per-episode CPU provenance from the
+root `manifest.json` as well as live recorder telemetry from
+`meta/recording_manifest.json`; this keeps the saved reliability and overhead
+values visible during later Golden audits.
+
 Recorder manifests and the Phase 2 Gate 2 report compute nearest-rank P95 percentiles, reporting `atomic_p95_sync_ms`, `all_p95_sync_ms`, and `frame_age_p95_ms`. Five synthetic smoke runs measured QA P95 at `2.000009 ms` (atomic `2.0 ms`) and preserved the exact typed string `hi` in LeRobot v3 Parquet+MP4.
 
 ## Current evidence (2026-11-30)

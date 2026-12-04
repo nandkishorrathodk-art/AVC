@@ -52,6 +52,19 @@ def test_only_complete_locked_test_is_gate_eligible(role, coverage, expected) ->
     assert _MODULE._gate_eligible(role, coverage) is expected
 
 
+def test_primary_pointer_metric_is_predeclared_and_does_not_follow_best_score() -> None:
+    assert _MODULE._primary_pointer_metric(
+        "subpixel_argmax", subpixel=20.0, sharpened=90.0, soft=80.0
+    ) == ("subpixel_argmax", 20.0)
+    assert _MODULE._primary_pointer_metric(
+        "sharpened_centroid", subpixel=90.0, sharpened=20.0, soft=80.0
+    ) == ("sharpened_centroid", 20.0)
+    with pytest.raises(ValueError, match="Unsupported primary pointer strategy"):
+        _MODULE._primary_pointer_metric(
+            "best_on_dev", subpixel=20.0, sharpened=90.0, soft=80.0
+        )
+
+
 def test_custom_checkpoint_restore_requires_all_trainable_tensors_and_hashes_file(tmp_path) -> None:
     class TinyModel(torch.nn.Module):
         def __init__(self):

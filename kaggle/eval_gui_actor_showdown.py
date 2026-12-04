@@ -63,8 +63,23 @@ def _gate_eligible(evaluation_role: str, coverage_complete: bool) -> bool:
     """Only a full-coverage locked test set can produce a confirmatory gate pass."""
     return evaluation_role == "locked_test" and coverage_complete
 
+
+def _primary_pointer_metric(
+    strategy: str, *, subpixel: float, sharpened: float, soft: float
+) -> Tuple[str, float]:
+    """Return the predeclared primary metric; never select it from benchmark results."""
+    metrics = {
+        "subpixel_argmax": subpixel,
+        "sharpened_centroid": sharpened,
+        "soft_centroid": soft,
+    }
+    if strategy not in metrics:
+        raise ValueError(f"Unsupported primary pointer strategy: {strategy}")
+    return strategy, float(metrics[strategy])
+
 HF_RAW_BASE = "https://huggingface.co/datasets/generalagents/showdown-clicks/resolve/main/showdown-clicks-dev"
 CSV_URL = f"{HF_RAW_BASE}/data.csv"
+PRIMARY_POINTER_STRATEGY = "subpixel_argmax"
 
 
 def wilson_interval(successes: int, total: int, z: float = 1.95996) -> Tuple[float, float]:
@@ -897,8 +912,13 @@ def run_evaluation(
     acc_soft_15 = (soft_15_hits / max(1, evaluated_count)) * 100.0
     wilson_soft = wilson_interval(soft_strict_hits, evaluated_count)
 
-    best_strict = max(acc_sub, acc_sharp)
-    best_strategy = "subpixel_argmax" if acc_sub >= acc_sharp else "sharpened_centroid"
+    primary_strategy, primary_accuracy = _primary_pointer_metric(
+        PRIMARY_POINTER_STRATEGY, subpixel=acc_sub, sharpened=acc_sharp, soft=acc_soft
+    )
+    best_strategy = max(
+        (("subpixel_argmax", acc_sub), ("sharpened_centroid", acc_sharp), ("soft_centroid", acc_soft)),
+        key=lambda item: item[1],
+    )[0]
 
     latencies.sort()
     p50_lat = latencies[len(latencies) // 2] if latencies else 0.0
@@ -925,7 +945,7 @@ def run_evaluation(
         "coverage_complete": coverage_complete,
         "evaluation_role": evaluation_role,
         "confirmatory": False,
-        "strategy_selection_uses_evaluation_set": True,
+        "primary_strategy_selection_uses_evaluation_set": False,
         "gate_eligible": gate_eligible,
         "confidence_interval_config": {
             "wilson_z": 1.95996,
@@ -938,7 +958,9 @@ def run_evaluation(
             "mode": "native" if native_size else "canvas",
             "canvas_size": None if native_size else [eval_w, eval_h],
         },
-        "best_strategy": best_strategy,
+        "primary_strategy": primary_strategy,
+        "primary_accuracy_percent": round(primary_accuracy, 2),
+        "best_strategy_on_evaluation_set": best_strategy,
         "subpixel_argmax": {
             "name": "subpixel_argmax_plus_offset",
             "hits": sub_strict_hits,
@@ -997,8 +1019,9 @@ def run_evaluation(
     print(f"Soft Centroid (T=1.0):          {acc_soft:.2f}% (Wilson 95% CI: [{wilson_soft[0]}%, {wilson_soft[1]}%]) | 15px: {acc_soft_15:.2f}%")
     print(f"Latency per Step:               {mean_lat:.2f}ms (P50: {p50_lat:.2f}ms, P90: {p90_lat:.2f}ms)")
     print(f"Inference Acceleration:         {3580.4 / max(0.1, mean_lat):.1f}x faster than autoregressive base model")
-    gate_str = "PASS (>= 65.0%)" if gate_eligible and best_strict >= 65.0 else "NOT CONFIRMATORY (development set; locked full-coverage test required)"
-    print(f"Milestone Gate ({best_strategy}): {gate_str}")
+    gate_str = "PASS (>= 65.0%)" if gate_eligible and primary_accuracy >= 65.0 else "NOT CONFIRMATORY (development set; locked full-coverage test required)"
+    print(f"Primary Metric ({primary_strategy}): {primary_accuracy:.2f}%")
+    print(f"Milestone Gate ({primary_strategy}): {gate_str}")
     print("=" * 80)
 
     out_file = Path(output_path)

@@ -2143,8 +2143,10 @@ def _inspect_manifest_cpu_overhead(
     *,
     max_cpu_overhead_pct: float = 2.0,
 ) -> Dict[str, Any]:
-    """Inspects `meta/recording_manifest.json` (if present) for CPU overhead telemetry without writing."""
+    """Inspects recorder or exported corpus manifests for CPU telemetry."""
     manifest_path = shard_dir / "meta" / "recording_manifest.json"
+    if not manifest_path.is_file():
+        manifest_path = shard_dir / "manifest.json"
     if not manifest_path.is_file():
         return {
             "manifest_present": False,
@@ -2199,8 +2201,9 @@ def _inspect_manifest_cpu_overhead(
             "reliable_max_cpu_overhead_pct_observed": None,
         }
 
-    has_ep_records = "episode_records" in data and data["episode_records"] is not None
-    ep_records_raw = data.get("episode_records")
+    records_key = "episode_records" if data.get("episode_records") is not None else "episodes"
+    has_ep_records = records_key in data and data[records_key] is not None
+    ep_records_raw = data.get(records_key)
     if has_ep_records and (
         not isinstance(ep_records_raw, list)
         or any(not isinstance(rec, dict) for rec in ep_records_raw)
@@ -2208,7 +2211,7 @@ def _inspect_manifest_cpu_overhead(
         return {
             "manifest_present": True,
             "manifest_valid": False,
-            "manifest_error": "Expected episode_records to be a list of JSON objects",
+            "manifest_error": f"Expected {records_key} to be a list of JSON objects",
             "cpu_metrics_present": False,
             "records": [],
             "by_episode_id": {},
@@ -2319,9 +2322,10 @@ def audit_recording_corpus(
 
     Scans shard directories under `root_dir` with `decode_video_frames=False`,
     validates every episode individually via `QADoctor.validate_episode`, checks
-    `meta/recording_manifest.json` for CPU overhead when present, flags mixed
-    failing+passing shard directories, and aggregates 10-primitive counts across
-    passing episodes. Never creates, modifies, or decodes video files.
+    `meta/recording_manifest.json` or exported `manifest.json` for CPU overhead
+    when present, flags mixed failing+passing shard directories, and aggregates
+    10-primitive counts across passing episodes. Never creates, modifies, or
+    decodes video files.
     """
     if isinstance(sync_target_ms, bool) or not isinstance(sync_target_ms, (int, float)):
         raise ValueError("sync_target_ms must be a finite positive number")
@@ -2605,11 +2609,17 @@ def export_passing_lerobot_v3_corpus(
         min_primitive_count=min_primitive_count,
     )
 
+    # An episode ID must identify exactly one source episode. If multiple
+    # shards claim the same ID, neither copy has unambiguous provenance; do not
+    # silently select whichever shard sorts first into the Golden corpus.
+    duplicate_ids = {str(ep_id) for ep_id in audit.get("duplicate_episode_ids", [])}
     passing_by_shard: Dict[str, List[str]] = {}
     ep_meta_by_id: Dict[str, Dict[str, Any]] = {}
     for ep_rep in audit["episodes"]:
         if ep_rep["passed"]:
             ep_id = str(ep_rep["episode_id"])
+            if ep_id in duplicate_ids:
+                continue
             if ep_id not in ep_meta_by_id:
                 ep_meta_by_id[ep_id] = ep_rep
                 passing_by_shard.setdefault(str(ep_rep["shard_dir"]), []).append(ep_id)
@@ -2645,6 +2655,7 @@ def export_passing_lerobot_v3_corpus(
                 "total_episodes": audit["total_episodes"],
                 "passing_episodes": audit["passing_episodes"],
                 "failing_episodes": audit["failing_episodes"],
+                "duplicate_episode_ids": sorted(duplicate_ids),
             },
             "dest_audit": None,
         }
@@ -2704,6 +2715,12 @@ def export_passing_lerobot_v3_corpus(
         "exported_steps": dest_audit["passing_steps"],
         "target_golden_episodes": int(target_golden_episodes),
         "remaining_episodes_needed": max(0, int(target_golden_episodes) - int(dest_audit["passing_episodes"])),
+        "source_audit": {
+            "total_episodes": audit["total_episodes"],
+            "passing_episodes": audit["passing_episodes"],
+            "failing_episodes": audit["failing_episodes"],
+            "duplicate_episode_ids": sorted(duplicate_ids),
+        },
         "shard_info": shard_info,
         "dest_audit": {
             "passing_episodes": dest_audit["passing_episodes"],

@@ -1171,6 +1171,38 @@ def test_audit_recording_corpus_handles_missing_invalid_and_unreliable_manifests
     assert single["passing_episodes"] == 1
 
 
+def test_audit_reads_cpu_telemetry_from_exported_golden_manifest(tmp_path):
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+
+    shard = tmp_path / "golden"
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_golden_cpu", [ACTION_LEFT_CLICK], sync_ns=3_000_000)],
+        shard,
+        video_mp4=False,
+    )
+    (shard / "manifest.json").write_text(
+        json.dumps({
+            "format": "parquet+mp4",
+            "episode_count": 1,
+            "episodes": [{
+                "episode_id": "ep_golden_cpu",
+                "cpu_overhead_pct_total_capacity": 1.9348,
+                "cpu_metric_reliable": True,
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    report = audit_recording_corpus(shard)
+
+    assert report["cpu_audit"]["manifests_found"] == 1
+    assert report["cpu_audit"]["manifests_with_cpu_metrics"] == 1
+    assert report["cpu_audit"]["reliable_records"] == 1
+    assert report["cpu_audit"]["max_cpu_overhead_pct_observed"] == 1.9348
+    assert report["episodes"][0]["cpu_overhead_pct_total_capacity"] == 1.9348
+    assert report["episodes"][0]["cpu_metric_reliable"] is True
+
+
 def test_audit_corpus_cli_exits_nonzero_on_zero_passing_and_zero_on_pass(monkeypatch, tmp_path, capsys):
     from avcs.data.lerobot_v3 import save_lerobot_v3_shards
 
@@ -1387,5 +1419,35 @@ def test_export_passing_lerobot_v3_corpus_isolates_clean_episodes(tmp_path):
     src_audit = audit_recording_corpus(src_root)
     assert src_audit["total_episodes"] == 2
     assert len(src_audit["mixed_shard_directories"]) == 1
+
+
+def test_export_quarantines_every_copy_of_duplicate_episode_ids(tmp_path):
+    from avcs.data.lerobot_v3 import save_lerobot_v3_shards
+    from avcs.data.native_recorder import export_passing_lerobot_v3_corpus
+
+    source = tmp_path / "duplicate_sources"
+    # Both episodes pass strict sync, but the repeated ID makes source identity
+    # ambiguous. Neither copy is safe to admit into the Golden corpus.
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_duplicate", [ACTION_LEFT_CLICK], sync_ns=3_000_000)],
+        source / "copy_a",
+        video_mp4=False,
+    )
+    save_lerobot_v3_shards(
+        [_make_audit_episode("ep_duplicate", [ACTION_STOP], sync_ns=3_000_000)],
+        source / "copy_b",
+        video_mp4=False,
+    )
+
+    result = export_passing_lerobot_v3_corpus(
+        corpus_root=source,
+        dest_dir=tmp_path / "golden",
+        target_golden_episodes=500,
+    )
+
+    assert result["exported_episodes"] == 0
+    assert result["remaining_episodes_needed"] == 500
+    assert result["source_audit"]["duplicate_episode_ids"] == ["ep_duplicate"]
+    assert result["dest_audit"] is None
 
 
