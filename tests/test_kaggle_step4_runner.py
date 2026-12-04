@@ -91,12 +91,28 @@ def test_step4_training_options_default_to_lora_and_trainable_pointer():
         "lora_layers": 8,
         "lora_r": 16,
         "learning_rate": 3e-4,
-        "backbone_lr": None,
+        "backbone_lr": 3e-5,
+        "head_warmup_steps": 50,
         "freeze_pointer_head": False,
     }
-    assert options == ["--lora-layers", "8", "--lora-r", "16", "--lr", "0.0003"]
+    assert options == [
+        "--lora-layers", "8", "--lora-r", "16", "--lr", "0.0003",
+        "--head-warmup-steps", "50", "--backbone-lr", "3e-05",
+    ]
     assert "--freeze-pointer-head" not in options
-    assert "--backbone-lr" not in options
+
+
+def test_step4_training_options_allow_explicit_warmup_and_backbone_lr_override():
+    config, options = _load_runner().build_step4_training_options({
+        "AVCS_STEP4_HEAD_WARMUP_STEPS": "80",
+        "AVCS_STEP4_BACKBONE_LR": "1e-5",
+    })
+
+    assert config["head_warmup_steps"] == 80
+    assert config["backbone_lr"] == 1e-5
+    assert options[-4:] == [
+        "--head-warmup-steps", "80", "--backbone-lr", "1e-05",
+    ]
 
 
 def test_step4_training_options_reject_frozen_lora_and_zero_backbone_lr():

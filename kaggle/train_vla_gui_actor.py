@@ -2983,6 +2983,46 @@ def _sample_sequential_windows(
     return selected
 
 
+def _interleave_grounding_with_episode_blocks(
+    grounding_samples: Sequence[Dict[str, Any]],
+    windows_samples: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Interleave grounding rows only between complete chronological Windows episodes."""
+    if not windows_samples:
+        return list(grounding_samples)
+
+    blocks: List[List[Dict[str, Any]]] = []
+    seen_episode_ids: set[str] = set()
+    current_id: Optional[str] = None
+    for sample in windows_samples:
+        episode_id = str(sample.get("episode_id") or sample.get("image_id") or "ep")
+        if episode_id != current_id:
+            if episode_id in seen_episode_ids:
+                raise ValueError(
+                    "Sequential Windows samples must contain one contiguous block per episode; "
+                    f"episode {episode_id!r} reappeared after another episode"
+                )
+            seen_episode_ids.add(episode_id)
+            blocks.append([])
+            current_id = episode_id
+        blocks[-1].append(sample)
+
+    windows_total = len(windows_samples)
+    grounding_total = len(grounding_samples)
+    mixed: List[Dict[str, Any]] = []
+    grounding_cursor = 0
+    windows_consumed = 0
+    for block in blocks:
+        windows_consumed += len(block)
+        target_grounding = round(windows_consumed * grounding_total / windows_total)
+        target_grounding = min(grounding_total, max(grounding_cursor, target_grounding))
+        mixed.extend(grounding_samples[grounding_cursor:target_grounding])
+        grounding_cursor = target_grounding
+        mixed.extend(block)
+    mixed.extend(grounding_samples[grounding_cursor:])
+    return mixed
+
+
 def build_mixed_train_val(
     full_dataset: GroundingDataset,
     *,
@@ -3089,20 +3129,23 @@ def build_mixed_train_val(
     if not sequential_episodes:
         rng.shuffle(balanced_win)
 
-    mixed_train: List[Dict[str, Any]] = []
-    # Deterministically interleave Windows OS batches into grounding stream
-    n_g = len(base_ground)
-    n_w = len(balanced_win)
-    w_idx = 0
-    for g_idx, g_item in enumerate(base_ground):
-        mixed_train.append(g_item)
-        target_w_so_far = int(round(((g_idx + 1) / float(max(1, n_g))) * n_w))
-        while w_idx < target_w_so_far and w_idx < n_w:
+    if sequential_episodes:
+        mixed_train = _interleave_grounding_with_episode_blocks(base_ground, balanced_win)
+    else:
+        # Non-sequential training intentionally mixes individual Windows rows.
+        mixed_train = []
+        n_g = len(base_ground)
+        n_w = len(balanced_win)
+        w_idx = 0
+        for g_idx, g_item in enumerate(base_ground):
+            mixed_train.append(g_item)
+            target_w_so_far = int(round(((g_idx + 1) / float(max(1, n_g))) * n_w))
+            while w_idx < target_w_so_far and w_idx < n_w:
+                mixed_train.append(balanced_win[w_idx])
+                w_idx += 1
+        while w_idx < n_w:
             mixed_train.append(balanced_win[w_idx])
             w_idx += 1
-    while w_idx < n_w:
-        mixed_train.append(balanced_win[w_idx])
-        w_idx += 1
 
     train_ds.samples = mixed_train
     if windows_val_samples:

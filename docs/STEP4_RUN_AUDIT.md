@@ -719,3 +719,9 @@ trainable pointer topology; token pruning off; `max_pixels=1003520`;
   `kaggle/run_gate1_gate3_cloud_gpu.py` were moved from `/kaggle/working/` to
   `/tmp/` so cache lock files do not break `kaggle kernels output`, and result
   ZIP bundling was wrapped in `finally` so Tasks 1–4 artifacts always bundle cleanly.
+
+## Stage 2 trainer corrections (2026-12-04)
+
+The mixed sequential training path now inserts grounding examples only between complete Windows episode blocks. Windows rows within each block stay chronological and contiguous for `RollingMemoryState`; the interleaver rejects a Windows episode ID that reappears after another block. Non-sequential training retains row-level mixing.
+
+The Step 4 runner now defaults to 50 pretrained pointer/LoRA warmup optimizer steps and a backbone/pointer LoRA learning rate of `0.1 * heads_lr` (`3e-5` at the default `3e-4` head LR). `AVCS_STEP4_HEAD_WARMUP_STEPS` and `AVCS_STEP4_BACKBONE_LR` remain configurable. These safeguards address the Stage 2 forgetting risk; they do not prove accuracy recovery. Targeted regression tests cover episode contiguity, invalid split blocks, default optimizer settings, and overrides. No Kaggle GPU training was launched for this change.

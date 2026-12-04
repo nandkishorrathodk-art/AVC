@@ -99,12 +99,19 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
     lora_layers = int(source.get("AVCS_STEP4_LORA_LAYERS", "8"))
     lora_r = int(source.get("AVCS_STEP4_LORA_R", "16"))
     learning_rate = float(source.get("AVCS_STEP4_LR", "3e-4"))
+    head_warmup_steps = int(
+        source.get("AVCS_STEP4_HEAD_WARMUP_STEPS", "50" if lora_layers > 0 else "0")
+    )
     freeze_pointer_head = source.get("AVCS_STEP4_FREEZE_POINTER_HEAD", "0").strip().lower() in {
         "1", "true", "yes", "on"
     }
     backbone_lr_raw = source.get("AVCS_STEP4_BACKBONE_LR")
-    backbone_lr = float(backbone_lr_raw) if backbone_lr_raw is not None else None
-    if lora_layers < 0 or lora_r <= 0 or learning_rate <= 0:
+    backbone_lr = (
+        float(backbone_lr_raw)
+        if backbone_lr_raw is not None
+        else (round(learning_rate * 0.1, 12) if lora_layers > 0 else None)
+    )
+    if lora_layers < 0 or lora_r <= 0 or learning_rate <= 0 or head_warmup_steps < 0:
         raise ValueError("Step 4 training config requires nonnegative LoRA layers and positive rank/LR")
     if freeze_pointer_head and lora_layers > 0:
         raise ValueError("LoRA cannot be enabled while AVCS_STEP4_FREEZE_POINTER_HEAD=1")
@@ -112,6 +119,8 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         raise ValueError("LoRA is enabled but AVCS_STEP4_BACKBONE_LR is not positive")
 
     options = ["--lora-layers", str(lora_layers), "--lora-r", str(lora_r), "--lr", str(learning_rate)]
+    if head_warmup_steps:
+        options.extend(["--head-warmup-steps", str(head_warmup_steps)])
     if freeze_pointer_head:
         options.append("--freeze-pointer-head")
     if backbone_lr is not None:
@@ -121,6 +130,7 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         "lora_r": lora_r,
         "learning_rate": learning_rate,
         "backbone_lr": backbone_lr,
+        "head_warmup_steps": head_warmup_steps,
         "freeze_pointer_head": freeze_pointer_head,
     }
     return config, options

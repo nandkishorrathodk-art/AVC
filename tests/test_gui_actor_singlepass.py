@@ -1131,10 +1131,35 @@ def test_sequential_mixed_grounding_split_holds_out_windows_episodes():
         if sample.get("is_windows"):
             steps_by_episode.setdefault(sample["episode_id"], []).append(sample["step_index"])
     assert all(steps == sorted(steps) for steps in steps_by_episode.values())
+    windows_positions = {}
+    for index, sample in enumerate(train_ds.samples):
+        if sample.get("is_windows"):
+            windows_positions.setdefault(sample["episode_id"], []).append(index)
+    for positions in windows_positions.values():
+        assert positions == list(range(positions[0], positions[-1] + 1))
     assert mod._windows_episode_ids(train_ds.samples) == sorted({
         episode_id.split("::rare_replay_", 1)[0].split("::mix_cycle_", 1)[0]
         for episode_id in train_ids
     })
+
+
+def test_episode_block_interleaver_rejects_split_windows_episode():
+    import importlib.util
+    import pytest
+
+    train_script = Path(__file__).resolve().parent.parent / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_train_episode_interleave", train_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    split_episode = [
+        {"episode_id": "ep_a", "step_index": 0},
+        {"episode_id": "ep_b", "step_index": 0},
+        {"episode_id": "ep_a", "step_index": 1},
+    ]
+    with pytest.raises(ValueError, match="one contiguous block per episode"):
+        mod._interleave_grounding_with_episode_blocks([], split_episode)
 
 
 def test_sequential_sqrt_class_weights_and_mouse_move_cap(tmp_path: Path):
