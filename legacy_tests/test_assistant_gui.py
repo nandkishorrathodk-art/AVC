@@ -4,7 +4,7 @@ The product is an assistant that looks at a screen and talks about it, not a
 control detector. These tests pin that: the default eyes describe a scene and
 name no control, the assistant has no mutating capability by default, and the
 page is a conversation rather than a clicker. The control-grounding path is a
-separate, opt-in thing tested in `tests/test_lexicon_perception.py`.
+separate, opt-in thing tested in `legacy_tests/test_lexicon_perception.py`.
 
 Nothing here is mocked: the scene perception, the kernel, the assistant and the
 FastAPI app are the real ones, because the thing under test is whether the pieces

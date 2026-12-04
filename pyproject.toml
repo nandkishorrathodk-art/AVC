@@ -111,6 +111,7 @@ avcs_sdk = ["py.typed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120

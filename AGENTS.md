@@ -1070,11 +1070,11 @@ tests:
 The `RuleBrain` (offline, no API key) now also fills `text_input` for a type
 request and extracts a key chord, so the whole path is exercisable without an LLM.
 
-Tests: `tests/test_voice_assistant.py` (includes a full-stack turn over a real
+Tests: `legacy_tests/test_voice_assistant.py` (includes a full-stack turn over a real
 local SSE server: SSE brain -> streamed mouth -> eyes -> gate -> `VirtualHand`,
 a multi-turn clarify-then-act conversation, per-op dispatch, and the autonomous
 loop's finish/refuse/closed-loop paths). Full suite: **209 passed, 2 skipped**
-(`tests/test_live_assistant.py` adds 18 for the live-brain wiring below).
+(`legacy_tests/test_live_assistant.py` adds 18 for the live-brain wiring below).
 
 ### Live LLM brain: the key is resolved, not pasted (`avcs/reasoning/credentials.py`)
 
@@ -1298,7 +1298,7 @@ python3 -m avc.lexicon.train --steps 3000 --per-label 24   # ~60 s on 4 CPU core
 python3 -m avc.lexicon.demo --synthetic "save cancel username" --find save
 python3 -m avc.lexicon.example_task                        # a multi-step task, gated
 python3 -m benchmarks.benchmark_avc_lexicon                # the honest numbers
-python3 -m pytest tests/test_avc_lexicon.py -q
+python3 -m pytest legacy_tests/test_avc_lexicon.py -q
 ```
 
 Measured (shipped `runs/weights/avc_lexicon.pt`, 61-label closed vocabulary,
@@ -2059,6 +2059,6 @@ headless container: remarks were produced and rendered, but the browser-side
 microphone path could not be exercised here (no sound card), so hands-free
 listening is code-verified, not end-to-end audio-verified.
 
-Tests: `tests/test_proactive_awareness.py` (20 tests) drives the real loop, the
+Tests: `legacy_tests/test_proactive_awareness.py` (20 tests) drives the real loop, the
 real brain and the real FastAPI app. Full suite: **327 passed, 2 skipped** (with Xvfb `:99 -noreset` running; the skip count rises to 5 when no display is present)
 (after the human-motion, hesitation and self-correction work).

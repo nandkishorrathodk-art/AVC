@@ -2,7 +2,7 @@
 
 This is the *opt-in* path that can read a control label from pixels and ground a
 click; the assistant's default eyes are `ScenePerception` (see
-`tests/test_assistant_gui.py`). These run the real code paths: a real
+`legacy_tests/test_assistant_gui.py`). These run the real code paths: a real
 `LexiconReader` on rendered frames, the real `CapabilityKernel` and the real
 `Assistant`. Nothing here is mocked, because the thing under test is precisely
 whether the pieces agree with each other -- a mock would assert that they do.
