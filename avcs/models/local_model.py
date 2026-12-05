@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
 
 import requests
 
@@ -25,6 +26,20 @@ class AceClientError(RuntimeError):
     pass
 
 logger = logging.getLogger("avcs.ace.local_model")
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True only for an HTTP(S) URL targeting a loopback host."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in ("http", "https")
+        and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+    )
 
 
 _TARGET_STOPWORDS = {
@@ -145,9 +160,18 @@ class EmbeddedVAMRuntime:
             p = Path(self.vla_checkpoint_path)
             if p.exists():
                 try:
+                    import pickle
+
                     import torch
                     from avcs.cortex.model import VLACortexConfig, VLACortexModel
-                    ckpt = torch.load(str(p), map_location=self.device)
+                    try:
+                        ckpt = torch.load(str(p), map_location=self.device, weights_only=True)
+                    except (pickle.UnpicklingError, RuntimeError, TypeError):
+                        logger.warning(
+                            "VLA checkpoint %s carries non-tensor metadata; "
+                            "falling back to legacy unpickling.", p,
+                        )
+                        ckpt = torch.load(str(p), map_location=self.device, weights_only=False)
                     cfg = ckpt.get("config", VLACortexConfig()) if isinstance(ckpt, dict) else VLACortexConfig()
                     model = VLACortexModel(cfg)
                     state_dict = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
@@ -333,6 +357,12 @@ class LocalVAMClient:
             or os.environ.get("AVCS_LOCAL_VAM_ENDPOINT")
             or "http://127.0.0.1:8000/v1"
         )
+        if not _is_loopback_url(raw_endpoint):
+            raise ValueError(
+                "LocalVAMClient endpoint must be a loopback URL "
+                f"(127.0.0.1, localhost, ::1); got {raw_endpoint!r}. "
+                "Screen frames must not leave this machine."
+            )
         self.endpoint = raw_endpoint.rstrip("/")
         if not self.endpoint.endswith("/v1"):
             self.endpoint = f"{self.endpoint}/v1"

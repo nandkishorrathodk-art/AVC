@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import time
+from typing import Optional
 
 import torch
 from torch.utils.data import DataLoader

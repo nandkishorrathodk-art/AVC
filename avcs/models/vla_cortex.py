@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import time
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn

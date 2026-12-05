@@ -97,10 +97,13 @@ def test_format_chatml_instance_schema():
 def test_vla_data_engine_end_to_end(tmp_path):
     from pathlib import Path
     repo_root = Path(__file__).resolve().parent.parent
+    held_out_csv = repo_root / "data" / "showdown-clicks-dev" / "data.csv"
+    if not held_out_csv.exists() or not (held_out_csv.parent / "frames").is_dir():
+        pytest.skip("showdown-clicks-dev frames are not available in this checkout")
     out_dir = tmp_path / "vla_test_output"
     engine = VLADataEngine(
         output_dir=str(out_dir),
-        held_out_csv=str(repo_root / "data" / "showdown-clicks-dev" / "data.csv"),
+        held_out_csv=str(held_out_csv),
         max_pixels=MAX_PIXELS_CEILING,
         seed=123,
     )

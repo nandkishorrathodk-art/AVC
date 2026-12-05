@@ -240,10 +240,23 @@ class TestVLAServerHTTPAndWebSocketEndpoints(unittest.TestCase):
         cls.jpeg_bytes = encode_turbo_jpeg(cls.test_arr, quality=75)
         cls.b64_str = base64.b64encode(cls.jpeg_bytes).decode("utf-8")
 
+    @staticmethod
+    def _install_left_click_handler() -> None:
+        def handler(image, instruction, width, height):
+            return {
+                "action": "left_click",
+                "coordinate": [346, 785],
+                "raw_response": f'{ASSISTANT_PREFILL}346, 785]}}',
+                "latency_ms": 1.0,
+            }
+
+        set_inference_handler(handler)
+
     def tearDown(self):
         set_inference_handler(None)
 
     def test_http_act_success(self):
+        self._install_left_click_handler()
         payload = {
             "instruction": "Click taskbar search",
             "image_base64": self.b64_str,
@@ -259,6 +272,20 @@ class TestVLAServerHTTPAndWebSocketEndpoints(unittest.TestCase):
         self.assertIn("latency_ms", data)
         self.assertIn(ASSISTANT_PREFILL, data["raw_response"])
 
+    def test_http_act_fails_closed_without_model(self):
+        payload = {
+            "instruction": "Click taskbar search",
+            "image_base64": self.b64_str,
+            "width": 1280,
+            "height": 800,
+        }
+        resp = self.client.post("/act", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["action"], "wait")
+        self.assertFalse(data["authorized"])
+        self.assertIsNone(data["coordinate"])
+
     def test_http_act_invalid_base64_error(self):
         payload = {
             "instruction": "Click here",
@@ -270,6 +297,7 @@ class TestVLAServerHTTPAndWebSocketEndpoints(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_websocket_act_binary_streaming(self):
+        self._install_left_click_handler()
         with self.client.websocket_connect("/ws/act?instruction=Click+Start&width=1280&height=800") as ws:
             # Send raw binary JPEG bytes
             ws.send_bytes(self.jpeg_bytes)
@@ -281,6 +309,7 @@ class TestVLAServerHTTPAndWebSocketEndpoints(unittest.TestCase):
             self.assertGreaterEqual(data["latency_ms"], 0.0)
 
     def test_websocket_act_framed_packet_with_header(self):
+        self._install_left_click_handler()
         with self.client.websocket_connect("/ws/act") as ws:
             header = json.dumps({"instruction": "Click taskbar", "width": 1280, "height": 800}).encode("utf-8")
             packet = len(header).to_bytes(4, byteorder="big") + header + self.jpeg_bytes
@@ -292,6 +321,7 @@ class TestVLAServerHTTPAndWebSocketEndpoints(unittest.TestCase):
 
     def test_websocket_persistent_multi_step_streaming(self):
         """Verifies connection persistence over multiple consecutive steps."""
+        self._install_left_click_handler()
         with self.client.websocket_connect("/ws/act?width=1280&height=800") as ws:
             for step in range(5):
                 t0 = time.time()

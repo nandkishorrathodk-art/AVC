@@ -775,7 +775,7 @@ def run_full_suite(
 
     device = torch.device(device_name)
     model = UIObjectnessModel().to(device)
-    state = torch.load(ckpt_p, map_location=device)
+    state = torch.load(ckpt_p, map_location=device, weights_only=True)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 

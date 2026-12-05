@@ -380,6 +380,6 @@ class ArtificialVisualCortex(nn.Module):
 
     def load_weights(self, weights_path: str, strict: bool = False) -> None:
         """Loads trained weights checkpoint into the cortex modules."""
-        state = torch.load(weights_path, map_location="cpu")
+        state = torch.load(weights_path, map_location="cpu", weights_only=True)
         self.load_state_dict(state, strict=strict)
 

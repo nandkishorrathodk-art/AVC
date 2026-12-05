@@ -18,6 +18,7 @@ import ctypes
 from dataclasses import dataclass, field
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,8 +26,10 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple, Union
 import uuid
+
+logger = logging.getLogger(__name__)
 
 import numpy as np
 from PIL import Image

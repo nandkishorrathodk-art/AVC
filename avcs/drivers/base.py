@@ -5,7 +5,6 @@ and telemetry accounting for Claude, OpenAI, and Ollama agents.
 """
 from __future__ import annotations
 
-import abc
 import dataclasses
 import json
 import time
@@ -31,7 +30,7 @@ class StepResult:
     error: Optional[str] = None
 
 
-class BaseAVCSDriver(abc.ABC):
+class BaseAVCSDriver:
     """Abstract driver providing unified tool execution and verification against AVCS."""
 
     def __init__(

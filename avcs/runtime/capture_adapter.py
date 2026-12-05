@@ -262,7 +262,8 @@ class Win32GDICaptureAdapter(BaseCaptureAdapter):
     def grab(self, copy: bool = True, out: Optional[np.ndarray] = None) -> np.ndarray:
         if not self._is_open:
             self.open()
-        assert self._raw_np is not None
+        if self._raw_np is None:
+            raise RuntimeError("Capture buffer is not initialized; open() must succeed first.")
         SRCCOPY = 0x00CC0020
         geo = self._geometry or self.get_geometry()
 
@@ -389,7 +390,8 @@ class Win32GDICaptureAdapter(BaseCaptureAdapter):
         """Capture a physical-screen rectangle directly into the existing GDI buffer."""
         if not self._is_open:
             self.open()
-        assert self._raw_np is not None
+        if self._raw_np is None:
+            raise RuntimeError("Capture buffer is not initialized; open() must succeed first.")
         geo = self._geometry or self.get_geometry()
         left, top, right, bottom = (int(value) for value in rect)
         width, height = right - left, bottom - top

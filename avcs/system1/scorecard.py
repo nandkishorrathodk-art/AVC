@@ -101,11 +101,11 @@ def main() -> None:
         rows = collect(args.root, split)
         frame_cache: dict[str, np.ndarray] = {}
 
-        def frame(fid: str) -> np.ndarray:
-            if fid not in frame_cache:
-                p = os.path.join(args.root, "frames", split, f"{fid}.png")
-                frame_cache[fid] = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
-            return frame_cache[fid]
+        def frame(fid: str, _cache=frame_cache, _split=split) -> np.ndarray:
+            if fid not in _cache:
+                p = os.path.join(args.root, "frames", _split, f"{fid}.png")
+                _cache[fid] = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+            return _cache[fid]
 
         # One forward pass per (frame, query); record everything needed.
         recs = []
@@ -173,11 +173,11 @@ def main() -> None:
         }
 
         # --- per-layout and per-kind ------------------------------------ #
-        def breakdown(key: str) -> dict:
+        def breakdown(key: str, _present=present) -> dict:
             buckets: dict[str, dict] = collections.defaultdict(
                 lambda: {"n": 0, "correct": 0, "in_box": 0, "errs": []}
             )
-            for r in present:
+            for r in _present:
                 b = buckets[r[key]]
                 b["n"] += 1
                 if r.get("cell_dist") == 0:

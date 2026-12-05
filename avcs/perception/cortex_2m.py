@@ -378,7 +378,7 @@ class HumanEye2M:
         self.weights_path: Optional[Path] = None
         if checkpoint_path is not None:
             try:
-                checkpoint = torch.load(checkpoint_path, map_location=self.device)
+                checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=True)
                 state = (
                     checkpoint["model_state_dict"]
                     if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint

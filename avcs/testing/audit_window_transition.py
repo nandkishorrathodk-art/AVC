@@ -333,7 +333,8 @@ def run_empirical_window_transition_audit(
     print(f"Causal Summary:              {verify_res.causal_summary}")
     print(f"Verification Latency:        {verify_res.elapsed_ms:.2f} ms")
 
-    assert verify_res.is_successful, f"Icon click verification for {primary_key} must succeed!"
+    if not verify_res.is_successful:
+        raise RuntimeError(f"Icon click verification for {primary_key} must succeed!")
     results["part1_ripple"] = {
         "target_app": primary_key,
         "status": verify_res.status.value,
@@ -398,7 +399,8 @@ def run_empirical_window_transition_audit(
     settled_motion = motion_telemetry[-1]["mean_motion"]
     print(f"\nPeak Motion Energy during Expansion: {peak_motion:.4f}")
     print(f"Settled Motion Energy at Target Window:  {settled_motion:.4f}")
-    assert peak_motion > 0.02, "Magnocellular engine must detect non-zero optical flow during opening animation!"
+    if peak_motion <= 0.02:
+        raise RuntimeError("Magnocellular engine must detect non-zero optical flow during opening animation!")
     results["part2_motion"] = {
         "target_app": primary_key,
         "peak_motion": peak_motion,
@@ -544,7 +546,8 @@ def run_empirical_window_transition_audit(
     for seq_num, score, stab in reflex_calls:
         print(f"  Reflex Triggered at Packet Seq #{seq_num}: Surprise Score={score:.4f}, Stability='{stab}'")
 
-    assert len(reflex_calls) > 0, "GameReflexController must trigger surprise hook during window transition!"
+    if not reflex_calls:
+        raise RuntimeError("GameReflexController must trigger surprise hook during window transition!")
     results["part5_reflex"] = {
         "reflex_triggers_count": len(reflex_calls),
         "triggers": reflex_calls,

@@ -649,7 +649,7 @@ def main() -> None:
         if not p:
             print("Error: Could not locate weights file.")
             sys.exit(1)
-        state = torch.load(p, map_location=args.device)
+        state = torch.load(p, map_location=args.device, weights_only=True)
         backbone = RealTimeCorticalBackbone(in_channels=3, feature_dim=128)
         aff_head = FastAffordanceHead(in_dim=128, num_classes=3)
         ventral = VentralSemanticStream(in_dim=128, latent_dim=64)

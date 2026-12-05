@@ -708,8 +708,9 @@ class AVCSDesktopApp:
                     fg="#3fb950",
                 ))
             except Exception as exc:
-                self.root.after(0, lambda: self.motor_status_lbl.config(
-                    text=f"Motor alert: {exc}",
+                err_text = f"Motor alert: {exc}"
+                self.root.after(0, lambda msg=err_text: self.motor_status_lbl.config(
+                    text=msg,
                     fg="#f85149",
                 ))
             finally:

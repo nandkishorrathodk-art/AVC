@@ -530,6 +530,7 @@ def test_end_to_end_cpu_dry_run_saves_and_reloads_pruner_checkpoint(tmp_path):
 
 def test_pr1_m001_real_forward_lora0_pruner_receives_grads_without_backbone_graph(monkeypatch):
     """M-001 + VRAM guardrail: real forward() with lora_layers=0 gives token_pruner grads while keeping backbone frozen."""
+    pytest.importorskip("qwen_vl_utils", reason="single-pass forward requires qwen_vl_utils")
     from types import SimpleNamespace
     from PIL import Image
     import torch.nn as nn

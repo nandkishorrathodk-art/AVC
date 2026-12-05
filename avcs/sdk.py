@@ -89,13 +89,15 @@ class HumanEyeClient:
             self.auth_manager = LicenseManager(signing_key=self.signing_key)
 
         if resolved_api_key:
-            assert self.auth_manager is not None
+            if self.auth_manager is None:
+                raise RuntimeError("API key provided but the license manager failed to initialize.")
             data = self.auth_manager.verify_api_key(resolved_api_key)
             self.org_id = data.get("org_id", self.org_id)
             self.tier = data.get("tier", self.tier)
             self.is_authenticated = True
         elif resolved_lic_key:
-            assert self.auth_manager is not None
+            if self.auth_manager is None:
+                raise RuntimeError("License key provided but the license manager failed to initialize.")
             payload = self.auth_manager.verify_license(resolved_lic_key)
             self.org_id = payload.org_id
             self.tier = payload.tier

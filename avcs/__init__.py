@@ -9,10 +9,7 @@ from typing import Any
 try:
     __version__ = version("avcs-sdk")
 except PackageNotFoundError:
-    try:
-        __version__ = version("avcs-system1")
-    except PackageNotFoundError:
-        __version__ = "0.3.0"
+    __version__ = "0.3.0"
 __author__ = "Parth Labs"
 __license__ = "Apache-2.0"
 

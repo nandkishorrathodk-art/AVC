@@ -20,13 +20,14 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 from avcs.auth.license import (
+    LicenseError,
     LicenseManager,
     LicensePayload,
     LicenseTier,
     get_machine_fingerprint,
 )
 
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "0.3.0"
 GATEWAY_NAME = "Parth Labs AVC Unified Gateway"
 
 
@@ -35,7 +36,6 @@ class EnterpriseLicensingServer:
 
     def __init__(self, master_signing_key: Optional[str] = None) -> None:
         self.manager = LicenseManager(signing_key=master_signing_key)
-        self.master_key = self.manager.signing_key.decode("utf-8")
 
     def issue_enterprise_license(
         self,
@@ -87,22 +87,39 @@ class EnterpriseLicensingServer:
 class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
     """HTTP Request Handler implementing the Parth Labs Unified API Gateway."""
 
+    def _cors_headers(self) -> None:
+        origin = os.environ.get("AVCS_AUTH_ALLOWED_ORIGIN", "").strip()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
     def _send_json(self, status_code: int, data: Dict[str, Any]) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
+    def _verify_api_key(self, api_key: str) -> Optional[Dict[str, Any]]:
+        """Validate a signed API key; None (with an error response) when refused."""
+        manager = getattr(self.server, "license_manager", None)
+        if manager is None:
+            self._send_json(503, {
+                "error": "Gateway not configured: set AVCS_SIGNING_KEY to verify API keys."
+            })
+            return None
+        try:
+            return manager.verify_api_key(api_key)
+        except LicenseError:
+            self._send_json(403, {"error": "Invalid or expired AVC_API_KEY"})
+            return None
+
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -136,34 +153,20 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
 
         # 1. License & Vault Verification Endpoint
         if path in ("/v1/auth/verify", "/auth/verify"):
-            api_key = body.get("api_key") or self.headers.get("Authorization", "").replace("Bearer ", "")
+            api_key = (body.get("api_key") or self.headers.get("Authorization", "").replace("Bearer ", "")).strip()
             if not api_key:
                 self._send_json(401, {"error": "Missing API key"})
                 return
 
-            # Community key or live developer key
-            is_valid = (
-                api_key.startswith("avc_live_")
-                or api_key.startswith("avc_test_")
-                or api_key == "avcs-community-free-2026"
-                or api_key == "avc-community-free-2026"
-            )
-            if not is_valid:
-                self._send_json(403, {"error": "Invalid or expired AVC_API_KEY"})
+            payload = self._verify_api_key(api_key)
+            if payload is None:
                 return
-
-            if api_key.startswith("avc_live_") or api_key.startswith("avc_test_"):
-                tier = "developer"
-                org_id = "developer"
-            else:
-                tier = "community"
-                org_id = "parth_community"
 
             self._send_json(200, {
                 "valid": True,
                 "status": "authorized",
-                "org_id": org_id,
-                "tier": tier,
+                "org_id": payload.get("org_id", "unknown"),
+                "tier": payload.get("tier", "developer"),
                 "quota_remaining": 10000,
                 "server_time": time.time(),
             })
@@ -175,15 +178,7 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
             if not token:
                 self._send_json(401, {"error": "Authentication Required: Missing Bearer AVC_API_KEY"})
                 return
-
-            is_valid = (
-                token.startswith("avc_live_")
-                or token.startswith("avc_test_")
-                or token == "avcs-community-free-2026"
-                or token == "avc-community-free-2026"
-            )
-            if not is_valid:
-                self._send_json(403, {"error": "Invalid or expired AVC_API_KEY"})
+            if self._verify_api_key(token) is None:
                 return
 
             # Cloud backend proxy forwarding is disabled in 100% self-contained local VLA mode.
@@ -244,13 +239,30 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"Endpoint not found: {path}"})
 
 
+class GatewayHTTPServer(http.server.ThreadingHTTPServer):
+    """Threaded gateway server carrying the license verifier."""
+
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, license_manager=None):
+        super().__init__(server_address, handler_class)
+        self.license_manager = license_manager
+
+
 def run_gateway_server(port: Optional[int] = None, host: str = "127.0.0.1") -> None:
     """Launch the live HTTP API Gateway server."""
     if port is None:
         port = int(os.environ.get("PORT", 8000))
+    try:
+        license_manager = LicenseManager()
+    except LicenseError:
+        license_manager = None
+        print(
+            "[Gateway] AVCS_SIGNING_KEY is not set; authentication endpoints will fail closed.",
+            file=sys.stderr,
+        )
     server_address = (host, port)
-    httpd = http.server.ThreadingHTTPServer(server_address, ParthLabsGatewayHandler)
-    httpd.daemon_threads = True
+    httpd = GatewayHTTPServer(server_address, ParthLabsGatewayHandler, license_manager=license_manager)
     print("=" * 65)
     print(f" {GATEWAY_NAME} v{SERVER_VERSION}")
     print(f" Server active at http://{host}:{port}/v1")
@@ -267,7 +279,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Parth Labs AVC Platform Gateway")
     parser.add_argument("--serve", action="store_true", help="Launch the HTTP API Gateway server")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)), help="Port to bind server (default: 8000)")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host interface (default: 0.0.0.0)")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
     parser.add_argument("--issue", action="store_true", help="Issue an enterprise license key")
     parser.add_argument("--verify", type=str, help="Verify a license token")
     parser.add_argument("--org", type=str, default="enterprise_client", help="Organization ID")

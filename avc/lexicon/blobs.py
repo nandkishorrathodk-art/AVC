@@ -134,7 +134,7 @@ def label_components(mask: np.ndarray) -> List[Component]:
                 j += 1
 
     groups: dict[int, List[int]] = {}
-    for run_id, (_, start, end) in enumerate(run_meta):
+    for run_id, _ in enumerate(run_meta):
         groups.setdefault(uf.find(run_id), []).append(run_id)
 
     components: List[Component] = []
