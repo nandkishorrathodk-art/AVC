@@ -102,7 +102,8 @@ AVCS-v1/
 ├── configs/                 # Model, data, evaluation, pilot and release settings
 ├── docs/
 │   ├── architecture/        # Current architecture decision and legacy architecture record
-│   ├── planning/            # Local ACE roadmap draft (gitignored)
+│   ├── roadmaps/            # Tracked VLA roadmap and design research
+│   ├── planning/            # Local-only drafts (gitignored)
 │   ├── CV_PROJECT_LAYOUT.md # Framework-neutral research-to-deployment layout guide
 │   └── ...                  # Model guide, gate evidence and deployment notes
 ├── adapters/, examples/     # Legacy external-provider/browser integrations and examples
@@ -213,6 +214,7 @@ Installed console entry points from `pyproject.toml` also include `avcs-vla`, `a
 - [`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md) — Locked Pure-RGB Single-Brain VLA decision
 - [`docs/architecture/legacy/ARCHITECTURE.md`](docs/architecture/legacy/ARCHITECTURE.md) — Historical architecture record
 - [`docs/CV_PROJECT_LAYOUT.md`](docs/CV_PROJECT_LAYOUT.md) — Suggested framework-neutral CV research, training and deployment layout
+- [`docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md`](docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md) — Project roadmap, research notes, phase plan, and current status links
 - [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) — What the active VLA does, its generative components, memory/context, training, and limits
 - [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md) — Showdown-Clicks, ScreenSpot-Pro, and OSWorld status
 - [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md) — WGC recorder QA, Golden corpus count, and 1080p DataLoader benchmarks
