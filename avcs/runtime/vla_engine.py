@@ -443,7 +443,8 @@ class FastVLAInferenceEngine:
             train_script = Path(__file__).resolve().parent.parent.parent / "kaggle" / "train_vla_gui_actor.py"
             if train_script.exists():
                 spec = importlib.util.spec_from_file_location("avcs_kaggle_train_vla_gui_actor", train_script)
-                assert spec is not None and spec.loader is not None
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Could not load training module from {train_script}")
                 mod = importlib.util.module_from_spec(spec)
                 sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)

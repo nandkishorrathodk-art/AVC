@@ -271,7 +271,7 @@ def train_presence_head(
     out_p = Path(output_checkpoint_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    raw_ckpt = torch.load(base_checkpoint_path, map_location="cpu")
+    raw_ckpt = torch.load(base_checkpoint_path, map_location="cpu", weights_only=True)
     cand_v2_dict = raw_ckpt["model_state_dict"] if "model_state_dict" in raw_ckpt else raw_ckpt
     cand_v2_dict["target_presence.weight"] = presence_layer.weight.detach().cpu()
     cand_v2_dict["target_presence.bias"] = presence_layer.bias.detach().cpu()

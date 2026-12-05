@@ -13,6 +13,7 @@ import time
 from typing import Any, Dict, List, Optional, TextIO
 
 from adapters.tool_schemas import get_mcp_tools
+from avcs.control.capability import CapabilityKernel, GroundingEvidence
 from forge.vision.cortex.sdk import ScreenEye, UnvalidatedGroundingError
 
 logger = logging.getLogger("avcs.mcp")
@@ -27,11 +28,15 @@ class AVCSMCPServer:
         stdin: Optional[TextIO] = None,
         stdout: Optional[TextIO] = None,
         force_virtual_motor: bool = True,
+        kernel: Optional[CapabilityKernel] = None,
     ) -> None:
         self.eye = eye
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
         self.force_virtual_motor = force_virtual_motor
+        # Default kernel grants nothing, so an MCP client is read-only unless the
+        # operator explicitly granted the operations it may perform.
+        self.kernel = kernel if kernel is not None else CapabilityKernel()
         self._running = False
 
     def _ensure_eye(self) -> ScreenEye:
@@ -183,6 +188,41 @@ class AVCSMCPServer:
             "error": {"code": -32601, "message": f"Method not found: '{method}'"},
         }
 
+    def _authorize(
+        self,
+        op: str,
+        *,
+        query: Optional[str] = None,
+        point_norm: Optional[Any] = None,
+        arguments: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Refuse an actuation unless the capability kernel grants it.
+
+        MCP clients are untrusted callers, so every mutating tool passes through
+        the same kernel used by the live agent. With the default (empty) kernel
+        nothing mutating is allowed.
+        """
+        evidence = GroundingEvidence(
+            candidate_point_norm=tuple(point_norm) if point_norm is not None else None,
+            peak_probability=1.0,
+        )
+        frame = None
+        source = getattr(self.eye, "source", None) if self.eye is not None else None
+        if source is not None:
+            try:
+                frame = source.grab()
+            except Exception:
+                frame = None
+        decision = self.kernel.authorize(
+            op=op,
+            query=query,
+            evidence=evidence,
+            frame=frame,
+            arguments=arguments,
+        )
+        if not decision.allowed:
+            raise PermissionError(f"MCP tool '{op}' denied: {decision.reason}")
+
     def _execute_tool(self, name: str, args: Dict[str, Any]) -> List[Dict[str, Any]]:
         eye = self._ensure_eye()
 
@@ -206,6 +246,8 @@ class AVCSMCPServer:
             y = args.get("y")
 
             if query:
+                gx, gy = eye.locate(query)
+                self._authorize("click", query=query, point_norm=(float(gx), float(gy)))
                 ok = eye.click_target(
                     query=query,
                     button=button,
@@ -221,6 +263,7 @@ class AVCSMCPServer:
                 import math
                 if not (0.0 <= x_f <= 1.0 and 0.0 <= y_f <= 1.0 and math.isfinite(x_f) and math.isfinite(y_f)):
                     raise ValueError(f"Normalized coordinates ({x}, {y}) must be finite numbers within [0.0, 1.0]")
+                self._authorize("click", point_norm=(x_f, y_f))
                 res = eye.steer_hand_physical(
                     target_gaze=(x_f, y_f),
                     click_on_arrival=should_arrival_click,
@@ -244,6 +287,7 @@ class AVCSMCPServer:
             text = args.get("text", "")
             clear_first = bool(args.get("clear_first", False))
             press_enter = bool(args.get("press_enter", False))
+            self._authorize("type_text", arguments={"text": text})
             eye.type_text(
                 text=text,
                 clear_first=clear_first,
@@ -257,6 +301,7 @@ class AVCSMCPServer:
             text = args.get("text", "")
             clear_first = bool(args.get("clear_first", True))
             press_enter = bool(args.get("press_enter", True))
+            self._authorize("type_text", query=query, arguments={"text": text})
             ok = eye.type_into(
                 query=query,
                 text=text,
@@ -294,6 +339,7 @@ class AVCSMCPServer:
 
         elif name == "press_hotkey":
             keys = args.get("keys", [])
+            self._authorize("press_hotkey", arguments={"keys": list(keys)})
             eye.press_hotkey(*keys, force_virtual=self.force_virtual_motor)
             return [{"type": "text", "text": f"Pressed hotkey: {'+'.join(keys)}"}]
 
@@ -337,9 +383,17 @@ class AVCSMCPServer:
             self.eye.close()
 
 
-def run_mcp_server(eye: Optional[ScreenEye] = None, force_virtual: bool = False) -> None:
-    """Entry point helper to run AVCS MCP server on stdio."""
-    server = AVCSMCPServer(eye=eye, force_virtual_motor=force_virtual)
+def run_mcp_server(
+    eye: Optional[ScreenEye] = None,
+    force_virtual: bool = True,
+    kernel: Optional[CapabilityKernel] = None,
+) -> None:
+    """Entry point helper to run AVCS MCP server on stdio.
+
+    Defaults to virtual actuation with an empty capability kernel, so a client
+    cannot move the real pointer or type unless the caller opts in explicitly.
+    """
+    server = AVCSMCPServer(eye=eye, force_virtual_motor=force_virtual, kernel=kernel)
     try:
         server.run()
     finally:

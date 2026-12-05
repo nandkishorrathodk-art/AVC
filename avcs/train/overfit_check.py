@@ -1057,7 +1057,6 @@ def run_phase3_overfit_check(
         elif tgt_cls == 4 and all_drag_preds[i] is not None:
             tgt_d = torch.tensor(s_item.get("drag_target"), dtype=torch.float32)
             pred_d = all_drag_preds[i]
-            assert pred_d is not None
             drag_wp_l1_vals.append(float(torch.abs(pred_d - tgt_d).mean().item()))
             drag_ep_l1_vals.append(float(torch.abs(pred_d[-1] - tgt_d[-1]).mean().item()))
         elif tgt_cls == 6 and int(s_item.get("hid_target", -1)) >= 0:

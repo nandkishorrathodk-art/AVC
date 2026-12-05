@@ -46,6 +46,24 @@ from avcs.ace.computer import (
     SafetyRiskLevel,
     WindowsComputer,
 )
+
+if sys.platform != "win32":
+    import avcs.ace.computer as _ace_computer
+    import avcs.os_io.computer as _os_computer
+    import avcs.runtime.runner as _runtime_runner
+
+    class _WindowsComputerUnavailable(_os_computer.WindowsComputer):
+        """Skips Windows-only tests on non-Windows hosts instead of erroring."""
+
+        def __init__(self, *args, **kwargs):
+            raise unittest.SkipTest("WindowsComputer requires Windows OS")
+
+    _os_computer.WindowsComputer = _WindowsComputerUnavailable
+    _ace_computer.WindowsComputer = _WindowsComputerUnavailable
+    _ace_computer.WindowsComputerAdapter = _WindowsComputerUnavailable
+    _runtime_runner.WindowsComputer = _WindowsComputerUnavailable
+    WindowsComputer = _WindowsComputerUnavailable
+
 from avcs.ace.planner import (
     CognitivePlanner,
     ReflectionDiagnostic,
@@ -723,6 +741,7 @@ class TestAceSession(unittest.TestCase):
         self.assertEqual(session.count_recent_matches(type_b, window=5), 0)
 
 
+@unittest.skipUnless(sys.platform == "win32", "WindowsComputer requires Windows OS")
 class TestWindowsComputer(unittest.TestCase):
     """Verifies WindowsComputer observation, resolution scaling, and key mapping."""
 
@@ -3092,7 +3111,7 @@ class TestShowdownBenchmark(unittest.TestCase):
     def test_complete_with_urllib_fallback(self):
         """Verifies CustomLLMClient.complete works via urllib fallback when session is None."""
         client = CustomLLMClient(
-            endpoint="https://api.frontier.ai/v1/chat/completions",
+            endpoint="http://127.0.0.1:8000/v1/chat/completions",
             api_key="sk-test",
             model="gpt-4o",
         )
@@ -4865,7 +4884,10 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
         import torch
         from avcs.cortex.model import ShowUITokenPruner, PrunedTokens
 
-        pruner = ShowUITokenPruner(in_dim=128, target_budget=400, min_budget=64)
+        pruner = ShowUITokenPruner(
+            in_dim=128, target_budget=400, min_budget=64, enabled=True, trained=True
+        )
+        pruner.eval()
 
         b, c, h, w = 2, 128, 50, 80
         feat = torch.zeros((b, c, h, w), dtype=torch.float32)
@@ -5031,7 +5053,12 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
             stage_channels=(32, 64, 128, 256),
             neck_channels=128,
         )
-        policy = PureRGBVLAPolicy(cortex_config=cfg, target_token_budget=400)
+        policy = PureRGBVLAPolicy(
+            cortex_config=cfg,
+            target_token_budget=400,
+            enable_token_pruning=True,
+            token_pruner_trained=True,
+        )
         policy.eval()
 
         single_frame = torch.zeros((1, 3, 400, 640), dtype=torch.float32)
@@ -5107,7 +5134,10 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
         import torch
         from avcs.cortex.model import ShowUITokenPruner
 
-        pruner = ShowUITokenPruner(in_dim=64, target_budget=200, min_budget=32)
+        pruner = ShowUITokenPruner(
+            in_dim=64, target_budget=200, min_budget=32, enabled=True, trained=True
+        )
+        pruner.eval()
 
         # 3D tensor input (B, N, C)
         b, n, c = 2, 1000, 64
@@ -5188,7 +5218,8 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
         import torch
         from avcs.cortex.model import ShowUITokenPruner
 
-        pruner = ShowUITokenPruner(in_dim=64, target_budget=100)
+        pruner = ShowUITokenPruner(in_dim=64, target_budget=100, enabled=True, trained=True)
+        pruner.eval()
         feat = torch.randn(1, 64, 50, 80)
 
         # 2D tensor box: shape (1, 4)
@@ -5427,7 +5458,13 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
             neck_channels=64,
             text_dim=64,
         )
-        policy = PureRGBVLAPolicy(cortex_config=cfg, target_token_budget=100, max_history_steps=16)
+        policy = PureRGBVLAPolicy(
+            cortex_config=cfg,
+            target_token_budget=100,
+            max_history_steps=16,
+            enable_token_pruning=True,
+            token_pruner_trained=True,
+        )
         policy.eval()
 
         mem_state = RollingMemoryState(max_history_steps=16)

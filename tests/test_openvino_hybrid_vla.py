@@ -13,6 +13,8 @@ from PIL import Image
 import pytest
 import torch
 
+pytest.importorskip("transformers", reason="OpenVINO hybrid VLA tests require transformers")
+
 from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
 from avcs.models.vla_cortex import ACTION_VOCAB_10
 from avcs.runtime.openvino_vla import OpenVINOGUIActorSinglePassVLA

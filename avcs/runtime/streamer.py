@@ -10,7 +10,7 @@ import itertools
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from avcs.os_io.computer import Observation, WindowsComputer

@@ -30,13 +30,31 @@ if repo_root not in sys.path:
 if not os.path.exists("avcs") and os.path.exists("/kaggle"):
     import subprocess
     print("Setting up AVCS repository workspace inside Kaggle...")
-    if not os.path.exists("/kaggle/working/AVCS-v1"):
+    _clone_dir = "/kaggle/working/AVCS-v1"
+    if not os.path.exists(_clone_dir):
+        _repo_url = os.environ.get(
+            "AVCS_KAGGLE_REPO_URL",
+            "https://github.com/nandkishorrathodk-art/AVCS-v1.git",
+        )
         try:
-            subprocess.run(["git", "clone", "https://github.com/nandkishorrathodk-art/AVCS-v1.git", "/kaggle/working/AVCS-v1"], check=False)
-        except Exception as e:
-            print(f"Git clone notice: {e}")
-    if "/kaggle/working/AVCS-v1" not in sys.path and os.path.exists("/kaggle/working/AVCS-v1"):
-        sys.path.insert(0, "/kaggle/working/AVCS-v1")
+            subprocess.run(
+                ["git", "clone", "--depth", "1", _repo_url, _clone_dir],
+                check=True,
+            )
+            _commit = os.environ.get("AVCS_KAGGLE_REPO_COMMIT", "").strip()
+            if _commit:
+                subprocess.run(
+                    ["git", "-C", _clone_dir, "fetch", "--depth", "1", "origin", _commit],
+                    check=True,
+                )
+                subprocess.run(
+                    ["git", "-C", _clone_dir, "checkout", "--detach", _commit],
+                    check=True,
+                )
+        except (subprocess.CalledProcessError, OSError) as e:
+            print(f"Git clone failed: {e}", file=sys.stderr)
+    if _clone_dir not in sys.path and os.path.exists(_clone_dir):
+        sys.path.insert(0, _clone_dir)
     if "/kaggle/working" not in sys.path:
         sys.path.insert(0, "/kaggle/working")
 
