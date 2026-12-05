@@ -78,6 +78,7 @@ vla = [
     "peft>=0.14.0",
     "accelerate>=1.0.0",
     "qwen-vl-utils==0.0.8",
+    "torchvision>=0.15.0",
 ]
 
 [project.urls]
@@ -105,7 +106,7 @@ avcs-benchmark-grounder = "benchmarks.run_ui_grounding_benchmark:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["avcs*", "avcs_sdk*"]
+include = ["avcs*", "avcs_sdk*", "avc*", "adapters*", "benchmarks*", "forge*"]
 
 [tool.setuptools.package-data]
 avcs = ["py.typed"]

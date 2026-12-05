@@ -178,3 +178,25 @@ are pinned, a new session request fails explicitly and can be retried after an
 inference finishes; temporal state is not evicted underneath in-flight work.
 This preserves state continuity and makes no inference-latency claim. Regression
 coverage is in `tests/test_vla_engine_sub350ms.py`.
+
+### OpenVINO GPU latency-hint diagnostic (2026-12-05)
+
+On the local Intel GPU, an explicit OpenVINO `PERFORMANCE_HINT=LATENCY` and
+`NUM_STREAMS=1` compile was compared with the default compile policy on the same
+first 10 labeled Showdown frames, current 3-epoch Stage 2 checkpoint
+(`e75fcfb46cc62f109d4a0eb4bab51ac9c16c10792fea97d7c642f0dc09576d50`),
+`max_pixels=501760` (640 visual tokens), and the existing FP16-visual / INT4-LM
+bundle. All three graphs compiled to `GPU` in both runs.
+
+- Default policy, same 10 frames: P50 **12,441.1 ms**, bbox **1/10**, within
+  15 px **1/10**.
+- Explicit latency hint, same 10 frames: P50 **12,527.3 ms**, P95 **13,851.0
+  ms**, bbox **1/10**, within 15 px **1/10**.
+- Explicit-hint warm stage P50: visual graph **9,059.6 ms**, language graph
+  **2,580.2 ms**, pointer/action decode **638.6 ms**. Peak RSS was not captured
+  in this diagnostic.
+
+The explicit hint did not improve this small slice, so it is not enabled as a
+runtime default. This diagnostic does not change the production latency gate or
+establish a speed/accuracy pass. Report:
+`runs/ov_export_output/gpu_latency_hint_diagnostic.json`.

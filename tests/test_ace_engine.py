@@ -4865,7 +4865,12 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
         import torch
         from avcs.cortex.model import ShowUITokenPruner, PrunedTokens
 
-        pruner = ShowUITokenPruner(in_dim=128, target_budget=400, min_budget=64)
+        # This unit test exercises pruning mechanics directly; production pruning
+        # remains fail-closed until trained weights are loaded.
+        pruner = ShowUITokenPruner(
+            in_dim=128, target_budget=400, min_budget=64, enabled=True, trained=True
+        )
+        pruner.eval()
 
         b, c, h, w = 2, 128, 50, 80
         feat = torch.zeros((b, c, h, w), dtype=torch.float32)
@@ -5031,7 +5036,12 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
             stage_channels=(32, 64, 128, 256),
             neck_channels=128,
         )
-        policy = PureRGBVLAPolicy(cortex_config=cfg, target_token_budget=400)
+        policy = PureRGBVLAPolicy(
+            cortex_config=cfg,
+            target_token_budget=400,
+            enable_token_pruning=True,
+            token_pruner_trained=True,
+        )
         policy.eval()
 
         single_frame = torch.zeros((1, 3, 400, 640), dtype=torch.float32)
@@ -5095,7 +5105,13 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
             stage_channels=(32, 64, 128, 256),
             neck_channels=128,
         )
-        policy = PureRGBVLAPolicy(cortex_config=cfg, target_token_budget=400)
+        policy = PureRGBVLAPolicy(
+            cortex_config=cfg,
+            target_token_budget=400,
+            enable_token_pruning=True,
+            token_pruner_trained=True,
+        )
+        policy.eval()
 
         profile = policy.profile_latency(runs=25, warmup=5)
 
@@ -5107,7 +5123,10 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
         import torch
         from avcs.cortex.model import ShowUITokenPruner
 
-        pruner = ShowUITokenPruner(in_dim=64, target_budget=200, min_budget=32)
+        pruner = ShowUITokenPruner(
+            in_dim=64, target_budget=200, min_budget=32, enabled=True, trained=True
+        )
+        pruner.eval()
 
         # 3D tensor input (B, N, C)
         b, n, c = 2, 1000, 64
@@ -5188,7 +5207,8 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
         import torch
         from avcs.cortex.model import ShowUITokenPruner
 
-        pruner = ShowUITokenPruner(in_dim=64, target_budget=100)
+        pruner = ShowUITokenPruner(in_dim=64, target_budget=100, enabled=True, trained=True)
+        pruner.eval()
         feat = torch.randn(1, 64, 50, 80)
 
         # 2D tensor box: shape (1, 4)
@@ -5427,7 +5447,13 @@ class TestPhase3PureRGBVLAPolicy(unittest.TestCase):
             neck_channels=64,
             text_dim=64,
         )
-        policy = PureRGBVLAPolicy(cortex_config=cfg, target_token_budget=100, max_history_steps=16)
+        policy = PureRGBVLAPolicy(
+            cortex_config=cfg,
+            target_token_budget=100,
+            max_history_steps=16,
+            enable_token_pruning=True,
+            token_pruner_trained=True,
+        )
         policy.eval()
 
         mem_state = RollingMemoryState(max_history_steps=16)
