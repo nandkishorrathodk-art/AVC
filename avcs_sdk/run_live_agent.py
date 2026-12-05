@@ -399,6 +399,9 @@ def run_agent(
                     )
                 else:
                     time.sleep(1.0)
+                if directive.failure:
+                    print(f"[AVCS Agent] Halting after fail-closed WAIT: {directive.reason}")
+                    break
                 continue
 
             if act == "switch_app":

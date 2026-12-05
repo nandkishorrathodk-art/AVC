@@ -230,16 +230,20 @@ class VLAExecutionBackend:
             center = request.target.bounds.center
             point_norm = (center.x, center.y)
             query = request.target.label
-            _, cached_conf = self._last_target_evidence.get(request.target.target_id, (query, request.target.confidence))
-            peak_prob = float(cached_conf)
+            target_evidence = self._last_target_evidence.get(request.target.target_id)
+            if target_evidence is not None:
+                _, cached_conf = target_evidence
+                peak_prob = float(cached_conf)
+            else:
+                # A caller-created Target is not equivalent to model grounding.
+                peak_prob = 0.0
         elif request.point is not None:
             point_norm = (request.point.x, request.point.y)
             query = request.metadata.get("query", "explicit_point")
-            raw_conf = request.metadata.get("peak_probability", "0.0")
-            try:
-                peak_prob = float(raw_conf)
-            except (TypeError, ValueError):
-                peak_prob = 0.0
+            # Request metadata is caller-controlled and is not grounding evidence.
+            # Explicit coordinates therefore fail closed unless backed by a target
+            # produced from this backend's current-frame VLA inference.
+            peak_prob = 0.0
         else:
             query = request.metadata.get("query", op_name)
 

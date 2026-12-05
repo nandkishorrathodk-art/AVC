@@ -558,7 +558,7 @@ class AceAgent:
                 if vla_res.get("error"):
                     raise RuntimeError(f"VLA server returned error: {vla_res['error']}")
 
-                if vla_res.get("authorized") is False:
+                if vla_res.get("authorized") is not True and action_name not in ("wait", "stop"):
                     return (
                         Action(
                             kind=ActionKind.WAIT,
@@ -614,7 +614,19 @@ class AceAgent:
                         "type": ActionKind.TYPE,
                         "type_text": ActionKind.TYPE,
                     }
-                    act_kind = act_kind_map.get(action_name, ActionKind.LEFT_CLICK)
+                    act_kind = act_kind_map.get(action_name)
+                    if act_kind is None:
+                        logger.warning("[FAIL-CLOSED VLA] Unknown action '%s'; returning WAIT.", action_name)
+                        return (
+                            Action(
+                                kind=ActionKind.WAIT,
+                                duration=0.5,
+                                confidence=0.0,
+                                reason=f"Unknown VLA action '{action_name}' refused.",
+                                metadata={"fast_brain": True, "fail_closed": True, "unknown_action": True},
+                            ),
+                            vla_lat,
+                        )
 
                     raw_keys = vla_res.get("keys")
                     if raw_keys is None and vla_res.get("key") is not None:

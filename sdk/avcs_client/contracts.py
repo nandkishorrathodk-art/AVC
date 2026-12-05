@@ -249,6 +249,20 @@ class ClientCapabilityPolicy:
                     floor=self.min_peak_probability,
                 )
 
+        # Every mutating operation needs model confidence above the same floor.
+        # Restricting this to pointer actions allowed low-confidence typing,
+        # key presses, and scrolling through the standalone client policy.
+        if peak < self.min_peak_probability:
+            return ClientAuthorizationDecision(
+                allowed=False,
+                action="wait",
+                reason=f"peak_probability {peak:.4f} below confidence floor {self.min_peak_probability:.2f}",
+                normalized_xy=prediction.normalized_xy,
+                coordinate_px=prediction.coordinate_px,
+                peak_probability=peak,
+                floor=self.min_peak_probability,
+            )
+
         if canon in POINTER_ACTIONS:
             if prediction.normalized_xy is None:
                 return ClientAuthorizationDecision(
@@ -267,17 +281,6 @@ class ClientCapabilityPolicy:
                     peak_probability=peak,
                     floor=self.min_peak_probability,
                 )
-            if peak < self.min_peak_probability:
-                return ClientAuthorizationDecision(
-                    allowed=False,
-                    action="wait",
-                    reason=f"peak_probability {peak:.4f} below confidence floor {self.min_peak_probability:.2f}",
-                    normalized_xy=prediction.normalized_xy,
-                    coordinate_px=prediction.coordinate_px,
-                    peak_probability=peak,
-                    floor=self.min_peak_probability,
-                )
-
         return ClientAuthorizationDecision(
             allowed=True,
             action=canon,

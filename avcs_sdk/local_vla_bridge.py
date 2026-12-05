@@ -203,6 +203,7 @@ class VLACommand:
     keys: Optional[List[str]] = None
     scroll_delta: Optional[Tuple[int, int]] = None
     confidence: float = 0.0
+    failure: bool = False
 
 
 class LocalVLABridge:
@@ -410,8 +411,8 @@ class LocalVLABridge:
             return VLACommand(
                 action="wait",
                 reason="No trained local VLA checkpoint is loaded; failing closed.",
-                source="local_vla",
                 confidence=0.0,
+                failure=True,
             )
         self._last_vla_error = None
         command = self._call_local_vla(
@@ -426,8 +427,8 @@ class LocalVLABridge:
         return VLACommand(
             action="wait",
             reason=f"Local single-pass VLA unavailable or inference failed{detail}; failing closed.",
-            source="local_vla",
             confidence=0.0,
+            failure=True,
         )
 
     @staticmethod
