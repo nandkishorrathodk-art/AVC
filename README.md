@@ -1,10 +1,47 @@
-# AVCS — Autonomous Visual Computer System (`avcs-sdk`)
+# AVC / AVCS — Autonomous Visual Computer System
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#installation--quickstart)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE.md)
 [![Architecture: Pure-RGB Local VLA](https://img.shields.io/badge/architecture-Pure--RGB%20Local%20VLA-orange.svg)](#locked-architecture-invariants)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+[![Core tests](https://github.com/nandkishorrathodk-art/AVC/actions/workflows/ci.yml/badge.svg)](https://github.com/nandkishorrathodk-art/AVC/actions/workflows/ci.yml)
 
-**AVCS** (`avcs-sdk` v0.3.0) is a local-inference Pure-RGB desktop Vision-Language-Action (VLA) project. Its AVCS policy, pointer/action heads, runtime, and capability kernel run locally around a pretrained Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone. Inference does not call a cloud LLM or planner. The backbone is not trained from scratch by this repository; the checkpoint, backbone assets, and GUI-Actor source must be staged locally because model loading is offline-only.
+**A local, pure-RGB desktop agent that observes a screen, predicts GUI actions, and executes only within explicit capability grants.**
+
+AVC's active `avcs-sdk` implementation combines a Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone with local pointer/action heads and a fail-closed capability kernel. It is designed for on-device desktop control, not cloud-planner-driven automation.
+
+- **Current status:** beta research prototype; production latency and OS task gates are not yet passed.
+- **Safety model:** mouse and keyboard actuation is denied unless explicitly granted.
+- **Data model:** commercial-safe dataset provenance is enforced; restricted datasets are blocked.
+- **Local first:** inference does not call a cloud LLM or planner. Backbones and checkpoints must be staged locally.
+
+> [!TIP]
+> Start with [`CONTRIBUTING.md`](CONTRIBUTING.md), run the core smoke tests, then review [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) and the verified benchmark gates below.
+
+## Try the project locally
+
+The repository's core package is usable without a production 3B checkpoint:
+
+```bash
+git clone https://github.com/nandkishorrathodk-art/AVC.git
+cd AVC
+python -m pip install -e ".[dev]"
+python -m pytest tests/test_linux_import_safety.py tests/test_phase1_eval_harness.py -q
+python -m avcs_sdk.run_live_agent --goal "save the file" --dry-run
+```
+
+The live agent has to be run with `--dry-run` by default. Physical `--live` actuation requires an explicit capability grant and is not enabled by an ordinary install.
+
+## What is implemented
+
+| Area | Status |
+|---|---|
+| Pure-RGB observation and 10-action protocol | Implemented |
+| Fail-closed capability kernel | Implemented |
+| Offline local VLA runtime | Implemented |
+| Commercial-safe dataset provenance | Implemented |
+| OSWorld live evaluation | Adapter implemented; live gate open |
+| Production `<350 ms` 3B serving | Not met |
 
 > [!IMPORTANT]
 > **Architecture decision ([`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md)):** The active GUI-control path is one local, instruction-conditioned policy; it does not use a System 1 / System 2 split or a cloud planner. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
@@ -73,7 +110,7 @@ supporting evaluation, data, and release projects. This overview names the
 actual top-level locations; it is intentionally not a file-by-file inventory.
 
 ```text
-AVCS-v1/
+AVC/
 ├── README.md, AGENTS.md, LICENSE.md         # Project overview, agent rules, license
 ├── pyproject.toml, setup.py, uv.lock        # Build metadata and dependency lockfile
 ├── DATA_PROVENANCE.yaml                     # Root manifest consumed by Kaggle Stage 3 ingestion
@@ -147,8 +184,8 @@ Defined in [`pyproject.toml`](pyproject.toml) (`requires-python >= 3.9`).
 ### Install
 
 ```bash
-git clone https://github.com/nandkishorrathodk-art/AVCS-v1.git
-cd AVCS-v1
+git clone https://github.com/nandkishorrathodk-art/AVC.git
+cd AVC
 
 # Core editable install
 python -m pip install -e .
