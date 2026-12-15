@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "avcs-sdk"
 version = "0.3.0"
-description = "Real-Time Biological Artificial Visual Cortex System (AVCS - System 1: Eyes + Hands) for Autonomous Computer Use."
+description = "A local, pure-RGB desktop Vision-Language-Action agent for GUI automation with fail-closed capability controls."
 readme = "README.md"
 authors = [
     { name = "Parth Labs", email = "contact@parthlabs.in" },
@@ -82,10 +82,10 @@ vla = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/nandkishorrathodk-art/AVCS-v1"
-Documentation = "https://github.com/nandkishorrathodk-art/AVCS-v1/tree/forge-bounded-agency/docs"
-Repository = "https://github.com/nandkishorrathodk-art/AVCS-v1.git"
-Issues = "https://github.com/nandkishorrathodk-art/AVCS-v1/issues"
+Homepage = "https://github.com/nandkishorrathodk-art/AVC"
+Documentation = "https://github.com/nandkishorrathodk-art/AVC/tree/forge-bounded-agency/docs"
+Repository = "https://github.com/nandkishorrathodk-art/AVC.git"
+Issues = "https://github.com/nandkishorrathodk-art/AVC/issues"
 
 [project.scripts]
 avcs-ace = "avcs_sdk.run_live_agent:main"

@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest a scoped improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Include which AVC/AVCS component or gate is affected.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Architecture compatibility
+      options:
+        - label: This proposal preserves the Pure-RGB local policy.
+        - label: This proposal preserves fail-closed capability execution.
