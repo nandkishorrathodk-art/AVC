@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
 
 import requests
 
@@ -336,6 +337,13 @@ class LocalVAMClient:
         self.endpoint = raw_endpoint.rstrip("/")
         if not self.endpoint.endswith("/v1"):
             self.endpoint = f"{self.endpoint}/v1"
+        parsed_ep = urllib.parse.urlparse(self.endpoint)
+        host = (parsed_ep.hostname or "").lower()
+        if parsed_ep.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError(
+                f"LocalVAMClient refuses non-loopback endpoint {self.endpoint!r}; "
+                "external cloud endpoints are prohibited."
+            )
 
         self.model = (
             model

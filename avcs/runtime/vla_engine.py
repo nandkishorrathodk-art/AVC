@@ -91,11 +91,18 @@ class FastVLAInferenceEngine:
         ov_device: str = "CPU",
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
         collect_stage_timings: bool = False,
+        backbone_dtype: Optional[str] = None,
+        compile_backbone: bool = False,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
         self.precision = precision.lower()
+        resolved_backbone_dtype = (backbone_dtype or "").strip().lower()
+        if not resolved_backbone_dtype:
+            resolved_backbone_dtype = "bf16" if self.precision == "bf16" else "auto"
+        self.backbone_dtype = resolved_backbone_dtype
+        self.compile_backbone = bool(compile_backbone)
         self.enable_token_pruning = enable_token_pruning
         self.target_token_budget = target_token_budget
         self.enable_rolling_kv = enable_rolling_kv
@@ -207,12 +214,40 @@ class FastVLAInferenceEngine:
             if self.memory is not None:
                 self.memory = self.memory.half()
 
+        if self.compile_backbone:
+            self.compile_model_backbone()
+
         logger.info(
             f"FastVLAInferenceEngine initialized on {self.device} (backend={self.model_backend}, "
-            f"precision={self.precision}, coord_strategy={self.coord_strategy}, max_pixels={self.max_pixels}, "
-            f"token_pruning={self.enable_token_pruning}, rolling_kv={self.enable_rolling_kv}, "
-            f"cuda_graphs={self.enable_cuda_graphs}, ckpt_loaded={self.checkpoint_loaded})"
+            f"precision={self.precision}, backbone_dtype={self.backbone_dtype}, coord_strategy={self.coord_strategy}, "
+            f"max_pixels={self.max_pixels}, token_pruning={self.enable_token_pruning}, "
+            f"rolling_kv={self.enable_rolling_kv}, cuda_graphs={self.enable_cuda_graphs}, "
+            f"compiled={getattr(self, '_backbone_compiled', False)}, ckpt_loaded={self.checkpoint_loaded})"
         )
+
+    def compile_model_backbone(self, mode: str = "reduce-overhead") -> bool:
+        """Optionally compile the underlying PyTorch backbone with torch.compile on CUDA."""
+        self._backbone_compiled = False
+        if self.device.type != "cuda" or not hasattr(torch, "compile"):
+            return False
+        backbone = getattr(self.model, "backbone", None)
+        target = getattr(backbone, "model", None) or backbone or self.model
+        if not isinstance(target, nn.Module):
+            return False
+        try:
+            compiled = torch.compile(target, mode=mode, dynamic=True)
+            if backbone is not None and hasattr(backbone, "model"):
+                backbone.model = compiled
+            elif backbone is not None:
+                self.model.backbone = compiled
+            else:
+                self.model = compiled
+            self._backbone_compiled = True
+            logger.info("Compiled VLA backbone with torch.compile(mode=%s, dynamic=True).", mode)
+            return True
+        except Exception as exc:
+            logger.warning("torch.compile unavailable or failed (%s); continuing eager.", exc)
+            return False
 
     @classmethod
     def from_checkpoint(
@@ -237,6 +272,8 @@ class FastVLAInferenceEngine:
         ov_device: str = "CPU",
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
         collect_stage_timings: bool = False,
+        backbone_dtype: Optional[str] = None,
+        compile_backbone: bool = False,
     ) -> "FastVLAInferenceEngine":
         """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
@@ -259,6 +296,8 @@ class FastVLAInferenceEngine:
             ov_device=ov_device,
             type_text_burst_decoder=type_text_burst_decoder,
             collect_stage_timings=collect_stage_timings,
+            backbone_dtype=backbone_dtype,
+            compile_backbone=compile_backbone,
         )
 
     def _build_default_model(
@@ -392,7 +431,7 @@ class FastVLAInferenceEngine:
 
             model = MSGUIActorSinglePassVLA(
                 max_pixels=int(max_pixels),
-                backbone_dtype="auto",
+                backbone_dtype=self.backbone_dtype,
                 query_dim=qdim,
                 backbone_hidden_dim=hdim,
                 train_pointer_head=True,
@@ -722,7 +761,7 @@ class FastVLAInferenceEngine:
         else:
             act_name = "left_click"
 
-        peak_probability = 1.0
+        peak_probability = 0.0 if self.checkpoint_loaded else 1.0
         raw_peak_probability: Optional[float] = None
         sharpened_peak_probability: Optional[float] = None
         cluster_3x3_probability: Optional[float] = None
@@ -787,7 +826,17 @@ class FastVLAInferenceEngine:
             target_coords = sharpened_coords if sharpened_coords is not None else (subpixel_coords if subpixel_coords is not None else soft_coords)
 
         # Fail-closed capability kernel safety check on point actions
-        point_ops = {"left_click", "right_click", "double_click", "drag", "drag_start"}
+        point_ops = {
+            "left_click",
+            "right_click",
+            "double_click",
+            "triple_click",
+            "middle_click",
+            "mouse_move",
+            "drag",
+            "drag_start",
+            "left_click_drag",
+        }
         authorized = math.isfinite(peak_probability) and (
             (act_name not in point_ops) or (peak_probability >= self.min_peak_probability)
         )
@@ -797,16 +846,23 @@ class FastVLAInferenceEngine:
         eff_w = int(canvas_w) if canvas_w is not None else (int(in_w) if is_singlepass else 1280)
         eff_h = int(canvas_h) if canvas_h is not None else (int(in_h) if is_singlepass else 800)
 
-        # Coordinates normalized [0, 1] mapped to canvas pixels; never fabricate a center click when missing (C-022)
+        # Coordinates normalized [0, 1] mapped to canvas pixels; never fabricate a center click when missing or non-finite (C-022)
         if target_coords is not None:
             norm_xy = target_coords[0].detach().cpu().float().numpy().tolist()
-            nx = float(np.clip(norm_xy[0], 0.0, 1.0)) if math.isfinite(norm_xy[0]) else 0.5
-            ny = float(np.clip(norm_xy[1], 0.0, 1.0)) if math.isfinite(norm_xy[1]) else 0.5
-            pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
-            pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
-            coord: Optional[List[int]] = [pixel_x, pixel_y]
+            if len(norm_xy) >= 2 and math.isfinite(norm_xy[0]) and math.isfinite(norm_xy[1]):
+                nx = float(np.clip(norm_xy[0], 0.0, 1.0))
+                ny = float(np.clip(norm_xy[1], 0.0, 1.0))
+                pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
+                pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
+                coord: Optional[List[int]] = [pixel_x, pixel_y]
+            else:
+                nx, ny = 0.0, 0.0
+                coord = None
+                if act_name in point_ops:
+                    act_name = "wait"
+                    authorized = False
         else:
-            nx, ny = 0.5, 0.5
+            nx, ny = 0.0, 0.0
             coord = None
             if act_name in point_ops:
                 act_name = "wait"

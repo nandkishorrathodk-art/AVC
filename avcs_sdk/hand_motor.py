@@ -147,6 +147,7 @@ class CornerBreakoutFailSafe:
     def get_hardware_cursor_pos() -> Optional[Tuple[int, int]]:
         """Returns current hardware cursor coordinates, or None if unavailable."""
         if sys.platform == "win32":
+            h_desk = None
             try:
                 point = ctypes.wintypes.POINT()
                 user32 = ctypes.windll.user32
@@ -157,10 +158,16 @@ class CornerBreakoutFailSafe:
                 except Exception:
                     pass
 
-                user32.GetCursorPos(ctypes.byref(point))
-                return int(point.x), int(point.y)
+                if user32.GetCursorPos(ctypes.byref(point)):
+                    return int(point.x), int(point.y)
             except Exception:
                 pass
+            finally:
+                if h_desk:
+                    try:
+                        ctypes.windll.user32.CloseDesktop(h_desk)
+                    except Exception:
+                        pass
         return None
 
     @staticmethod

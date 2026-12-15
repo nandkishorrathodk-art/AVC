@@ -39,7 +39,7 @@ def test_default_kernel_grants_nothing():
 
 @pytest.mark.parametrize("threshold", [float("nan"), float("inf"), -0.01, 1.01, "bad"])
 def test_invalid_confidence_floor_is_rejected(threshold):
-    with pytest.raises(ValueError, match="finite.*\[0, 1\]"):
+    with pytest.raises(ValueError, match=r"finite.*\[0, 1\]"):
         CapabilityKernel(min_peak_probability=threshold)
 
 

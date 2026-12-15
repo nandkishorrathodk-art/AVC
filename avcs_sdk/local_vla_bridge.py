@@ -114,6 +114,7 @@ _ACTION_MAP: Dict[str, str] = {
     "secondary_click": "right_click",
     "double_click": "double_click",
     "triple_click": "triple_click",
+    "middle_click": "middle_click",
     "mouse_move": "mouse_move",
     "move": "mouse_move",
     "hover": "mouse_move",
@@ -147,7 +148,7 @@ _ACTION_MAP: Dict[str, str] = {
 }
 _VALID_COMMANDS = frozenset(_ACTION_MAP.values())
 _POINTER_COMMANDS = frozenset(
-    {"click", "right_click", "double_click", "triple_click", "mouse_move", "left_click_drag"}
+    {"click", "right_click", "double_click", "triple_click", "middle_click", "mouse_move", "left_click_drag"}
 )
 
 
@@ -445,7 +446,7 @@ class LocalVLABridge:
         action = _map_action_name(raw_action)
 
         target = data.get("target")
-        text = data.get("text")
+        text = data.get("text_payload", data.get("type_text_payload", data.get("text")))
         return VLACommand(
             action=action,
             target=str(target) if target else None,

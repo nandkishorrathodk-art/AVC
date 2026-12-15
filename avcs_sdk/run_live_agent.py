@@ -115,8 +115,13 @@ def _resolve_screen_point(
 ) -> Optional[Tuple[Tuple[int, int], Tuple[float, float], str]]:
     """Resolve canonical VLA coordinates or semantic foveal elements to screen pixels."""
     if coord is not None and len(coord) >= 2:
-        cx, cy = float(coord[0]), float(coord[1])
-        if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0:
+        raw_x, raw_y = coord[0], coord[1]
+        cx, cy = float(raw_x), float(raw_y)
+        is_explicit_float = (
+            isinstance(raw_x, float) and isinstance(raw_y, float)
+            and 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0
+        )
+        if is_explicit_float:
             norm_x, norm_y = cx, cy
         else:
             if frame_size is not None and frame_size[0] > 0 and frame_size[1] > 0:

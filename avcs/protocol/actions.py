@@ -49,6 +49,7 @@ class ActionKind(str, Enum):
                 "cursor_move": cls.MOUSE_MOVE,
                 "left_click_drag": cls.LEFT_CLICK_DRAG,
                 "drag": cls.LEFT_CLICK_DRAG,
+                "drag_start": cls.LEFT_CLICK_DRAG,
                 "scroll": cls.SCROLL,
                 "mouse_scroll": cls.SCROLL,
                 "wheel": cls.SCROLL,
@@ -825,9 +826,13 @@ class Action:
         if end_c is None and "x2" in data and "y2" in data:
             end_c = cls._parse_coordinate_pair(data["x2"], data["y2"], is_1000_grid=is_1000, canvas_w=canvas_w, canvas_h=canvas_h)
 
-        # Fallback for left_click_drag when destination coordinate is passed as 'coordinate'
-        if kind == ActionKind.LEFT_CLICK_DRAG and end_c is None and coord is not None:
-            end_c = coord
+        # FastVLAInferenceEngine emits start in 'coordinate' and end in 'end_coordinate';
+        # legacy callers may pass destination in 'coordinate' alone.
+        if kind == ActionKind.LEFT_CLICK_DRAG and coord is not None:
+            if start_c is None and end_c is not None:
+                start_c = coord
+            elif end_c is None:
+                end_c = coord
 
         def _split_key_combo(s: str) -> List[str]:
             s_clean = s.strip().lower()
@@ -912,9 +917,9 @@ class Action:
         except (ValueError, TypeError):
             scroll_d = None
 
-        # Text alias normalization (text, value, content, input, query, string, search, text_to_type)
+        # Text alias normalization (text_payload, type_text_payload, text, value, content, input, query, string, search, text_to_type)
         text_val = None
-        for t_alias in ("text", "value", "content", "input", "query", "string", "search", "text_to_type"):
+        for t_alias in ("text_payload", "type_text_payload", "text", "value", "content", "input", "query", "string", "search", "text_to_type"):
             if t_alias in data and data[t_alias] is not None:
                 if isinstance(data[t_alias], (dict, list)):
                     continue

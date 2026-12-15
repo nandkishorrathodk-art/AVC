@@ -46,6 +46,7 @@ class PureRGBFrameCapture:
             return
 
         if sys.platform == "win32":
+            desktop = None
             try:
                 user32 = ctypes.windll.user32
                 desktop = user32.OpenInputDesktop(0, False, 0x01FF)
@@ -53,6 +54,12 @@ class PureRGBFrameCapture:
                     user32.SetThreadDesktop(desktop)
             except Exception:
                 pass
+            finally:
+                if desktop:
+                    try:
+                        ctypes.windll.user32.CloseDesktop(desktop)
+                    except Exception:
+                        pass
 
         try:
             import mss

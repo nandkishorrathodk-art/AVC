@@ -12,6 +12,7 @@ import base64
 import io
 import json
 import logging
+import os
 import threading
 import time
 import urllib.parse
@@ -40,14 +41,26 @@ class VLAClient:
         use_websocket: bool = True,
         jpeg_quality: int = 68,
         timeout_s: float = 15.0,
+        api_key: Optional[str] = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.use_websocket = use_websocket
         self.jpeg_quality = jpeg_quality
         self.timeout_s = timeout_s
+        env_key = os.environ.get("AVCS_VLA_API_KEY") or os.environ.get("VLA_SERVER_API_KEY") or ""
+        cleaned_key = api_key.strip() if isinstance(api_key, str) else env_key.strip()
+        self.api_key: Optional[str] = cleaned_key or None
         self._ws: Optional[Any] = None
         self._ws_lock = threading.Lock()
         self._http_act_url = self._resolve_http_url()
+
+    def _auth_headers(self) -> Dict[str, str]:
+        if not self.api_key:
+            return {}
+        return {
+            "X-API-Key": self.api_key,
+            "Authorization": f"Bearer {self.api_key}",
+        }
 
     @staticmethod
     def _strip_endpoint_suffixes(url: str) -> str:
@@ -102,7 +115,12 @@ class VLAClient:
 
         ws_url = self._resolve_ws_url(instruction, width, height)
         logger.info(f"Connecting persistent WebSocket to {ws_url}...")
-        self._ws = websocket.create_connection(ws_url, timeout=self.timeout_s)
+        auth_headers = self._auth_headers()
+        if auth_headers:
+            ws_headers = [f"{k}: {v}" for k, v in auth_headers.items()]
+            self._ws = websocket.create_connection(ws_url, timeout=self.timeout_s, header=ws_headers)
+        else:
+            self._ws = websocket.create_connection(ws_url, timeout=self.timeout_s)
         return self._ws
 
     def close(self) -> None:
@@ -220,10 +238,11 @@ class VLAClient:
         payload = json.dumps(payload_dict).encode("utf-8")
 
         http_url = self._resolve_http_url()
+        http_headers = {"Content-Type": "application/json", **self._auth_headers()}
         req = urllib.request.Request(
             http_url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=http_headers,
         )
 
         t_net_start = time.perf_counter()

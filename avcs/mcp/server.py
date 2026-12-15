@@ -337,8 +337,8 @@ class AVCSMCPServer:
             self.eye.close()
 
 
-def run_mcp_server(eye: Optional[ScreenEye] = None, force_virtual: bool = False) -> None:
-    """Entry point helper to run AVCS MCP server on stdio."""
+def run_mcp_server(eye: Optional[ScreenEye] = None, force_virtual: bool = True) -> None:
+    """Entry point helper to run AVCS MCP server on stdio (virtual motor by default)."""
     server = AVCSMCPServer(eye=eye, force_virtual_motor=force_virtual)
     try:
         server.run()

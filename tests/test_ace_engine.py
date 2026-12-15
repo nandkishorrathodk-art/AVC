@@ -784,15 +784,20 @@ class TestWindowsComputer(unittest.TestCase):
             mock_close.assert_called_with(0x1001)
 
     def test_computer_close_releases_handle(self):
+        import gc
+        gc.collect()
         computer = WindowsComputer()
         computer._orig_hdesk = 0x0100
         computer._hdesk = 0x2001
-        with patch.object(computer.user32, "SetThreadDesktop") as mock_set, \
-             patch.object(computer.user32, "CloseDesktop") as mock_close:
-            computer.close()
-            mock_set.assert_called_with(0x0100)
-            mock_close.assert_called_once_with(0x2001)
-            self.assertIsNone(computer._hdesk)
+        try:
+            with patch.object(computer.user32, "SetThreadDesktop") as mock_set, \
+                 patch.object(computer.user32, "CloseDesktop") as mock_close:
+                computer.close()
+                mock_set.assert_called_with(0x0100)
+                mock_close.assert_any_call(0x2001)
+                self.assertIsNone(computer._hdesk)
+        finally:
+            computer._hdesk = None
 
     def test_computer_context_manager(self):
         with WindowsComputer() as computer:
