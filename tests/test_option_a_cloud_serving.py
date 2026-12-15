@@ -280,3 +280,47 @@ def test_p0_security_loopback_and_mcp_virtual_default() -> None:
     assert inspect.signature(run_mcp_server).parameters["force_virtual"].default is True
     with pytest.raises(ValueError, match="non-loopback"):
         LocalVAMClient(endpoint="https://external.invalid/v1")
+
+
+def test_l4_gate_a1_preset_and_base_model_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from benchmarks import benchmark_cloud_gpu_option_a as bench
+
+    opts = bench.resolve_cli_options(
+        bench.build_cli_parser().parse_args(["--preset", "l4-gate-a1", "--eval-limit", "-1"])
+    )
+    assert opts.base_model_only is True
+    assert opts.compile is True
+    assert opts.dtypes == ["bf16"]
+    assert opts.pixel_budgets == [501760, 752640, 1003520]
+    assert opts.accuracy_floor_pct == 65.0
+    assert opts.eval_limit == -1
+
+    called: dict = {}
+
+    class _DummyEngine:
+        model = object()
+
+    def _fake_eval(limit, output_path, cache_dir, max_pixels, preloaded_model):
+        called["limit"] = limit
+        return {
+            "evaluated_samples": 557,
+            "coverage_complete": True,
+            "subpixel_argmax": {"accuracy_percent": 73.0, "hit_15px_percent": 80.0, "wilson_95_ci": [69.0, 76.0]},
+        }
+
+    import sys
+    import types
+
+    eval_mod = types.ModuleType("avcs_repo_eval_gui_actor_showdown")
+    eval_mod.run_evaluation = _fake_eval
+    monkeypatch.setitem(sys.modules, "avcs_repo_eval_gui_actor_showdown", eval_mod)
+    res = bench._evaluate_showdown_slice(
+        _DummyEngine(),
+        max_pixels=1003520,
+        eval_limit=-1,
+        cache_dir=str(tmp_path),
+        dry_run=False,
+    )
+    assert called["limit"] is None
+    assert res["evaluated"] == 557
+    assert res["coverage_complete"] is True

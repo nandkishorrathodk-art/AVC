@@ -254,24 +254,27 @@ def _evaluate_showdown_slice(
     cache_dir: str,
     dry_run: bool,
 ) -> Dict[str, Any]:
-    if dry_run or eval_limit <= 0:
+    if dry_run or eval_limit == 0:
         return {"evaluated": 0, "strict_pct": None, "hit_15px_pct": None, "wilson_95_ci": None}
 
     # Load by explicit file path so the pip-installed `kaggle` package on Kaggle workers
     # never shadows `<repo>/kaggle/eval_gui_actor_showdown.py`.
-    eval_path = REPO_ROOT / "kaggle" / "eval_gui_actor_showdown.py"
-    spec = importlib.util.spec_from_file_location("avcs_repo_eval_gui_actor_showdown", eval_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load Showdown evaluator from {eval_path}")
-    eval_gui_actor_showdown = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = eval_gui_actor_showdown
-    spec.loader.exec_module(eval_gui_actor_showdown)
+    eval_gui_actor_showdown = sys.modules.get("avcs_repo_eval_gui_actor_showdown")
+    if eval_gui_actor_showdown is None:
+        eval_path = REPO_ROOT / "kaggle" / "eval_gui_actor_showdown.py"
+        spec = importlib.util.spec_from_file_location("avcs_repo_eval_gui_actor_showdown", eval_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not load Showdown evaluator from {eval_path}")
+        eval_gui_actor_showdown = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = eval_gui_actor_showdown
+        spec.loader.exec_module(eval_gui_actor_showdown)
 
+    eff_limit: Optional[int] = None if int(eval_limit) < 0 else int(eval_limit)
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         tmp_out = tf.name
     try:
         summary = eval_gui_actor_showdown.run_evaluation(
-            limit=int(eval_limit),
+            limit=eff_limit,
             output_path=tmp_out,
             cache_dir=cache_dir,
             max_pixels=int(max_pixels),
@@ -283,6 +286,7 @@ def _evaluate_showdown_slice(
     sub = summary.get("subpixel_argmax", {})
     return {
         "evaluated": int(summary.get("evaluated_samples", 0)),
+        "coverage_complete": bool(summary.get("coverage_complete", False)),
         "strict_pct": float(sub["accuracy_percent"]) if "accuracy_percent" in sub else None,
         "hit_15px_pct": float(sub["hit_15px_percent"]) if "hit_15px_percent" in sub else None,
         "wilson_95_ci": list(sub["wilson_95_ci"]) if "wilson_95_ci" in sub else None,
@@ -297,8 +301,9 @@ def _build_engine(
     max_pixels: int,
     compile_backbone: bool,
     dry_run: bool,
+    base_model_only: bool = False,
 ) -> Tuple[FastVLAInferenceEngine, str]:
-    if dry_run or not checkpoint_path:
+    if dry_run or (not checkpoint_path and not base_model_only):
         engine = FastVLAInferenceEngine(
             device=device,
             backbone_dtype=backbone_dtype,
@@ -312,17 +317,30 @@ def _build_engine(
             note = "compile_skipped_in_dry_run"
         return engine, note
 
-    engine = FastVLAInferenceEngine.from_checkpoint(
-        checkpoint_path=checkpoint_path,
-        device=device,
-        backbone_dtype=backbone_dtype,
-        dry_run=False,
-        max_pixels=max_pixels,
-        model_backend="gui_actor_3b",
-        compile_backbone=compile_backbone,
-    )
+    if base_model_only or not checkpoint_path:
+        engine = FastVLAInferenceEngine(
+            device=device,
+            backbone_dtype=backbone_dtype,
+            dry_run=False,
+            checkpoint_path=None,
+            max_pixels=max_pixels,
+            model_backend="gui_actor_3b",
+            compile_backbone=compile_backbone,
+        )
+    else:
+        engine = FastVLAInferenceEngine.from_checkpoint(
+            checkpoint_path=checkpoint_path,
+            device=device,
+            backbone_dtype=backbone_dtype,
+            dry_run=False,
+            max_pixels=max_pixels,
+            model_backend="gui_actor_3b",
+            compile_backbone=compile_backbone,
+        )
     compiled_ok = bool(getattr(engine, "_backbone_compiled", False))
     note = "torch.compile_active" if compiled_ok else ("torch.compile_failed_fallback_eager" if compile_backbone else "")
+    if base_model_only:
+        note = f"base_model_only;{note}" if note else "base_model_only"
     return engine, note
 
 
@@ -341,6 +359,7 @@ def run_option_a_sweep(
     latency_budget_ms: float = 350.0,
     accuracy_floor_pct: float = 50.0,
     dry_run: bool = False,
+    base_model_only: bool = False,
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run the full Option A GPU latency/accuracy feasibility sweep."""
@@ -357,6 +376,7 @@ def run_option_a_sweep(
                 max_pixels=int(pixel_budgets[0]),
                 compile_backbone=bool(use_compile),
                 dry_run=dry_run,
+                base_model_only=base_model_only,
             )
             try:
                 for budget in pixel_budgets:
@@ -411,7 +431,8 @@ def run_option_a_sweep(
 
     report = {
         "benchmark": "option_a_cloud_gpu_feasibility_sweep",
-        "dry_run": bool(dry_run or not checkpoint_path),
+        "dry_run": bool(dry_run or (not checkpoint_path and not base_model_only)),
+        "base_model_only": bool(base_model_only),
         "checkpoint_path": checkpoint_path,
         "hardware": hw,
         "latency_budget_ms": float(latency_budget_ms),
@@ -447,24 +468,69 @@ def _format_summary_table(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+L4_GATE_A1_PIXEL_BUDGETS = (501760, 752640, 1003520)
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Option A Cloud GPU Latency + Accuracy Feasibility Sweep")
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained gui_actor_3b .pt checkpoint")
+    parser.add_argument(
+        "--base-model-only",
+        action="store_true",
+        help="Evaluate untouched HuggingFace microsoft/GUI-Actor-3B-Qwen2.5-VL without a fine-tuned .pt checkpoint",
+    )
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default=None,
+        choices=["l4-gate-a1"],
+        help="Optional preset (`l4-gate-a1`: base-model-only, bf16, compile, 501760/752640/1003520 px, floor 65%%)",
+    )
     parser.add_argument("--device", type=str, default=None, help="Target device: cuda or cpu (default: auto)")
-    parser.add_argument("--dtypes", nargs="+", default=["auto"], choices=["auto", "fp16", "bf16"])
+    parser.add_argument("--dtypes", nargs="+", default=None, choices=["auto", "fp16", "bf16"])
     parser.add_argument("--compile", action="store_true", help="Also sweep torch.compile(dynamic=True)")
-    parser.add_argument("--pixel-budgets", nargs="+", type=int, default=list(DEFAULT_PIXEL_BUDGETS))
+    parser.add_argument("--pixel-budgets", nargs="+", type=int, default=None)
     parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--measure-steps", type=int, default=20)
     parser.add_argument("--ws-steps", type=int, default=8)
-    parser.add_argument("--eval-limit", type=int, default=0, help="Showdown-Clicks sample count per budget (0=skip)")
+    parser.add_argument(
+        "--eval-limit",
+        type=int,
+        default=0,
+        help="Showdown-Clicks sample count per budget (0=skip, -1=full 557-sample dataset)",
+    )
     parser.add_argument("--cache-dir", type=str, default="data/showdown-clicks-dev")
     parser.add_argument("--latency-budget-ms", type=float, default=350.0)
-    parser.add_argument("--accuracy-floor-pct", type=float, default=50.0)
+    parser.add_argument("--accuracy-floor-pct", type=float, default=None)
     parser.add_argument("--download-hf-model", action="store_true", help="Explicitly pre-download microsoft/GUI-Actor-3B-Qwen2.5-VL to HF cache")
     parser.add_argument("--dry-run", action="store_true", help="Run dry single-pass sweep without 3B weights")
     parser.add_argument("--output", type=str, default="benchmarks/results/option_a_cloud_gpu_sweep.json")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def resolve_cli_options(args: argparse.Namespace) -> argparse.Namespace:
+    if args.preset == "l4-gate-a1":
+        if args.dtypes is None:
+            args.dtypes = ["bf16"]
+        if args.pixel_budgets is None:
+            args.pixel_budgets = list(L4_GATE_A1_PIXEL_BUDGETS)
+        if args.accuracy_floor_pct is None:
+            args.accuracy_floor_pct = 65.0
+        args.base_model_only = True
+        args.compile = True
+    else:
+        if args.dtypes is None:
+            args.dtypes = ["auto"]
+        if args.pixel_budgets is None:
+            args.pixel_budgets = list(DEFAULT_PIXEL_BUDGETS)
+        if args.accuracy_floor_pct is None:
+            args.accuracy_floor_pct = 50.0
+    return args
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_cli_parser()
+    args = resolve_cli_options(parser.parse_args(argv))
 
     if args.download_hf_model and not args.dry_run:
         from huggingface_hub import snapshot_download
@@ -472,8 +538,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("[HF] Downloading microsoft/GUI-Actor-3B-Qwen2.5-VL into local HF cache...", flush=True)
         snapshot_download("microsoft/GUI-Actor-3B-Qwen2.5-VL")
 
-    if not args.dry_run and not args.checkpoint:
-        raise SystemExit("Pass --checkpoint <path> for real GPU evaluation, or --dry-run for local smoke testing.")
+    if not args.dry_run and not args.checkpoint and not args.base_model_only:
+        raise SystemExit(
+            "Pass --checkpoint <path> or --base-model-only for real GPU evaluation, or --dry-run for local smoke testing."
+        )
 
     compile_modes = (False, True) if args.compile else (False,)
     report = run_option_a_sweep(
@@ -490,6 +558,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         latency_budget_ms=args.latency_budget_ms,
         accuracy_floor_pct=args.accuracy_floor_pct,
         dry_run=args.dry_run,
+        base_model_only=args.base_model_only,
         output_path=args.output,
     )
     print(_format_summary_table(report), flush=True)
