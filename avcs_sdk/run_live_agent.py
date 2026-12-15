@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -289,6 +289,7 @@ def run_agent(
     fixture_image: Optional[str] = None,
     openvino_dir: Optional[str] = None,
     ov_device: str = "CPU",
+    session_id: Optional[str] = None,
 ) -> None:
     """Runs the sovereign single-brain Pure-RGB frame/action loop.
 
@@ -324,6 +325,9 @@ def run_agent(
     )
 
     vla_engine = None
+    remote_vla_client = None
+    cleaned_base_url = base_url.strip() if isinstance(base_url, str) and base_url.strip() else None
+    eff_session_id = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
     if checkpoint_path:
         from avcs.runtime.vla_engine import FastVLAInferenceEngine
 
@@ -343,6 +347,18 @@ def run_agent(
             f"[Single-Pass VLA] backend={vla_engine.model_backend} | coord={vla_engine.coord_strategy} "
             f"| max_pixels={vla_engine.max_pixels} | ckpt_loaded={vla_engine.checkpoint_loaded}{ov_note}"
         )
+    elif cleaned_base_url:
+        import uuid
+        from avcs.runtime.vla_client import VLAClient
+
+        if not eff_session_id:
+            eff_session_id = f"live-{uuid.uuid4().hex[:12]}"
+        remote_vla_client = VLAClient(
+            server_url=cleaned_base_url,
+            api_key=api_key,
+            session_id=eff_session_id,
+        )
+        print(f"[Single-Pass VLA] backend=remote_vla | endpoint={cleaned_base_url} | session_id={eff_session_id}")
     else:
         print("[Single-Brain VLA] No trained checkpoint supplied; model actions are disabled and WAIT is enforced.")
 
@@ -353,8 +369,15 @@ def run_agent(
 
     eye = PureRGBFrameCapture(fixture_frame=fixture_frame)
     motor = HandMotor()
-    # Active actuation is in-process and never uses API credentials or endpoints.
-    brain = LocalVLABridge(vla_engine=vla_engine, in_process_only=True)
+    if remote_vla_client is not None:
+        brain = LocalVLABridge(
+            base_url=cleaned_base_url,
+            remote_vla_client=remote_vla_client,
+            allow_private_vla_server=True,
+        )
+    else:
+        # Active in-process actuation never uses remote credentials or endpoints.
+        brain = LocalVLABridge(vla_engine=vla_engine, in_process_only=True)
     if sys.platform != "win32":
         print("[Hand Motor] Non-Windows host: motor actuation is disabled (read-only perception).")
 

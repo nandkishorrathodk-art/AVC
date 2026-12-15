@@ -823,6 +823,7 @@ class AVCSController:
                 candidate_point_norm=None,
                 peak_probability=1.0,
             ),
+            arguments={"text": text},
         )
         if not type_decision.allowed:
             dt_ms = (time.perf_counter() - t0) * 1000.0

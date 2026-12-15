@@ -50,11 +50,18 @@ HID_VK_TO_KEY: Dict[int, str] = {
     13: "enter",
     27: "esc",
     32: "space",
+    33: "page_up",
+    34: "page_down",
+    35: "end",
+    36: "home",
     37: "left",
     38: "up",
     39: "right",
     40: "down",
+    45: "insert",
     46: "delete",
+    91: "win",
+    92: "win",
     **{code: chr(code).lower() for code in range(48, 58)},
     **{code: chr(code).lower() for code in range(65, 91)},
     **{111 + i: f"f{i}" for i in range(1, 13)},
@@ -394,6 +401,13 @@ class FastVLAInferenceEngine:
                 collect_stage_timings=collect_stage_timings,
             )
             if cleaned_state is not None:
+                lora_keys = [k for k in cleaned_state.keys() if ".lora_" in k or k.endswith(".base_layer.weight")]
+                if lora_keys:
+                    logger.warning(
+                        "[Single-Pass VLA] OpenVINO backend ignoring %d unmerged LoRA checkpoint tensor(s); "
+                        "merge LoRA weights into the exported OpenVINO IR first for parity.",
+                        len(lora_keys),
+                    )
                 incompatible = model.load_state_dict(cleaned_state, strict=False)
                 offset_keys = {
                     key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
@@ -761,7 +775,7 @@ class FastVLAInferenceEngine:
         else:
             act_name = "left_click"
 
-        peak_probability = 0.0 if self.checkpoint_loaded else 1.0
+        peak_probability = 0.0
         raw_peak_probability: Optional[float] = None
         sharpened_peak_probability: Optional[float] = None
         cluster_3x3_probability: Optional[float] = None
@@ -822,6 +836,8 @@ class FastVLAInferenceEngine:
             target_coords = subpixel_coords
         elif self.coord_strategy == "sharpened" and sharpened_coords is not None:
             target_coords = sharpened_coords
+        elif self.coord_strategy == "soft" and soft_coords is not None:
+            target_coords = soft_coords
         else:
             target_coords = sharpened_coords if sharpened_coords is not None else (subpixel_coords if subpixel_coords is not None else soft_coords)
 
@@ -880,13 +896,22 @@ class FastVLAInferenceEngine:
                     scroll_delta_val = [sx_d, sy_d]
 
         raw_drag = out.get("drag_trajectory") if isinstance(out, dict) else getattr(out, "drag_trajectory", None)
+        start_coordinate_val: Optional[List[int]] = None
         end_coordinate_val: Optional[List[int]] = None
         if self.flow_drag_trained and act_name in ("drag", "drag_start", "left_click_drag") and torch.is_tensor(raw_drag) and raw_drag.dim() >= 2 and raw_drag.shape[-1] == 2:
-            end_pt = raw_drag.reshape(-1, 2)[-1].detach().cpu().float().tolist()
+            flat_drag = raw_drag.reshape(-1, 2)
+            start_pt = flat_drag[0].detach().cpu().float().tolist()
+            end_pt = flat_drag[-1].detach().cpu().float().tolist()
+            if all(math.isfinite(v) for v in start_pt):
+                sx = min(int(round(max(0.0, min(1.0, start_pt[0])) * eff_w)), max(0, eff_w - 1))
+                sy = min(int(round(max(0.0, min(1.0, start_pt[1])) * eff_h)), max(0, eff_h - 1))
+                start_coordinate_val = [sx, sy]
             if all(math.isfinite(v) for v in end_pt):
                 ex = min(int(round(max(0.0, min(1.0, end_pt[0])) * eff_w)), max(0, eff_w - 1))
                 ey = min(int(round(max(0.0, min(1.0, end_pt[1])) * eff_h)), max(0, eff_h - 1))
                 end_coordinate_val = [ex, ey]
+        if act_name in ("drag", "drag_start", "left_click_drag") and start_coordinate_val is None and coord is not None:
+            start_coordinate_val = list(coord)
 
         keys_val: Optional[List[str]] = None
         if self.key_payload_trained and act_name == "hotkey":
@@ -900,7 +925,7 @@ class FastVLAInferenceEngine:
                 combo.append(key_name)
                 keys_val = combo
 
-        if self.enable_rolling_kv and session_id:
+        if self.enable_rolling_kv and session_id and authorized and (coord is not None or act_name not in point_ops):
             act_idx_cur = ACTION_VOCAB_10.index(act_name) if act_name in ACTION_VOCAB_10 else len(ACTION_VOCAB_10)
             with self._memory_lock:
                 self._session_cursors[session_id] = (act_idx_cur, (nx, ny))
@@ -922,6 +947,7 @@ class FastVLAInferenceEngine:
         res = {
             "action": act_name,
             "coordinate": coord,
+            "start_coordinate": start_coordinate_val,
             "end_coordinate": end_coordinate_val,
             "keys": keys_val,
             "normalized_xy": [round(nx, 6), round(ny, 6)],

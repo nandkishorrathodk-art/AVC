@@ -292,9 +292,7 @@ def run_fail_closed_contract_audit(n_trials: int = 50) -> Dict[str, Any]:
 
 
 def run_typing_prevention_audit() -> Dict[str, Any]:
-    from forge.vision.cortex.motor import VirtualCursorDriver
-    from avcs.human_eye import HumanEye
-    from avcs.verifier import VisualRippleVerifier, VerificationStatus
+    from avcs.verifier import VerificationStatus
 
     driver = VirtualCursorDriver()
     eye = HumanEye(source="synthetic")

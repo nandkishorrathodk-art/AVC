@@ -20,7 +20,7 @@ from enum import Enum
 import re
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image

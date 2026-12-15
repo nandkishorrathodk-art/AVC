@@ -42,6 +42,7 @@ class VLAClient:
         jpeg_quality: int = 68,
         timeout_s: float = 15.0,
         api_key: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.use_websocket = use_websocket
@@ -50,6 +51,7 @@ class VLAClient:
         env_key = os.environ.get("AVCS_VLA_API_KEY") or os.environ.get("VLA_SERVER_API_KEY") or ""
         cleaned_key = api_key.strip() if isinstance(api_key, str) else env_key.strip()
         self.api_key: Optional[str] = cleaned_key or None
+        self.session_id: Optional[str] = str(session_id).strip() if isinstance(session_id, str) and session_id.strip() else None
         self._ws: Optional[Any] = None
         self._ws_lock = threading.Lock()
         self._http_act_url = self._resolve_http_url()
@@ -148,6 +150,7 @@ class VLAClient:
         width: int = 1280,
         height: int = 800,
         seq: Optional[Union[int, str]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Dispatches screen frame to VLA server and receives predicted action.
 
@@ -168,14 +171,31 @@ class VLAClient:
             jpeg_bytes = encode_turbo_jpeg(frame, quality=self.jpeg_quality)
             t_enc_ms = (time.perf_counter() - t_enc_start) * 1000.0
 
+        eff_session = session_id if session_id is not None else self.session_id
         if self.use_websocket:
             try:
-                return self._act_websocket(jpeg_bytes, instruction, width, height, t_enc_ms, seq=seq)
+                return self._act_websocket(
+                    jpeg_bytes,
+                    instruction,
+                    width,
+                    height,
+                    t_enc_ms,
+                    seq=seq,
+                    session_id=eff_session,
+                )
             except Exception as exc:
                 logger.warning(f"WebSocket execution failed ({exc}); falling back to HTTP /act...")
                 self.close()
 
-        return self._act_http(jpeg_bytes, instruction, width, height, t_enc_ms, seq=seq)
+        return self._act_http(
+            jpeg_bytes,
+            instruction,
+            width,
+            height,
+            t_enc_ms,
+            seq=seq,
+            session_id=eff_session,
+        )
 
     def _act_websocket(
         self,
@@ -185,6 +205,7 @@ class VLAClient:
         height: int,
         t_enc_ms: float,
         seq: Optional[Union[int, str]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         # Build framed packet: [4-byte header_len] [header JSON] [jpeg binary]
         header_dict: Dict[str, Any] = {
@@ -194,6 +215,8 @@ class VLAClient:
         }
         if seq is not None:
             header_dict["seq"] = seq
+        if session_id:
+            header_dict["session_id"] = session_id
 
         header_bytes = json.dumps(header_dict).encode("utf-8")
         packet = len(header_bytes).to_bytes(4, byteorder="big") + header_bytes + jpeg_bytes
@@ -224,6 +247,7 @@ class VLAClient:
         height: int,
         t_enc_ms: float,
         seq: Optional[Union[int, str]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         b64_str = base64.b64encode(jpeg_bytes).decode("utf-8")
         payload_dict: Dict[str, Any] = {
@@ -234,6 +258,8 @@ class VLAClient:
         }
         if seq is not None:
             payload_dict["seq"] = seq
+        if session_id:
+            payload_dict["session_id"] = session_id
 
         payload = json.dumps(payload_dict).encode("utf-8")
 

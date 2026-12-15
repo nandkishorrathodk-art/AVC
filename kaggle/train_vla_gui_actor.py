@@ -1718,6 +1718,9 @@ class GroundingDataset(Dataset):
                         "image_bytes": jpeg_bytes,
                         "image_path": None,
                         "image_id": img_key,
+                        "is_windows": False,
+                        "action_loss_mask": 0.0,
+                        "spatial_loss_mask": 1.0,
                     })
                     repo_added += 1
 
@@ -3503,6 +3506,7 @@ def run_ddp_training(
         weight_coord_l1=(10.0 if supervise_pointer_path else 0.0),
         weight_coord_l2=(10.0 if supervise_pointer_path else 0.0),
         weight_patch_ce=(5.0 if supervise_pointer_path else 0.0),
+        weight_subpixel_offset=(5.0 if supervise_pointer_path else 0.0),
         weight_pruner=float(weight_pruner),
         enable_scroll=enable_scroll,
         enable_flow_drag=enable_flow_drag,

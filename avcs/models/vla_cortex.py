@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import time
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -2770,6 +2770,15 @@ class UnifiedMultiTaskLoss(nn.Module):
                     )
                     has_positive_bbox_patch = positive_bbox_patch.any(dim=1)
                     local_patch_mask |= positive_bbox_patch
+                    positive_deltas = (
+                        (actual_target_xy.unsqueeze(1) - coords_for_offsets)
+                        / stride_xy.unsqueeze(1).clamp_min(1e-8)
+                    ).clamp(-0.5, 0.5)
+                    target_local_offsets = torch.where(
+                        positive_bbox_patch.unsqueeze(-1),
+                        positive_deltas,
+                        target_local_offsets,
+                    )
                 else:
                     has_positive_bbox_patch = torch.zeros(offset_pred_all.shape[0], dtype=torch.bool, device=dev)
                 nearest_fallback = ~has_positive_bbox_patch & valid_patch[row_idx, nearest_local_idx]

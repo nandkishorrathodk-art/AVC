@@ -324,3 +324,221 @@ def test_l4_gate_a1_preset_and_base_model_flags(monkeypatch: pytest.MonkeyPatch,
     assert called["limit"] is None
     assert res["evaluated"] == 557
     assert res["coverage_complete"] is True
+
+
+def test_vla_engine_fail_closed_unloaded_soft_coord_drag_start_and_cursor_guard() -> None:
+    import torch
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    class _FakeModel(torch.nn.Module):
+        generate_calls = 0
+        query_proj = None
+        enable_rolling_kv = True
+
+        def __init__(self, out_dict: dict) -> None:
+            super().__init__()
+            self._out = out_dict
+
+        def forward(self, *args, **kwargs):
+            return self._out
+
+    drag_traj = torch.tensor([[[0.2, 0.3], [0.5, 0.5], [0.8, 0.9]]], dtype=torch.float32)
+    fake_out = {
+        "action_logits": torch.tensor([[8.0] + [0.0] * 9], dtype=torch.float32),
+        "target_coords": torch.tensor([[0.25, 0.75]], dtype=torch.float32),
+        "subpixel_coords": torch.tensor([[0.62, 0.42]], dtype=torch.float32),
+        "drag_trajectory": drag_traj,
+    }
+
+    engine = FastVLAInferenceEngine(
+        model=_FakeModel(fake_out),
+        coord_strategy="soft",
+        enable_rolling_kv=True,
+        flow_drag_trained=True,
+        fail_closed_wait=True,
+        min_peak_probability=0.75,
+    )
+    engine.checkpoint_loaded = False
+    engine._session_cursors["sess-keep"] = (3, (0.1, 0.1))
+    frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    res_unloaded = engine.act(frame, "Click target", session_id="sess-keep")
+    assert res_unloaded["peak_probability"] == 0.0
+    assert res_unloaded["action"] == "wait"
+    assert res_unloaded["authorized"] is False
+    assert engine._session_cursors["sess-keep"] == (3, (0.1, 0.1))
+
+    # Loaded checkpoint with high-confidence attn_logits and coord_strategy="soft" selects soft_coords
+    engine.checkpoint_loaded = True
+    fake_out["attn_logits"] = torch.tensor([[10.0, 0.0]], dtype=torch.float32)
+    fake_out["patch_coords"] = torch.tensor([[[0.60, 0.40], [0.10, 0.10]]], dtype=torch.float32)
+    res_soft = engine.act(frame, "Click target", session_id="sess-keep")
+    assert res_soft["action"] == "left_click"
+    assert res_soft["coordinate"] == [50, 75]
+
+    # Drag action emits start_coordinate and end_coordinate from drag_trajectory
+    from avcs.models.vla_cortex import ACTION_VOCAB_10
+
+    drag_idx = next(i for i, a in enumerate(ACTION_VOCAB_10) if a in ("drag", "drag_start", "left_click_drag"))
+    drag_logits = torch.zeros(1, len(ACTION_VOCAB_10), dtype=torch.float32)
+    drag_logits[0, drag_idx] = 9.0
+    fake_out["action_logits"] = drag_logits
+    res_drag = engine.act(frame, "Drag item")
+    assert res_drag["action"] == ACTION_VOCAB_10[drag_idx]
+    assert res_drag["start_coordinate"] == [40, 30]
+    assert res_drag["end_coordinate"] == [160, 90]
+
+
+def test_vla_client_session_id_and_private_option_a_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from avcs_sdk.local_vla_bridge import LocalVLABridge
+    from avcs_sdk import run_live_agent
+
+    # 1. VLAClient forwards session_id over HTTP and WebSocket
+    client = VLAClient(
+        server_url="https://10.20.30.40:8000",
+        use_websocket=False,
+        api_key="opt-a-key",
+        session_id="sess-opt-a",
+    )
+    frame = np.full((32, 32, 3), 128, dtype=np.uint8)
+    seen_payloads = []
+
+    def fake_urlopen(req, timeout=15.0):
+        seen_payloads.append(json.loads(req.data.decode("utf-8")))
+        resp = mock.MagicMock()
+        resp.read.return_value = json.dumps({"action": "wait", "coordinate": None, "latency_ms": 1.0}).encode("utf-8")
+        resp.__enter__.return_value = resp
+        return resp
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        client.act(frame, instruction="Wait")
+    assert seen_payloads[0]["session_id"] == "sess-opt-a"
+
+    # 2. LocalVLABridge blocks public cloud LLMs even with allow_private_vla_server=True
+    with pytest.raises(ValueError, match="disabled"):
+        LocalVLABridge(base_url="https://api.parthlabs.in/v1")
+    with pytest.raises(ValueError, match="disabled"):
+        LocalVLABridge(base_url="https://api.openai.com/v1", allow_private_vla_server=True)
+
+    # 3. Private Option A server delegates cleanly via remote_vla_client
+    mock_remote = mock.MagicMock()
+    mock_remote.act.return_value = {
+        "action": "left_click",
+        "coordinate": [12, 18],
+        "peak_probability": 0.94,
+    }
+    bridge = LocalVLABridge(
+        base_url="https://10.20.30.40:8000",
+        remote_vla_client=mock_remote,
+        allow_private_vla_server=True,
+    )
+    cmd = bridge.act_from_rgb("Click save", frame)
+    assert cmd.action == "click"
+    assert cmd.coordinate == (12, 18)
+    assert cmd.source == "local_vla"
+    assert bridge.api_key == ""
+
+    # 4. run_agent forwards --base-url, --api-key, and session_id to VLAClient
+    created_clients = []
+
+    class _FakeRemoteClient:
+        def __init__(self, server_url, api_key=None, session_id=None, **kwargs):
+            created_clients.append((server_url, api_key, session_id))
+
+        def act(self, frame, instruction="", width=1280, height=800, seq=None):
+            return {"action": "stop", "coordinate": None, "peak_probability": 0.99}
+
+    monkeypatch.setattr("avcs.runtime.vla_client.VLAClient", _FakeRemoteClient)
+    from PIL import Image
+
+    fixture_png = tmp_path / "fixture.png"
+    Image.new("RGB", (64, 64), color=(120, 140, 160)).save(fixture_png)
+    run_live_agent.run_agent(
+        goal="Stop immediately",
+        max_turns=1,
+        dry_run=True,
+        base_url="https://10.20.30.40:8000",
+        api_key="tok-xyz",
+        fixture_image=str(fixture_png),
+        overlay_dir=str(tmp_path / "overlays"),
+        session_id="sess-live-1",
+    )
+    assert created_clients == [("https://10.20.30.40:8000", "tok-xyz", "sess-live-1")]
+
+
+def test_compute_qwen25vl_text_rope_index_is_3d_spatial() -> None:
+    import torch
+    from avcs.runtime.openvino_vla import compute_qwen25vl_text_rope_index
+
+    # Vision grid: T=1, H=4, W=6 with spatial_merge_size=2 -> 1 * 2 * 3 = 6 visual tokens
+    ids = torch.tensor([[10, 11, 151655, 151655, 151655, 151655, 151655, 151655, 12]], dtype=torch.long)
+    pos = compute_qwen25vl_text_rope_index(
+        ids,
+        image_grid_thw=torch.tensor([[1, 4, 6]], dtype=torch.long),
+        image_token_id=151655,
+    )
+    assert tuple(pos.shape) == (3, 1, 9)
+    # 3D spatial MRoPE height and width axes must differ over visual tokens (unlike 1D fallback)
+    assert not torch.equal(pos[1, 0, 2:8], pos[2, 0, 2:8])
+
+
+def test_unified_multitask_loss_supervises_positive_bbox_patch_local_offsets() -> None:
+    import torch
+    from avcs.models.vla_cortex import UnifiedMultiTaskLoss
+
+    criterion = UnifiedMultiTaskLoss(
+        weight_action=0.0,
+        weight_coord_l1=0.0,
+        weight_coord_l2=0.0,
+        weight_patch_ce=0.0,
+        weight_subpixel_offset=5.0,
+    )
+    # Two patch centers both strictly inside target bbox, neither centered at target_xy (0.30, 0.30)
+    patch_coords = torch.tensor([[[0.25, 0.25], [0.35, 0.35]]], dtype=torch.float32)
+    out = {
+        "action_logits": torch.zeros(1, 10),
+        "coords": torch.tensor([[0.30, 0.30]], dtype=torch.float32),
+        "patch_coords": patch_coords,
+        "subpixel_offsets": torch.zeros(1, 2, 2, dtype=torch.float32),
+        "patch_stride": torch.tensor([[0.10, 0.10]], dtype=torch.float32),
+        "attn_logits": torch.zeros(1, 2, dtype=torch.float32),
+    }
+    res = criterion(
+        out,
+        target_actions=torch.tensor([0], dtype=torch.long),
+        target_coords=torch.tensor([[0.30, 0.30]], dtype=torch.float32),
+        target_bboxes=torch.tensor([[0.20, 0.20, 0.40, 0.40]], dtype=torch.float32),
+    )
+    # Exact local offset target is (+/-0.5, +/-0.5), so SmoothL1 loss against zeros must be > 0
+    assert float(res["loss_subpixel_offset"].item()) > 0.1
+    assert float(res["subpixel_local_supervision_frac"].item()) == pytest.approx(1.0)
+
+
+def test_controller_type_text_enforces_kernel_nul_block_and_pointer_freeze() -> None:
+    import importlib.util
+    from avcs.control.controller import AVCSController
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+
+    showdown_path = Path(__file__).resolve().parents[1] / "kaggle" / "eval_gui_actor_showdown.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_eval_gui_actor_showdown", showdown_path)
+    assert spec is not None and spec.loader is not None
+    showdown_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(showdown_mod)
+    _checkpoint_model_kwargs = showdown_mod._checkpoint_model_kwargs
+
+    ctrl = AVCSController(granted_ops=["type_text"], force_virtual_motor=True)
+    res = ctrl.type_text("hello\x00world")
+    assert res.success is False
+    assert "unsafe" in res.message.lower()
+
+    vla = MSGUIActorSinglePassVLA(dry_run=True, train_pointer_head=False)
+    assert all(not p.requires_grad for p in vla.subpixel_offset_head.parameters())
+
+    kwargs = _checkpoint_model_kwargs({
+        "model_backend": "gui_actor_3b",
+        "lora_config": {"lora_layers": 4, "r": 8, "lora_alpha": 16.0, "lora_dropout": 0.1},
+    })
+    assert kwargs["lora_alpha"] == 16.0
+    assert kwargs["lora_dropout"] == 0.1

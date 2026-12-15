@@ -199,6 +199,8 @@ def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "lora_layers": int(lora.get("lora_layers", 0)),
         "lora_r": int(lora.get("r", 16)),
+        "lora_alpha": float(lora.get("lora_alpha", 32.0)),
+        "lora_dropout": float(lora.get("lora_dropout", 0.05)),
         "train_pointer_head": not bool(payload.get("pointer_frozen", True)),
         "enable_rolling_kv": bool(payload.get("rolling_kv_enabled", False)),
         "enable_flow_drag": bool(payload.get("flow_drag_trained", False)),

@@ -679,6 +679,18 @@ def prepare_qwen25vl_inputs(
                 ip.min_pixels = min_px
             if hasattr(ip, "max_pixels"):
                 ip.max_pixels = int(max_pixels)
+            if isinstance(getattr(ip, "size", None), dict):
+                ip.size["shortest_edge"] = min_px
+                ip.size["longest_edge"] = int(max_pixels)
+    else:
+        # Explicitly restore high uncapped budget so earlier capped calls do not leak.
+        uncapped_max = 16384 * 28 * 28
+        ip = getattr(processor, "image_processor", None)
+        if ip is not None:
+            if hasattr(ip, "max_pixels"):
+                ip.max_pixels = uncapped_max
+            if isinstance(getattr(ip, "size", None), dict):
+                ip.size["longest_edge"] = uncapped_max
 
     texts: List[str] = []
     image_inputs_all: List[Any] = []
@@ -728,6 +740,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         backbone_hidden_dim: int = 2048,
         lora_layers: int = 0,
         lora_r: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.05,
         train_pointer_head: bool = True,
         enable_rolling_kv: bool = False,
         enable_flow_drag: bool = False,
@@ -830,6 +844,10 @@ class MSGUIActorSinglePassVLA(nn.Module):
         )
         self.subpixel_offset_head = PatchLocalOffsetHead(self.backbone_hidden_dim)
         self.subpixel_offset_weights_loaded = False
+        if not bool(train_pointer_head):
+            for p in self.subpixel_offset_head.parameters():
+                p.requires_grad = False
+            self.subpixel_offset_head.eval()
         self.rolling_memory: Optional[RollingKVMemory] = None
         self.prev_action_embed: Optional[nn.Embedding] = None
         self.cursor_proj: Optional[nn.Linear] = None
@@ -867,7 +885,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
         )
 
         if int(lora_layers) > 0 and not dry_run:
-            self.enable_lora(lora_layers=int(lora_layers), r=int(lora_r))
+            self.enable_lora(
+                lora_layers=int(lora_layers),
+                r=int(lora_r),
+                lora_alpha=float(lora_alpha),
+                lora_dropout=float(lora_dropout),
+            )
 
     def _sync_token_pruner_state(self) -> None:
         """Synchronize fail-closed pruner gates with model flags and loaded weights."""
@@ -1167,9 +1190,11 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 statuses[index] = "invalid_context"
                 continue
             pointer_state = pointer_states[index].detach().float()
-            if pointer_state.device.type != "cpu" or not bool(torch.isfinite(pointer_state).all()):
+            if pointer_state.device.type not in ("cpu", "cuda") or not bool(torch.isfinite(pointer_state).all()):
                 statuses[index] = "invalid_context"
                 continue
+            if pointer_state.device.type != "cpu":
+                pointer_state = pointer_state.cpu()
             instruction = queries[index] if index < len(queries) else ""
             if not isinstance(instruction, str) or not instruction.strip():
                 statuses[index] = "invalid_instruction"
@@ -1210,8 +1235,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("type_text requires a non-empty instruction")
         model_device = next(self.backbone.parameters()).device
-        if model_device.type != "cpu":
-            raise RuntimeError("type_text burst generation is CPU-only")
+        if model_device.type not in ("cpu", "cuda"):
+            raise RuntimeError("type_text burst generation requires CPU or CUDA device")
         prompt = (
             "Copy the exact quoted literal after TEXT. Output only that literal, "
             "with no quotes or explanation.\nTEXT: "

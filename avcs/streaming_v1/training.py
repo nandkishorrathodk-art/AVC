@@ -548,6 +548,7 @@ def evaluate_streaming_checkpoint(
         sequence_prediction: list[float] = []
         sequence_stable_cosine: list[float] = []
         frames = item["frames"].unsqueeze(0).to(device)
+        previous_output = None
         with torch.inference_mode():
             for t in range(frames.shape[1]):
                 started = time.perf_counter()
@@ -595,7 +596,7 @@ def evaluate_streaming_checkpoint(
                                 ).cpu().tolist()
                             )
                     target_latent = output["latent"].detach()
-                    if t > 1:
+                    if t > 1 and previous_output is not None:
                         sequence_prediction.append(
                             float(F.mse_loss(previous_output["predicted_next_latent"], target_latent))
                         )
@@ -610,7 +611,7 @@ def evaluate_streaming_checkpoint(
                             value = int(labels[index])
                             key = "unknown" if value == -1 else "positive" if value == 1 else "negative"
                             semantic_event_counts[name][key] += 1
-                        if int(labels[0]) == 1:
+                        if int(labels[0]) == 1 and previous_output is not None:
                             a = previous_output["latent"].flatten()
                             b = output["latent"].flatten()
                             semantic_stable_cosines.append(
