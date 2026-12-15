@@ -28,6 +28,7 @@ import numpy as np
 from PIL import Image, ImageTk, ImageDraw
 
 from avcs import ScreenEye, CortexState
+from avcs.control.capability import CapabilityKernel, GroundingEvidence
 from avcs.human_eye import HumanEye, HumanEyeState
 
 
@@ -40,6 +41,7 @@ class AVCSDesktopApp:
         fps: int = 25,
         source: Optional[Any] = None,
         allow_capture: bool = False,
+        capability_kernel: Optional[CapabilityKernel] = None,
     ) -> None:
         self.root = root
         self.root.title("AVCS // Artificial Visual Cortex - Desktop Station")
@@ -49,6 +51,8 @@ class AVCSDesktopApp:
 
         self.fps = fps
         self.allow_capture = bool(allow_capture)
+        # Fail-closed physical actuation kernel: default empty grants block OS motor calls.
+        self.capability_kernel = capability_kernel if capability_kernel is not None else CapabilityKernel()
         try:
             self.eye = ScreenEye(fps=fps, source=source)
         except Exception:
@@ -683,6 +687,19 @@ class AVCSDesktopApp:
                 force_virt = False
                 if self.eye.source is not None and isinstance(self.eye.source, SyntheticScreen):
                     force_virt = True
+                if not force_virt:
+                    op_name = "click" if click else "mouse_move"
+                    decision = self.capability_kernel.authorize(
+                        op=op_name,
+                        query=None,
+                        evidence=GroundingEvidence(
+                            candidate_point_norm=target,
+                            peak_probability=float(getattr(self, "_last_target_confidence", 0.0)),
+                        ),
+                        frame=self.latest_frame,
+                    )
+                    if not decision.allowed:
+                        raise PermissionError(f"Physical {op_name} denied by CapabilityKernel: {decision.reason}")
                 driver = get_default_driver(force_virtual=force_virt)
                 controller = NeuromuscularServoingController(driver=driver)
                 res = controller.servo_to(target=target, realtime=True)

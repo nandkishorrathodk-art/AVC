@@ -6,6 +6,8 @@ and HumanEye (RealTimeCorticalBackbone + FastAffordanceHead + FovealAcuityEngine
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -122,6 +124,11 @@ def get_objectness_weights_path(custom_path: Optional[str] = None) -> Optional[s
     return get_weights_path(filename=AVCS_V2_WEIGHTS_FILENAME)
 
 
+def _safe_torch_load(path: str, device: str = "cpu") -> Any:
+    """Load tensor/state-dict checkpoints fail-closed with ``weights_only=True``."""
+    return torch.load(path, map_location=device, weights_only=True)
+
+
 def load_objectness_weights(
     model: Any,
     path: Optional[str] = None,
@@ -137,10 +144,7 @@ def load_objectness_weights(
         return False
 
     try:
-        try:
-            state = torch.load(resolved_path, map_location=device, weights_only=False)
-        except TypeError:
-            state = torch.load(resolved_path, map_location=device)
+        state = _safe_torch_load(resolved_path, device=device)
 
         if not isinstance(state, dict):
             return False
@@ -163,18 +167,43 @@ def download_weights(
     dest_path: Optional[str] = None,
     url: str = DEFAULT_WEIGHTS_URL,
     verbose: bool = True,
+    expected_sha256: Optional[str] = None,
 ) -> str:
-    """Downloads pre-trained AVCS weights from the official release repository."""
+    """Downloads pre-trained AVCS weights after verifying an explicit SHA-256 digest."""
+    expected_digest = (expected_sha256 or os.environ.get("AVCS_WEIGHTS_SHA256") or "").strip().lower()
+    if len(expected_digest) != 64 or any(c not in "0123456789abcdef" for c in expected_digest):
+        raise ValueError(
+            "Refusing unverified remote weight download without a 64-char hex expected_sha256 "
+            "(pass expected_sha256 or set AVCS_WEIGHTS_SHA256)."
+        )
+
     target = Path(dest_path) if dest_path else get_default_cache_dir() / WEIGHTS_FILENAME
     target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target.with_suffix(target.suffix + ".download.tmp")
 
     if verbose:
         print(f"[AVCS] Downloading pre-trained weights from {url} to {target}...")
 
-    urllib.request.urlretrieve(url, str(target))
+    try:
+        urllib.request.urlretrieve(url, str(tmp_target))
+        sha = hashlib.sha256()
+        with open(tmp_target, "rb") as f:
+            while chunk := f.read(1024 * 1024):
+                sha.update(chunk)
+        actual_digest = sha.hexdigest().lower()
+        if not hmac.compare_digest(actual_digest, expected_digest):
+            raise RuntimeError(
+                f"Downloaded weights SHA-256 mismatch for {url}: "
+                f"expected {expected_digest}, got {actual_digest}"
+            )
+        os.replace(str(tmp_target), str(target))
+    except Exception:
+        if tmp_target.exists():
+            tmp_target.unlink(missing_ok=True)
+        raise
 
     if verbose:
-        print(f"[AVCS] Download complete ({target.stat().st_size:,} bytes).")
+        print(f"[AVCS] Download complete & SHA-256 verified ({target.stat().st_size:,} bytes).")
 
     return str(target)
 
@@ -320,10 +349,7 @@ def load_avcs_weights(
 
     if resolved_path and os.path.isfile(resolved_path):
         try:
-            try:
-                state = torch.load(resolved_path, map_location=device, weights_only=False)
-            except TypeError:
-                state = torch.load(resolved_path, map_location=device)
+            state = _safe_torch_load(resolved_path, device=device)
 
             if not isinstance(state, dict):
                 return False

@@ -10,9 +10,10 @@ import json
 import logging
 import sys
 import time
-from typing import Any, Dict, List, Optional, TextIO
+from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 from adapters.tool_schemas import get_mcp_tools
+from avcs.control.capability import CapabilityKernel, GroundingEvidence
 from forge.vision.cortex.sdk import ScreenEye, UnvalidatedGroundingError
 
 logger = logging.getLogger("avcs.mcp")
@@ -27,12 +28,43 @@ class AVCSMCPServer:
         stdin: Optional[TextIO] = None,
         stdout: Optional[TextIO] = None,
         force_virtual_motor: bool = True,
+        capability_kernel: Optional[CapabilityKernel] = None,
     ) -> None:
         self.eye = eye
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
         self.force_virtual_motor = force_virtual_motor
+        # Fail-closed by default when physical actuation is enabled: no mutating
+        # grants until explicitly configured by the caller.
+        self.capability_kernel = capability_kernel if capability_kernel is not None else CapabilityKernel()
         self._running = False
+
+    def _authorize_physical_actuation(
+        self,
+        *,
+        op: str,
+        query: Optional[str] = None,
+        point: Optional[Tuple[float, float]] = None,
+        peak_probability: float = 0.0,
+        frame: Optional[Any] = None,
+        arguments: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Enforce fail-closed CapabilityKernel policy whenever physical OS actuation is active."""
+        if self.force_virtual_motor:
+            return
+        decision = self.capability_kernel.authorize(
+            op=op,
+            query=query,
+            evidence=GroundingEvidence(
+                candidate_point_norm=point,
+                peak_probability=peak_probability,
+                active_query=query,
+            ),
+            frame=frame,
+            arguments=arguments,
+        )
+        if not decision.allowed:
+            raise PermissionError(f"MCP physical '{op}' blocked by CapabilityKernel: {decision.reason}")
 
     def _ensure_eye(self) -> ScreenEye:
         if self.eye is None:
@@ -204,8 +236,15 @@ class AVCSMCPServer:
             query = args.get("query")
             x = args.get("x")
             y = args.get("y")
+            op_name = "double_click" if double_click else ("right_click" if button == "right" else "click")
 
             if query:
+                self._authorize_physical_actuation(
+                    op=op_name,
+                    query=str(query),
+                    point=None if (x is None or y is None) else (float(x), float(y)),
+                    peak_probability=float(args.get("confidence", 0.0)),
+                )
                 ok = eye.click_target(
                     query=query,
                     button=button,
@@ -221,6 +260,12 @@ class AVCSMCPServer:
                 import math
                 if not (0.0 <= x_f <= 1.0 and 0.0 <= y_f <= 1.0 and math.isfinite(x_f) and math.isfinite(y_f)):
                     raise ValueError(f"Normalized coordinates ({x}, {y}) must be finite numbers within [0.0, 1.0]")
+                self._authorize_physical_actuation(
+                    op=op_name,
+                    query=None,
+                    point=(x_f, y_f),
+                    peak_probability=float(args.get("confidence", 0.0)),
+                )
                 res = eye.steer_hand_physical(
                     target_gaze=(x_f, y_f),
                     click_on_arrival=should_arrival_click,
@@ -241,9 +286,16 @@ class AVCSMCPServer:
             )
 
         elif name == "type_text":
-            text = args.get("text", "")
+            text = str(args.get("text", ""))
+            if not text or "\x00" in text or len(text) > 1024:
+                raise ValueError("Invalid text payload: must be 1..1024 chars without NUL bytes")
             clear_first = bool(args.get("clear_first", False))
             press_enter = bool(args.get("press_enter", False))
+            self._authorize_physical_actuation(
+                op="type_text",
+                query=None,
+                arguments={"text": text},
+            )
             eye.type_text(
                 text=text,
                 clear_first=clear_first,
@@ -253,10 +305,23 @@ class AVCSMCPServer:
             return [{"type": "text", "text": f"Typed {len(text)} characters (clear={clear_first}, enter={press_enter})"}]
 
         elif name == "type_into":
-            query = args.get("query", "")
-            text = args.get("text", "")
+            query = str(args.get("query", ""))
+            text = str(args.get("text", ""))
+            if not text or "\x00" in text or len(text) > 1024:
+                raise ValueError("Invalid text payload: must be 1..1024 chars without NUL bytes")
             clear_first = bool(args.get("clear_first", True))
             press_enter = bool(args.get("press_enter", True))
+            self._authorize_physical_actuation(
+                op="click",
+                query=query,
+                point=None,
+                peak_probability=float(args.get("confidence", 0.0)),
+            )
+            self._authorize_physical_actuation(
+                op="type_text",
+                query=query,
+                arguments={"text": text},
+            )
             ok = eye.type_into(
                 query=query,
                 text=text,
@@ -294,6 +359,13 @@ class AVCSMCPServer:
 
         elif name == "press_hotkey":
             keys = args.get("keys", [])
+            if not isinstance(keys, (list, tuple)) or not keys or any(not str(k).strip() for k in keys):
+                raise ValueError("press_hotkey requires a non-empty list of key strings")
+            self._authorize_physical_actuation(
+                op="press_hotkey",
+                query=None,
+                arguments={"keys": list(keys)},
+            )
             eye.press_hotkey(*keys, force_virtual=self.force_virtual_motor)
             return [{"type": "text", "text": f"Pressed hotkey: {'+'.join(keys)}"}]
 

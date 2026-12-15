@@ -405,10 +405,11 @@ class WindowsNaturalSpeechEngine(TtsEngine):
         self._available = False
         if sys.platform == "win32":
             co_init = False
+            speaker = None
             try:
                 import pythoncom
-                pythoncom.CoInitialize()
-                co_init = True
+                hr = pythoncom.CoInitialize()
+                co_init = hr in (0, 1)  # S_OK or S_FALSE
             except Exception:
                 pass
             try:
@@ -418,6 +419,9 @@ class WindowsNaturalSpeechEngine(TtsEngine):
             except Exception:
                 self._available = False
             finally:
+                # Release COM proxies before CoUninitialize() so pywin32 never
+                # calls IUnknown::Release after COM teardown.
+                speaker = None
                 if co_init:
                     try:
                         import pythoncom
@@ -438,18 +442,19 @@ class WindowsNaturalSpeechEngine(TtsEngine):
         import win32com.client
         import tempfile
         import os
-        import wave
 
         co_init = False
         try:
             import pythoncom
-            pythoncom.CoInitialize()
-            co_init = True
+            hr = pythoncom.CoInitialize()
+            co_init = hr in (0, 1)
         except Exception:
             pass
 
         fd, path = tempfile.mkstemp(suffix=".wav", prefix="avcs_natural_tts_")
         os.close(fd)
+        speaker = None
+        stream = None
         try:
             speaker = win32com.client.Dispatch("SAPI.SpVoice")
             if self.voice_name:
@@ -482,6 +487,8 @@ class WindowsNaturalSpeechEngine(TtsEngine):
         except Exception as exc:
             raise SynthesisError(f"Windows natural speech synthesis failed: {exc}") from exc
         finally:
+            stream = None
+            speaker = None
             try:
                 os.unlink(path)
             except OSError:
