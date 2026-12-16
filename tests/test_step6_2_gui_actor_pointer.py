@@ -227,6 +227,8 @@ def test_fast_brain_websocket_vla_direct_actuation():
     mock_vla.act.return_value = {
         "action": "left_click",
         "coordinate": [346, 785],
+        "peak_probability": 0.92,
+        "authorized": True,
         "latency_ms": 32.5,
         "roundtrip_ms": 145.2,
     }

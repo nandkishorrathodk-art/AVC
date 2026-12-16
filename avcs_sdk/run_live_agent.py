@@ -860,7 +860,12 @@ def main() -> None:
     parser.add_argument("--live", action="store_true", help="Authorize live physical Win32 mouse clicks and keyboard typing (default: disabled)")
     parser.add_argument("--grant", nargs="*", default=None, help="Explicit CapabilityKernel ops to authorize in --live mode (e.g. --grant click type_text, or --grant all)")
     parser.add_argument("--api-key", type=str, default=None, help="Authentication key for encrypted .avcs model vault")
-    parser.add_argument("--base-url", type=str, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default=None,
+        help="Private/tunneled Option A GPU server URL (e.g. http://127.0.0.1:8000 via Vast.ai SSH tunnel)",
+    )
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained single-pass VLA checkpoint (.pt)")
     parser.add_argument("--model-backend", type=str, default="auto", choices=["auto", "gui_actor_3b", "openvino_3b", "custom"], help="Local VLA model backend")
     parser.add_argument("--openvino-dir", type=str, default=None, help="Path to exported OpenVINO IR directory (embed_tokens/visual/language_model)")

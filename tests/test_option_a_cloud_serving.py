@@ -542,3 +542,41 @@ def test_controller_type_text_enforces_kernel_nul_block_and_pointer_freeze() -> 
     })
     assert kwargs["lora_alpha"] == 16.0
     assert kwargs["lora_dropout"] == 0.1
+
+
+def test_vla_server_http_act_preserves_drag_start_coordinate_and_cli_base_model_only() -> None:
+    vla_server.set_inference_handler(
+        lambda img, inst, w, h: {
+            "action": "drag_start",
+            "coordinate": [12, 24],
+            "start_coordinate": [12, 24],
+            "end_coordinate": [48, 52],
+            "normalized_xy": [0.1875, 0.375],
+            "peak_probability": 0.91,
+            "authorized": True,
+        }
+    )
+    client = TestClient(vla_server.app)
+    resp = client.post(
+        "/act",
+        json={
+            "instruction": "Drag slider",
+            "image_base64": _sample_b64_jpeg(),
+            "width": 64,
+            "height": 64,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["action"] == "drag_start"
+    assert body["start_coordinate"] == [12, 24]
+    assert body["end_coordinate"] == [48, 52]
+    assert body["normalized_xy"] == pytest.approx([0.1875, 0.375])
+
+    with mock.patch.object(vla_server, "load_fast_vla_engine") as mock_load, mock.patch("uvicorn.run") as mock_run:
+        rc = vla_server.cli_main(["--base-model-only", "--port", "8765"])
+    assert rc == 0
+    mock_load.assert_called_once()
+    assert mock_load.call_args.kwargs["checkpoint_path"] is None
+    assert mock_load.call_args.kwargs["dry_run"] is False
+    mock_run.assert_called_once()

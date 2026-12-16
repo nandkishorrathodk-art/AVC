@@ -593,7 +593,7 @@ def run_evaluation(
                 def safe_out_init(self, lm_loss=None, pointer_loss=None, pointer_scores=None, *args, **kwargs):
                     if "past_key_values" in kwargs and "cache" not in kwargs:
                         kwargs["cache"] = kwargs.pop("past_key_values")
-                    return orig_out_init(self, lm_loss=lm_loss, pointer_loss=pointer_loss, pointer_scores=pointer_scores, *args, **kwargs)
+                    return orig_out_init(self, lm_loss, pointer_loss, pointer_scores, *args, **kwargs)
                 QwenVLwithVisionHeadOutputWithPast.__init__ = safe_out_init
                 if not hasattr(QwenVLwithVisionHeadOutputWithPast, "past_key_values"):
                     QwenVLwithVisionHeadOutputWithPast.past_key_values = property(lambda self: getattr(self, "cache", None))

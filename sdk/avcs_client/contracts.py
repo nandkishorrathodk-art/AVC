@@ -119,6 +119,7 @@ class RemoteVLAPrediction:
     height: int
     coordinate_px: Optional[Tuple[int, int]] = None
     normalized_xy: Optional[Tuple[float, float]] = None
+    start_coordinate_px: Optional[Tuple[int, int]] = None
     end_coordinate_px: Optional[Tuple[int, int]] = None
     keys: Tuple[str, ...] = ()
     text_payload: Optional[str] = None

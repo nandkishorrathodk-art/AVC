@@ -240,6 +240,19 @@ class TestVLAServerHTTPAndWebSocketEndpoints(unittest.TestCase):
         cls.jpeg_bytes = encode_turbo_jpeg(cls.test_arr, quality=75)
         cls.b64_str = base64.b64encode(cls.jpeg_bytes).decode("utf-8")
 
+    def setUp(self):
+        def _default_mock_predictor(image: Image.Image, instruction: str, w: int, h: int) -> Dict[str, Any]:
+            return {
+                "action": "left_click",
+                "coordinate": [346, 785],
+                "peak_probability": 0.92,
+                "authorized": True,
+                "raw_response": f'{ASSISTANT_PREFILL}346, 785]}}',
+                "latency_ms": 1.0,
+            }
+
+        set_inference_handler(_default_mock_predictor)
+
     def tearDown(self):
         set_inference_handler(None)
 

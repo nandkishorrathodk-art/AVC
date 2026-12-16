@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+from contextlib import asynccontextmanager
 import hmac
 import io
 import json
@@ -69,10 +70,18 @@ def get_assistant_prefill(instruction: str = "") -> Tuple[str, str]:
     return act, f'{{"action": "{act}", "coordinate": ['
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Initializes configured VLA backend cleanly on server startup."""
+    _run_startup_initialization()
+    yield
+
+
 app = FastAPI(
     title="AVCS Low-Latency Production VLA Inference Engine",
     description="Sub-350ms real-time execution engine with zero-copy binary WebSocket streaming and TensorRT-LLM acceleration.",
     version="2.0.0",
+    lifespan=_lifespan,
 )
 
 # Global model state & backend configuration
@@ -103,12 +112,17 @@ class ActRequest(BaseModel):
 class ActResponse(BaseModel):
     action: str = Field("wait", description="Predicted action kind")
     coordinate: Optional[List[int]] = Field(None, description="Predicted (x, y) screen coordinates")
+    start_coordinate: Optional[List[int]] = Field(None, description="Predicted drag start coordinates")
     end_coordinate: Optional[List[int]] = Field(None, description="Predicted drag end coordinates")
+    normalized_xy: Optional[List[float]] = Field(None, description="Normalized [0, 1] pointer coordinates")
     keys: Optional[List[str]] = Field(None, description="Predicted hotkey/key sequence")
     text_payload: Optional[str] = Field(None, description="Predicted text payload for type_text")
     scroll_delta: Optional[List[int]] = Field(None, description="Predicted continuous scroll delta")
     peak_probability: Optional[float] = Field(None, description="Calibrated spatial peak confidence")
     authorized: Optional[bool] = Field(None, description="Whether prediction met confidence floor")
+    coord_strategy: Optional[str] = Field(None, description="Pointer decoding strategy")
+    checkpoint_loaded: Optional[bool] = Field(None, description="Whether custom checkpoint weights were restored")
+    error: Optional[str] = Field(None, description="Optional server execution error detail")
     raw_response: str = Field("", description="Raw model generation or assistant prefill output")
     latency_ms: float = Field(..., description="Server model execution latency in milliseconds")
     decode_ms: float = Field(0.0, description="Image decompression latency in milliseconds")
@@ -237,24 +251,30 @@ def load_fast_vla_engine(
     return engine
 
 
-@app.on_event("startup")
-async def startup_event():
+def _run_startup_initialization() -> None:
     """Initializes single-pass FastVLA engine when configured, or legacy model on VLA_AUTO_LOAD=1."""
     ckpt_env = (os.environ.get("AVCS_VLA_CHECKPOINT") or os.environ.get("VLA_CHECKPOINT_PATH") or "").strip()
-    if ckpt_env:
+    base_model_env = os.environ.get("AVCS_VLA_BASE_MODEL_ONLY", "0") == "1"
+    if (ckpt_env or base_model_env) and _fast_engine is None:
         max_px = int(os.environ.get("VLA_MAX_PIXELS", str(560 * 896)))
         backend = os.environ.get("VLA_MODEL_BACKEND", "gui_actor_3b")
         dtype_env = os.environ.get("VLA_BACKBONE_DTYPE") or None
         device_env = os.environ.get("VLA_DEVICE") or None
         min_peak = float(os.environ.get("VLA_MIN_PEAK_PROB", "0.75"))
-        logger.info("[STARTUP] Loading single-pass FastVLAInferenceEngine from %s...", ckpt_env)
+        compile_env = os.environ.get("VLA_COMPILE", "0") == "1"
+        logger.info(
+            "[STARTUP] Loading single-pass FastVLAInferenceEngine (%s)...",
+            ckpt_env or "base_model_only",
+        )
         load_fast_vla_engine(
-            checkpoint_path=ckpt_env,
+            checkpoint_path=ckpt_env or None,
             model_backend=backend,
             device=device_env,
             backbone_dtype=dtype_env,
             max_pixels=max_px,
             min_peak_probability=min_peak,
+            compile_backbone=compile_env,
+            dry_run=False,
         )
         return
 
@@ -599,7 +619,7 @@ async def http_act(req: ActRequest, request: Request) -> ActResponse:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid base64 JPEG payload: {exc}",
-        )
+        ) from exc
 
     t_inf_0 = time.perf_counter()
     res = await loop.run_in_executor(
@@ -618,12 +638,17 @@ async def http_act(req: ActRequest, request: Request) -> ActResponse:
     return ActResponse(
         action=res.get("action", "wait"),
         coordinate=res.get("coordinate"),
+        start_coordinate=res.get("start_coordinate"),
         end_coordinate=res.get("end_coordinate"),
+        normalized_xy=res.get("normalized_xy"),
         keys=res.get("keys"),
         text_payload=res.get("text_payload", res.get("type_text_payload", res.get("text"))),
         scroll_delta=res.get("scroll_delta"),
         peak_probability=res.get("peak_probability"),
         authorized=res.get("authorized"),
+        coord_strategy=res.get("coord_strategy"),
+        checkpoint_loaded=res.get("checkpoint_loaded"),
+        error=res.get("error"),
         raw_response=res.get("raw_response", ""),
         latency_ms=inference_ms,
         decode_ms=round(decode_ms, 2),
@@ -889,6 +914,11 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--min-peak-prob", type=float, default=0.75)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--compile", action="store_true", help="Attempt torch.compile on backbone")
+    parser.add_argument(
+        "--base-model-only",
+        action="store_true",
+        help="Load untouched microsoft/GUI-Actor-3B-Qwen2.5-VL without a custom .pt checkpoint",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Boot dry single-pass engine without 3B weights")
     parser.add_argument("--api-key", type=str, default=None, help="Require API key on /act and /ws/act")
     parser.add_argument(
@@ -907,7 +937,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
             "Pass --api-key (or set AVCS_VLA_API_KEY) or explicitly pass --allow-unauthenticated."
         )
 
-    if args.checkpoint or args.dry_run:
+    if args.checkpoint or args.base_model_only or args.dry_run:
         load_fast_vla_engine(
             checkpoint_path=args.checkpoint or None,
             model_backend=args.model_backend,

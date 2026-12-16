@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.request
@@ -72,12 +73,16 @@ class RemoteVLAClient:
         policy: Optional[ClientCapabilityPolicy] = None,
         jpeg_quality: int = 75,
         timeout_s: float = 15.0,
+        api_key: Optional[str] = None,
         transport: Optional[TransportCallable] = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.policy = policy if policy is not None else ClientCapabilityPolicy()
         self.jpeg_quality = int(jpeg_quality)
         self.timeout_s = float(timeout_s)
+        env_key = os.environ.get("AVCS_VLA_API_KEY") or os.environ.get("VLA_SERVER_API_KEY") or ""
+        cleaned_key = api_key.strip() if isinstance(api_key, str) else env_key.strip()
+        self.api_key: Optional[str] = cleaned_key or None
         self._transport = transport
         self._seq = 0
 
@@ -96,6 +101,9 @@ class RemoteVLAClient:
         url = f"{self.server_url}{path}"
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+            headers["Authorization"] = f"Bearer {self.api_key}"
         if body is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
@@ -174,6 +182,7 @@ class RemoteVLAClient:
             height=req_h,
             coordinate_px=coord_px,
             normalized_xy=norm_xy,
+            start_coordinate_px=_coerce_pixel_pair(resp.get("start_coordinate")),
             end_coordinate_px=_coerce_pixel_pair(resp.get("end_coordinate")),
             keys=keys,
             text_payload=resp.get("text_payload"),
