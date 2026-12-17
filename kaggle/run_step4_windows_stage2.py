@@ -384,6 +384,11 @@ def main() -> None:
     ]
     train_cmd.extend(training_options)
     train_cmd.extend(data_options)
+    if os.environ.get("AVCS_STEP4_DOWNLOAD_HF_MODEL", "1").strip().lower() in {"1", "true", "yes", "on"}:
+        from huggingface_hub import snapshot_download
+
+        print("[HF] Staging microsoft/GUI-Actor-3B-Qwen2.5-VL into local HF cache...", flush=True)
+        snapshot_download("microsoft/GUI-Actor-3B-Qwen2.5-VL")
     print("\nStep 4-Train: Sequential Stage 2 LoRA + pointer training (Token Pruning OFF)...", flush=True)
     rc = run_live(train_cmd, "/kaggle/working/step4_train.log", env)
     if rc != 0:
