@@ -1436,4 +1436,93 @@ def test_transformers_compat_shims_no_recursion_for_flat_4_51_and_nested_5_x():
     assert nested_ptr.visual is vis_mod
 
 
+def test_temporal_residual_query_conditioning_and_subgoal_dropout(tmp_path) -> None:
+    """Verify temporal_delta conditions on current screen+query AND subgoal dropout avoids val leakage."""
+    import torch
+    import torch.nn as nn
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import RollingMemoryState
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
+    import importlib.util
+    from pathlib import Path
+    from PIL import Image
+    import io
+
+    # 1. Same memory_state + different current_query produces different temporal_delta
+    vla = MSGUIActorSinglePassVLA(
+        backbone_hidden_dim=64,
+        query_dim=32,
+        dry_run=True,
+        enable_rolling_kv=True,
+        enable_flow_drag=False,
+    )
+    with torch.no_grad():
+        for p in vla.temporal_residual_head.parameters():
+            nn.init.normal_(p, std=0.25)
+    mem = RollingMemoryState(max_history_steps=8)
+    mem.step_summaries.append(torch.ones(1, 32) * 0.3)
+    d1 = vla._compute_temporal_pointer_residual(mem, 1, torch.device("cpu"), current_query=torch.ones(1, 64))
+    d2 = vla._compute_temporal_pointer_residual(mem, 1, torch.device("cpu"), current_query=-torch.ones(1, 64))
+    assert d1 is not None and d2 is not None
+    assert not torch.allclose(d1, d2, atol=1e-5)
+
+    # 2. LeRobot v3 subgoal_instruction preservation + stochastic dropout + val task-only forcing
+    mod_path = Path(__file__).resolve().parents[1] / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_train_subgoal", mod_path)
+    assert spec is not None and spec.loader is not None
+    train_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_mod)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (40, 80, 120)).save(buf, format="JPEG")
+    jpg = buf.getvalue()
+
+    def _make_ep(ep_id: str) -> list:
+        steps = []
+        base_ns = 1_700_000_000_000_000_000
+        for idx in range(3):
+            steps.append(
+                LeRobotV3TrajectoryEpisode(
+                    episode_id=ep_id,
+                    step_index=idx,
+                    video_frame_index=idx,
+                    frame_present_ns=base_ns + idx * 50_000_000,
+                    frame_verified_ns=base_ns + idx * 50_000_000 + 200_000,
+                    action_event_ns=base_ns + idx * 50_000_000 + 2_000_000,
+                    screen_width=64,
+                    screen_height=64,
+                    task_instruction="Global task goal",
+                    subgoal_instruction=f"Subgoal step {idx}",
+                    cursor_pre_xy=(0.2, 0.2),
+                    action_kind=(9 if idx == 2 else 0),
+                    target_xy=(0.5, 0.5),
+                    image_bytes=jpg,
+                    pixel_diff_ratio=0.02,
+                    task_success=True,
+                )
+            )
+        return steps
+
+    shard_root = tmp_path / "shards"
+    save_lerobot_v3_shards([_make_ep("ep_a"), _make_ep("ep_b"), _make_ep("ep_c")], shard_root)
+
+    ds = train_mod.GroundingDataset(
+        dataset_paths=[str(shard_root)],
+        dataset_source="lerobot_v3",
+        target_size=(64, 64),
+        stream_hf=False,
+        subgoal_dropout=0.5,
+    )
+    seen_train_instr = {ds[i % len(ds)]["instruction"] for i in range(40)}
+    assert "Global task goal" in seen_train_instr
+    assert any(s.startswith("Subgoal step") for s in seen_train_instr)
+
+    train_ds, val_ds, _ = train_mod.build_mixed_train_val(
+        ds, val_ratio=0.34, sequential_episodes=True, seed=7
+    )
+    assert val_ds.subgoal_dropout == 1.0
+    for idx in range(len(val_ds)):
+        assert val_ds[idx]["instruction"] == "Global task goal"
+
+
 

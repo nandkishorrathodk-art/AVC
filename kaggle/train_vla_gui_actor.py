@@ -31,6 +31,7 @@ import math
 import os
 from contextlib import nullcontext
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -1079,6 +1080,7 @@ class GroundingDataset(Dataset):
         cache_dir: Optional[str] = None,
         preserve_aspect: bool = False,
         mouse_move_cap_per_ep: int = 12,
+        subgoal_dropout: float = 0.5,
     ) -> None:
         self.target_size = target_size
         self.allow_synthetic_fallback = allow_synthetic_fallback
@@ -1087,6 +1089,8 @@ class GroundingDataset(Dataset):
         self.cache_dir = cache_dir or os.path.join(repo_root, "data", "cache")
         self.preserve_aspect = bool(preserve_aspect)
         self.mouse_move_cap_per_ep = max(1, int(mouse_move_cap_per_ep))
+        self.subgoal_dropout = min(1.0, max(0.0, float(subgoal_dropout)))
+        self._prompt_rng = random.Random(42)
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
         self.sync_filtered_episode_count = 0
@@ -1450,15 +1454,20 @@ class GroundingDataset(Dataset):
                     if len(self.samples) >= max_samples:
                         break
                     base_instr = (s.task_instruction or "Execute desktop step").strip()
-                    if self._is_held_out_leakage(base_instr) or self._is_held_out_leakage(s.episode_id):
+                    subgoal_instr = (getattr(s, "subgoal_instruction", None) or "").strip()
+                    if (
+                        self._is_held_out_leakage(base_instr)
+                        or (subgoal_instr and self._is_held_out_leakage(subgoal_instr))
+                        or self._is_held_out_leakage(s.episode_id)
+                    ):
                         self.leakage_filtered_count += 1
                         continue
+                    action_suffix = ""
                     if s.action_kind == 7 and s.typed_text:
-                        instr = f"{base_instr} [type: {s.typed_text}]"
+                        action_suffix = f" [type: {s.typed_text}]"
                     elif s.action_kind == 6 and s.typed_text:
-                        instr = f"{base_instr} [hotkey: {s.typed_text}]"
-                    else:
-                        instr = base_instr
+                        action_suffix = f" [hotkey: {s.typed_text}]"
+                    instr = f"{base_instr}{action_suffix}"
 
                     tx = min(1.0, max(0.0, float(s.target_xy[0])))
                     ty = min(1.0, max(0.0, float(s.target_xy[1])))
@@ -1485,6 +1494,9 @@ class GroundingDataset(Dataset):
 
                     self.samples.append({
                         "instruction": instr,
+                        "task_instruction": base_instr,
+                        "subgoal_instruction": subgoal_instr,
+                        "action_suffix": action_suffix,
                         "action_idx": int(s.action_kind),
                         "prev_action_idx": int(prev_act_idx),
                         "cursor_pre_xy": [cpx, cpy],
@@ -2232,10 +2244,25 @@ class GroundingDataset(Dataset):
             tx, ty = item["target_xy"]
             bbox = [max(0.0, tx - 0.03), max(0.0, ty - 0.03), min(1.0, tx + 0.03), min(1.0, ty + 0.03)]
 
+        resolved_instruction = item["instruction"]
+        subgoal_instr = str(item.get("subgoal_instruction") or "").strip()
+        task_instr = str(item.get("task_instruction") or "").strip()
+        if subgoal_instr and subgoal_instr != task_instr:
+            drop_p = float(getattr(self, "subgoal_dropout", 1.0))
+            suffix = str(item.get("action_suffix") or "")
+            if drop_p <= 0.0:
+                resolved_instruction = f"{subgoal_instr}{suffix}"
+            elif drop_p >= 1.0:
+                resolved_instruction = f"{task_instr or resolved_instruction}{suffix}"
+            elif self._prompt_rng.random() >= drop_p:
+                resolved_instruction = f"{subgoal_instr}{suffix}"
+            else:
+                resolved_instruction = f"{task_instr or resolved_instruction}{suffix}"
+
         default_drag = _resample_drag_trajectory((), (0.5, 0.5), tuple(item["target_xy"]), num_points=16)
         return {
             "image": img_tensor,
-            "instruction": item["instruction"],
+            "instruction": resolved_instruction,
             "episode_id": str(item.get("episode_id") or item.get("image_id") or "default"),
             "step_index": int(item.get("step_index", 0)),
             "prev_action": torch.tensor(int(item.get("prev_action_idx", 10)), dtype=torch.long),
@@ -3104,6 +3131,7 @@ def build_mixed_train_val(
             train_ds.samples = ordered_win
             val_ds = copy.copy(full_dataset)
             val_ds.samples = val_episode_samples
+            val_ds.subgoal_dropout = 1.0
             return train_ds, val_ds, ordered_win
 
         # Pure LeRobot Windows mode: keep all rare classes in train (do not drop singletons to val)
@@ -3177,6 +3205,7 @@ def build_mixed_train_val(
     train_ds.samples = mixed_train
     if windows_val_samples:
         val_ds.samples = list(val_ds.samples) + windows_val_samples
+    val_ds.subgoal_dropout = 1.0
     return train_ds, val_ds, balanced_win
 
 
@@ -3222,6 +3251,8 @@ def run_ddp_training(
     target_token_budget: int = 400,
     weight_pruner: float = 1.0,
     min_grounding_replay_samples: int = 0,
+    subgoal_dropout: float = 0.5,
+    windows_class_max_weight: float = 12.0,
 ) -> None:
     use_preserve_aspect = (
         bool(preserve_aspect)
@@ -3246,6 +3277,7 @@ def run_ddp_training(
         cache_dir=cache_dir,
         preserve_aspect=use_preserve_aspect,
         mouse_move_cap_per_ep=(3 if sequential_mode else 12),
+        subgoal_dropout=subgoal_dropout,
     )
     if int(min_grounding_replay_samples) > 0:
         min_images = max(1, math.ceil(int(min_grounding_replay_samples) / max(1, max_elements_per_image)))
@@ -3492,7 +3524,7 @@ def run_ddp_training(
             device,
             sqrt_smoothed=True,
             min_weight=1.0,
-            max_weight=5.0,
+            max_weight=float(windows_class_max_weight),
         )
         if sequential_mode
         else None
@@ -4246,6 +4278,8 @@ def main():
     parser.add_argument("--enable-key-payload", action="store_true", help="Supervise modifier_head and hid_head on hotkey steps")
     parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Development-only Showdown-Clicks-Dev monitoring sample count; never selects checkpoints")
     parser.add_argument("--showdown-max-pixels", type=int, default=1003520, help="Visual max_pixels for epoch-end Showdown guard eval (default: 1003520)")
+    parser.add_argument("--subgoal-dropout", type=float, default=0.5, help="Probability of replacing step subgoal_instruction with global task_instruction during Windows training (default: 0.5)")
+    parser.add_argument("--windows-class-max-weight", type=float, default=12.0, help="Max sqrt-smoothed CE class weight cap for rare Windows actions like stop (default: 12.0)")
     args = parser.parse_args()
 
     # 0. Pre-cache dataset only mode (CPU-only, zero GPU/DDP overhead)
@@ -4346,6 +4380,8 @@ def main():
         showdown_max_pixels=args.showdown_max_pixels,
         target_token_budget=args.target_token_budget,
         weight_pruner=args.weight_pruner,
+        subgoal_dropout=args.subgoal_dropout,
+        windows_class_max_weight=args.windows_class_max_weight,
     )
 
 

@@ -711,7 +711,7 @@ def run_evaluation(
     results_detail: List[Dict[str, Any]] = []
     skipped_samples: List[Dict[str, str]] = []
 
-    print(f"\nEvaluating {total_samples} samples across pointer decoding heads...")
+    print(f"\nEvaluating {total_samples} samples across pointer decoding heads...", flush=True)
     t_start = time.time()
 
     for idx, row in enumerate(samples):
@@ -893,7 +893,8 @@ def run_evaluation(
                 f"Subpixel (Argmax): {acc_sub:5.2f}% ({sub_strict_hits}/{evaluated_so_far}) | "
                 f"Sharpened (T={temperature}): {acc_sharp:5.2f}% | "
                 f"Soft Centroid: {acc_soft:5.2f}% | "
-                f"Latency: {avg_lat:5.1f}ms/step"
+                f"Latency: {avg_lat:5.1f}ms/step",
+                flush=True,
             )
 
     elapsed_sec = time.time() - t_start

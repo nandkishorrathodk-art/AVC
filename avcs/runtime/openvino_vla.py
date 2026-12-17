@@ -768,18 +768,24 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         coords_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
 
+        raw_ptr_batch: List[torch.Tensor] = []
+        vis_emb_batch: List[torch.Tensor] = []
+        for i in range(b):
+            vis_idx = torch.nonzero(input_ids[i] == self.image_token_id, as_tuple=False).squeeze(-1)
+            ptr_idx = torch.nonzero(input_ids[i] == self.pointer_pad_token_id, as_tuple=False).squeeze(-1)
+            if ptr_idx.numel() == 0:
+                ptr_idx = torch.tensor([input_ids.shape[1] - 1], dtype=torch.long)
+            vis_emb_batch.append(inputs_embeds[i][vis_idx].float())
+            raw_ptr_batch.append(last_hidden[i][ptr_idx[:1]].float())
+
         with torch.no_grad(), torch.amp.autocast(device_type="cpu", enabled=False):
+            cur_query_stack = torch.cat(raw_ptr_batch, dim=0) if raw_ptr_batch else None
             temporal_delta = MSGUIActorSinglePassVLA._compute_temporal_pointer_residual(
-                self, memory_state, b, torch.device("cpu")  # type: ignore[arg-type]
+                self, memory_state, b, torch.device("cpu"), current_query=cur_query_stack  # type: ignore[arg-type]
             )
             for i in range(b):
-                vis_idx = torch.nonzero(input_ids[i] == self.image_token_id, as_tuple=False).squeeze(-1)
-                ptr_idx = torch.nonzero(input_ids[i] == self.pointer_pad_token_id, as_tuple=False).squeeze(-1)
-                if ptr_idx.numel() == 0:
-                    ptr_idx = torch.tensor([input_ids.shape[1] - 1], dtype=torch.long)
-
-                vis_emb_i = inputs_embeds[i][vis_idx].float()
-                raw_ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
+                vis_emb_i = vis_emb_batch[i]
+                raw_ptr_hid_i = raw_ptr_batch[i]
                 ptr_vecs.append(raw_ptr_hid_i.squeeze(0))
                 ptr_query_i = (
                     raw_ptr_hid_i + temporal_delta[i : i + 1].float()

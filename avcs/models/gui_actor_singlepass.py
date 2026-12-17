@@ -1063,8 +1063,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         batch_size: int,
         device: torch.device,
         max_recent_steps: int = 4,
+        current_query: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
-        """Projects last-N RollingKVMemory step summaries into pointer query space.
+        """Projects last-N RollingKVMemory step summaries (conditioned on current frame/prompt) into pointer query space.
 
         Returns None when memory_state is None or empty (step=0 / single-frame),
         preserving 73.00% Showdown parity bit-for-bit before and after training.
@@ -1093,6 +1094,16 @@ class MSGUIActorSinglePassVLA(nn.Module):
             normed.append(t)
 
         history_vec = torch.stack(normed, dim=0).mean(dim=0)
+        q_proj = getattr(self, "query_proj", None)
+        if current_query is not None and q_proj is not None:
+            cur_t = current_query.to(device=device, dtype=torch.float32)
+            if cur_t.dim() == 1:
+                cur_t = cur_t.unsqueeze(0)
+            if cur_t.shape[0] == 1 and batch_size > 1:
+                cur_t = cur_t.expand(batch_size, -1)
+            elif cur_t.shape[0] != batch_size:
+                cur_t = cur_t[:1].expand(batch_size, -1)
+            history_vec = history_vec + torch.tanh(q_proj(cur_t))
         return trh(history_vec)
 
     def _decode_temporal_and_actions(
@@ -1362,7 +1373,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         while len(q_vecs) < b:
             q_vecs.append(self.dry_q_emb(torch.tensor([1], device=device)).squeeze(0))
         raw_pointer_hidden = torch.stack(q_vecs, dim=0)
-        temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
+        temporal_delta = self._compute_temporal_pointer_residual(
+            memory_state, b, device, current_query=raw_pointer_hidden
+        )
         pointer_hidden = (
             raw_pointer_hidden + temporal_delta.to(dtype=raw_pointer_hidden.dtype)
             if temporal_delta is not None
@@ -1637,16 +1650,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
         coords_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
 
-        fp32_ctx = torch.amp.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
-        with fp32_ctx:
-            temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
-
+        raw_ptr_batch: List[torch.Tensor] = []
+        vis_emb_batch: List[torch.Tensor] = []
         for i in range(b):
             vis_idx = torch.nonzero(input_ids[i] == img_tok_id, as_tuple=False).squeeze(-1)
             ptr_idx = torch.nonzero(input_ids[i] == ptr_pad_id, as_tuple=False).squeeze(-1)
             if ptr_idx.numel() == 0:
                 ptr_idx = torch.tensor([input_ids.shape[1] - 1], device=device)
-
             vis_emb_i = inputs_embeds[i][vis_idx].float()
             raw_ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
             if not torch.isfinite(vis_emb_i).all():
@@ -1655,6 +1665,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
             if not torch.isfinite(raw_ptr_hid_i).all():
                 overflow = True
                 raw_ptr_hid_i = torch.nan_to_num(raw_ptr_hid_i, nan=0.0, posinf=64.0, neginf=-64.0)
+            vis_emb_batch.append(vis_emb_i)
+            raw_ptr_batch.append(raw_ptr_hid_i)
+
+        fp32_ctx = torch.amp.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
+        with fp32_ctx:
+            cur_query_stack = torch.cat(raw_ptr_batch, dim=0) if raw_ptr_batch else None
+            temporal_delta = self._compute_temporal_pointer_residual(
+                memory_state, b, device, current_query=cur_query_stack
+            )
+
+        for i in range(b):
+            vis_emb_i = vis_emb_batch[i]
+            raw_ptr_hid_i = raw_ptr_batch[i]
             # Route raw backbone state to action/rolling-KV heads; apply temporal_delta
             # strictly to the spatial pointer query so Action CE never corrupts pointer attention.
             ptr_vecs.append(raw_ptr_hid_i.squeeze(0))
