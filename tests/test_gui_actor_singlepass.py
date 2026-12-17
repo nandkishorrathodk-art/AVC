@@ -1381,3 +1381,59 @@ def test_recorder_minimize_terminal_flag_exists():
     assert "SW_RESTORE" in src, "SW_RESTORE (9) constant must be referenced in native_recorder.py"
 
 
+def test_transformers_compat_shims_no_recursion_for_flat_4_51_and_nested_5_x():
+    import torch.nn as nn
+    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLModel
+    from avcs.models.gui_actor_singlepass import _apply_transformers_compat_shims
+
+    class _DummyWithPointer(nn.Module):
+        pass
+
+    _apply_transformers_compat_shims(_DummyWithPointer)
+
+    # 1. Flat 4.51.3-style Qwen2_5_VLModel instance without `language_model`
+    flat_inst = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
+    nn.Module.__init__(flat_inst)
+    flat_inst.embed_tokens = nn.Embedding(8, 4)
+    flat_inst.layers = nn.ModuleList([nn.Linear(4, 4)])
+    flat_inst.norm = nn.LayerNorm(4)
+    assert isinstance(flat_inst.embed_tokens, nn.Embedding)
+    assert len(flat_inst.layers) == 1
+    assert isinstance(flat_inst.norm, nn.LayerNorm)
+
+    # Missing attr raises clean AttributeError instead of infinite RecursionError
+    empty_inst = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
+    nn.Module.__init__(empty_inst)
+    try:
+        _ = empty_inst.embed_tokens
+        raise AssertionError("Expected AttributeError when neither embed_tokens nor language_model exists")
+    except AttributeError:
+        pass
+
+    # 2. Nested 5.x-style instance with `language_model`
+    nested_inst = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
+    nn.Module.__init__(nested_inst)
+    lm = nn.Module()
+    lm.embed_tokens = nn.Embedding(16, 4)
+    lm.layers = nn.ModuleList([nn.Linear(4, 4)])
+    lm.norm = nn.LayerNorm(4)
+    nested_inst.language_model = lm
+    assert nested_inst.embed_tokens is lm.embed_tokens
+    assert nested_inst.layers is lm.layers
+    assert nested_inst.norm is lm.norm
+
+    # 3. _DummyWithPointer.visual preserves _modules registration on flat layout and delegates on nested layout
+    flat_ptr = _DummyWithPointer()
+    vis_mod = nn.Linear(4, 4)
+    flat_ptr.visual = vis_mod
+    assert flat_ptr.visual is vis_mod
+    assert "visual" in dict(flat_ptr.named_modules())
+
+    nested_ptr = _DummyWithPointer()
+    nested_model = nn.Module()
+    nested_model.visual = vis_mod
+    nested_ptr.model = nested_model
+    assert nested_ptr.visual is vis_mod
+
+
+

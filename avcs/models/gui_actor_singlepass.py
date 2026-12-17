@@ -296,14 +296,32 @@ def _apply_transformers_compat_shims(Qwen2_5_VLForConditionalGenerationWithPoint
     """Patches transformers v4/v5 attribute & conversion differences for GUI-Actor."""
     if not hasattr(Qwen2_5_VLForConditionalGenerationWithPointer, "visual"):
         def _get_visual(self):
-            if hasattr(self, "model") and hasattr(self.model, "visual"):
-                return self.model.visual
-            return getattr(self, "_visual", None)
+            mods = self.__dict__.get("_modules", {})
+            if "visual" in mods:
+                return mods["visual"]
+            model_mod = mods.get("model") or self.__dict__.get("model")
+            if model_mod is not None and hasattr(model_mod, "visual"):
+                return model_mod.visual
+            return self.__dict__.get("_visual")
 
         def _set_visual(self, val):
-            self._visual = val
+            mods = self.__dict__.get("_modules", {})
+            model_mod = mods.get("model") or self.__dict__.get("model")
+            if model_mod is not None and hasattr(model_mod, "visual"):
+                self.__dict__["_visual"] = val
+            elif isinstance(val, nn.Module):
+                nn.Module.__setattr__(self, "visual", val)
+            else:
+                self.__dict__["_visual"] = val
 
-        Qwen2_5_VLForConditionalGenerationWithPointer.visual = property(_get_visual, _set_visual)
+        def _del_visual(self):
+            mods = self.__dict__.get("_modules", {})
+            if "visual" in mods:
+                nn.Module.__delattr__(self, "visual")
+            else:
+                self.__dict__.pop("_visual", None)
+
+        Qwen2_5_VLForConditionalGenerationWithPointer.visual = property(_get_visual, _set_visual, _del_visual)
 
     Qwen2_5_VLForConditionalGenerationWithPointer.is_custom_code = classmethod(lambda cls: False)
 
@@ -313,12 +331,27 @@ def _apply_transformers_compat_shims(Qwen2_5_VLForConditionalGenerationWithPoint
         except ImportError:
             from transformers import Qwen2_5_VLModel
 
-        if not hasattr(Qwen2_5_VLModel, "embed_tokens"):
-            Qwen2_5_VLModel.embed_tokens = property(lambda self: getattr(self, "language_model", self).embed_tokens)
-        if not hasattr(Qwen2_5_VLModel, "layers"):
-            Qwen2_5_VLModel.layers = property(lambda self: getattr(self, "language_model", self).layers)
-        if not hasattr(Qwen2_5_VLModel, "norm"):
-            Qwen2_5_VLModel.norm = property(lambda self: getattr(self, "language_model", self).norm)
+        def _make_lm_forwarder(attr_name: str):
+            def _getter(self):
+                mods = self.__dict__.get("_modules", {})
+                if attr_name in mods:
+                    return mods[attr_name]
+                lm = mods.get("language_model")
+                if lm is not None:
+                    return getattr(lm, attr_name)
+                raise AttributeError(f"'{type(self).__name__}' object has no attribute '{attr_name}'")
+
+            def _setter(self, val):
+                nn.Module.__setattr__(self, attr_name, val)
+
+            def _deleter(self):
+                nn.Module.__delattr__(self, attr_name)
+
+            return property(_getter, _setter, _deleter)
+
+        for _attr in ("embed_tokens", "layers", "norm"):
+            if not hasattr(Qwen2_5_VLModel, _attr):
+                setattr(Qwen2_5_VLModel, _attr, _make_lm_forwarder(_attr))
     except Exception:
         pass
 
