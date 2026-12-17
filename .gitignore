@@ -49,12 +49,6 @@ avcs/runtime/skills_vault/failures/
 avcs/runtime/skills_vault/golden/
 data/showdown-clicks-dev/frames/
 
-# Untracked legacy benchmark and evaluation adapters
+# Local-only planning drafts
 /docs/planning/ace_plan.md
-benchmarks/ace_model_suite_adapter.py
-benchmarks/compare_suite_a_human.py
-benchmarks/human_suite_a_adapter.py
-tests/test_ace_model_suite_adapter.py
-tests/test_suite_a_evaluator.py
-tests/test_suite_a_human_comparison.py
 
