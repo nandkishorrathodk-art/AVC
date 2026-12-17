@@ -218,24 +218,15 @@ warm steady-state target `<350 ms` P95):
     `105,840–214,032 px` reduced T4 latency to **`211.95–350.88 ms` P50** but
     collapsed strict accuracy from **`24.0%` to `6.0%`**; `501,760 px` took
     **`830.54 ms` P50 / `840.09 ms` P95**.
-- **AIC Cloud RTX 4090 (`24,564 MiB` VRAM, `32 vCPU`, `torch==2.2.1`,
-  `transformers==4.51.3`, eager `BF16`, SDPA fallback, `50` Showdown samples per
-  budget, 2026-12-17 diagnostic stdout before `compile=True` Dynamo failure):**
-  - `501,760 px`: **`68.00%` strict** (`34/50`, Wilson 95% CI
-    `[54.19%, 79.24%]`), **`82.00% @15px`**, warm **`P50 163.13 ms`** /
-    **`P90 164.53 ms`** (mean `160.30 ms`).
-  - `752,640 px`: **`74.00%` strict** (`37/50`, Wilson 95% CI
-    `[60.45%, 84.13%]`), **`84.00% @15px`**, warm **`P50 239.72 ms`** /
-    **`P90 240.30 ms`** (mean `239.77 ms`).
-  - `1,003,520 px`: **`80.00%` strict** (`40/50`, Wilson 95% CI
-    `[66.96%, 88.76%]`), **`84.00% @15px`**, warm **`P50 398.49 ms`** /
-    **`P90 416.53 ms`** (mean `397.31 ms`).
-  - **Scope caveat & runtime fix (`ce03de5`):** During that initial VM sweep, the
-    subsequent `torch.compile` pass failed on `torch.compiler.is_compiling()`
-    under PyTorch `2.2.1` + `transformers==4.51.3` before the JSON file was
-    written (so P95 and WebSocket roundtrip metrics were not finalized for that
-    run). Commit `ce03de5` added automatic eager-backbone fallback on runtime
-    Dynamo errors in `avcs/runtime/vla_engine.py`, `--no-compile`, and
-    per-budget JSON flushing in `benchmarks/benchmark_cloud_gpu_option_a.py`.
-    The full **557-sample** confirmatory Gate A1 run (`runs/rtx4090_557.json`) is
-    pending completion before Gate A1 / Gate 3 status can be updated.
+- **AIC Cloud RTX 4090 Full Confirmatory `557`-Sample Gate A1 Sweep
+  (`2026-12-17`, commit `ce03de5`, `runs/rtx4090_557.json`):**
+  Evaluated untouched `microsoft/GUI-Actor-3B-Qwen2.5-VL` (`--preset l4-gate-a1 --no-compile --eval-limit -1`:
+  `24,109.7 MB` VRAM, `32` CPU, `torch==2.2.1`, `flash_attn_installed=false`,
+  eager `BF16` SDPA fallback, `0`-generate single-pass, full `557/557`
+  Showdown-Clicks Dev samples per pixel budget, primary metric
+  `subpixel_argmax`):
+  - `501,760 px` (`~640` tokens): cold start `434.24 ms`, warm **`P50 154.68 ms` / `P95 155.16 ms`** (mean `154.94 ms`), WebSocket `/ws/act` **`P50 162.26 ms` / `P95 164.48 ms`** (`18.36 KB` payload), peak VRAM `7,549.89 MB`, **`54.94%` strict** (`95% CI [50.79%, 59.02%]`, `65.71% @15px`). Passes `<350 ms` P95; misses `65.0%` strict floor.
+  - `752,640 px` (`~960` tokens): cold start `288.36 ms`, warm **`P50 239.06 ms` / `P95 239.50 ms`** (mean `239.12 ms`), WebSocket `/ws/act` **`P50 243.19 ms` / `P95 246.54 ms`** (`18.36 KB` payload), peak VRAM `7,618.11 MB`, **`60.50%` strict** (`95% CI [56.38%, 64.48%]`, `68.40% @15px`). Passes `<350 ms` P95; misses `65.0%` strict floor.
+  - `1,003,520 px` (`~1,280` tokens): cold start `393.90 ms`, warm **`P50 337.20 ms` / `P95 337.55 ms`** (mean `337.15 ms`), WebSocket `/ws/act` **`P50 341.62 ms` / `P95 342.15 ms`** (`18.36 KB` payload), peak VRAM `7,683.81 MB`, **`63.55%` strict** (`95% CI [59.48%, 67.45%]`, `71.63% @15px`). Passes `<350 ms` P95 (`under_p95_budget: true` across all 3 budgets and even over WebSocket `/ws/act`!), and sits `1.45` percentage points shy of the predeclared `65.0%` strict accuracy bar (`passes_option_a_gate: false`).
+  - **Gate A1 takeaway:** On an RTX 4090-class GPU, `<350 ms P95` serving at full `1,003,520 px` (`1,280` tokens) and over authenticated WebSocket (`342.15 ms` P95) is **physically achieved in eager `BF16` SDPA** without `flash-attn`, `torch.compile`, or FP8 quantization (`18.36 KB` JPEG frame transport). Because untouched zero-shot `GUI-Actor-3B` scored `63.55%` (`1.45%` under `65.0%`) on `showdown-clicks-dev` (a macOS dev split), formal `any_full_option_a_pass` remained `false`.
+  - *(Note on earlier `50`-sample stdout diagnostic: the small `50`-sample slice had shown `68%`/`74%`/`80%` due to small-sample variance, and its `compile=True` second pass hit PyTorch `2.2.1` + `transformers==4.51.3` `torch.compiler.is_compiling()` Dynamo error—fixed in `ce03de5` via automatic eager fallback + `--no-compile` + per-row JSON flush.)*

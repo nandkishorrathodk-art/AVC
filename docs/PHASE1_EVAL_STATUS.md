@@ -212,19 +212,8 @@ additional fine-tuning or 500-episode recording:
   `501,760 px` (`799 ms` P50) and **`73.0%` strict / `80.0% @15px`** at
   `1,003,520 px` (`1,673 ms` P50), confirming that the Step-4 Stage-2 `19.75%` /
   `24%` collapse came from fine-tuning drift rather than base pointer weights.
-- **AIC Cloud RTX 4090 `50`-sample diagnostic (`option-a-p0-fixes`, eager `BF16`,
-  SDPA fallback, `benchmarks/benchmark_cloud_gpu_option_a.py --preset l4-gate-a1 --eval-limit 50`):**
-  - `501,760 px`: **`68.00%` strict** (`34/50`, Wilson 95% CI
-    `[54.19%, 79.24%]`), **`82.00% @15px`**, warm **`P50 163.13 ms`** /
-    `P90 164.53 ms`.
-  - `752,640 px`: **`74.00%` strict** (`37/50`, Wilson 95% CI
-    `[60.45%, 84.13%]`), **`84.00% @15px`**, warm **`P50 239.72 ms`** /
-    `P90 240.30 ms`.
-  - `1,003,520 px`: **`80.00%` strict** (`40/50`, Wilson 95% CI
-    `[66.96%, 88.76%]`), **`84.00% @15px`**, warm **`P50 398.49 ms`** /
-    `P90 416.53 ms`.
-- **Gate status:** Intermediate `50`-sample diagnostic only (the `compile=True`
-  pass crashed before JSON output and was resolved in `ce03de5` via Dynamo
-  runtime eager fallback + `--no-compile`). Full **`557`-sample** confirmatory
-  Gate A1 evaluation (`runs/rtx4090_557.json`) is running/pending, so Gate 1 /
-  Gate A1 remain open.
+- **AIC Cloud RTX 4090 Full `557`-Sample Confirmatory Sweep (`option-a-p0-fixes` @ `ce03de5`, eager `BF16`, SDPA fallback, `runs/rtx4090_557.json`, `benchmark_cloud_gpu_option_a.py --preset l4-gate-a1 --no-compile --eval-limit -1`):**
+  - `501,760 px` (`~640` tokens): **`54.94%` strict** (`95% CI [50.79%, 59.02%]`), **`65.71% @15px`**, warm **`P50 154.68 ms` / `P95 155.16 ms`**, WS `/ws/act` `P95 164.48 ms` (`7,549.89 MB` VRAM).
+  - `752,640 px` (`~960` tokens): **`60.50%` strict** (`95% CI [56.38%, 64.48%]`), **`68.40% @15px`**, warm **`P50 239.06 ms` / `P95 239.50 ms`**, WS `/ws/act` `P95 246.54 ms` (`7,618.11 MB` VRAM).
+  - `1,003,520 px` (`~1,280` tokens): **`63.55%` strict** (`95% CI [59.48%, 67.45%]`), **`71.63% @15px`**, warm **`P50 337.20 ms` / `P95 337.55 ms`**, WS `/ws/act` `P95 342.15 ms` (`7,683.81 MB` VRAM).
+- **Gate status:** All 3 pixel budgets pass the `<350 ms P95` latency bar (`any_latency_pass: true`, including WebSocket transport at `342.15 ms P95`), establishing that `3B` Pure-RGB serving meets real-time latency on a single RTX 4090 even without `flash-attn`, `torch.compile`, or FP8. Zero-shot untouched `GUI-Actor-3B` reaches `63.55%` (`1.45%` below the `65.0%` Gate 1 strict bar on `showdown-clicks-dev`), so `any_full_option_a_pass` is `false` and Gate 1 remains open until multi-step fine-tuning/OS evaluation meets accuracy floors without losing latency.
