@@ -51,6 +51,7 @@ class RecordedTeacherAction:
     typed_text: str = ""
     scroll_delta: Tuple[float, float] = (0.0, 0.0)
     hotkey_ids: Tuple[int, ...] = ()
+    drag_trajectory_xy: Tuple[Tuple[float, float], ...] = ()
     is_recovery_step: bool = False
 
 
@@ -132,6 +133,7 @@ class TeacherEpisodeBuilder:
                     ),
                     scroll_delta=act.scroll_delta,
                     hotkey_ids=list(act.hotkey_ids),
+                    drag_trajectory_xy=[list(pt) for pt in act.drag_trajectory_xy],
                     typed_text=act.typed_text,
                     pixel_diff_ratio=round(diff, 6),
                     image_bytes=self._encode_jpeg(act.pre_frame_rgb),
@@ -154,9 +156,11 @@ class TeacherEpisodeBuilder:
 
 _WORKFLOW_TEMPLATES = (
     "notepad_save",
+    "modal_interrupt_recovery",
     "settings_toggle_apply",
     "explorer_open_filter",
-    "modal_interrupt_recovery",
+    "context_menu_right_click",
+    "slider_drag_wait",
 )
 
 _TYPED_PAYLOADS = (
@@ -294,6 +298,26 @@ def _render_desktop_scene(
                 rcol = (255, 255, 255) if is_sel else palette["text"]
                 draw.rectangle([box[0] + 6, ry1, box[2] - 6, ry2], fill=rfill, outline=palette["border"], width=1)
                 draw.text((box[0] + 14, ry1 + 7), item_txt, fill=rcol, font=font)
+        elif kind == "context_menu":
+            draw.rectangle(list(box), fill=palette["modal"], outline=palette["accent"], width=2)
+            items = el.get("items", [])
+            row_h = 26
+            for m_i, m_txt in enumerate(items):
+                my1 = box[1] + 4 + m_i * row_h
+                my2 = my1 + row_h - 2
+                rfill = palette["accent"] if m_i == el.get("highlight_idx") else palette["window"]
+                rcol = (255, 255, 255) if m_i == el.get("highlight_idx") else palette["text"]
+                draw.rectangle([box[0] + 4, my1, box[2] - 4, my2], fill=rfill, outline=palette["border"], width=1)
+                draw.text((box[0] + 10, my1 + 6), m_txt, fill=rcol, font=font)
+        elif kind == "slider":
+            draw.rectangle(list(box), fill=palette["panel"], outline=palette["border"], width=1)
+            track_x1, track_x2 = box[0] + 20, box[2] - 20
+            mid_y = (box[1] + box[3]) // 2
+            draw.line([(track_x1, mid_y), (track_x2, mid_y)], fill=palette["border"], width=4)
+            frac = float(min(1.0, max(0.0, el.get("value", 0.2))))
+            knob_x = int(round(track_x1 + frac * (track_x2 - track_x1)))
+            draw.rectangle([track_x1, mid_y - 2, knob_x, mid_y + 2], fill=palette["accent"])
+            draw.ellipse([knob_x - 9, mid_y - 9, knob_x + 9, mid_y + 9], fill=palette["accent"], outline=(255, 255, 255), width=2)
 
     # Bottom status bar inside app window
     draw.rectangle([wx1 + 2, wy2 - 26, wx2 - 2, wy2 - 2], fill=palette["panel"], outline=palette["border"], width=1)
@@ -477,6 +501,109 @@ def generate_desktop_sandbox_episode(
             cursor_norm=cursor, status_text=f"Saved bookmark for {typed_val}",
         ))
         builder.add_action(RecordedTeacherAction(f4, cursor, 9, pt_row, goal, "Complete task"))
+        return builder.finalize(post_final_rgb=f4)
+
+    if template == "context_menu_right_click":
+        goal = f"Hover '{typed_val}', right-click to open context menu, and click Archive"
+        list_box = (wx1 + 20, wy1 + 54, wx2 - 20, wy2 - 44)
+        items = ["README_enterprise.txt", typed_val, "metrics_q4.csv"]
+        row1_box = (list_box[0] + 6, list_box[1] + 36, list_box[2] - 6, list_box[1] + 62)
+        pt_row = _rect_center_norm(row1_box, width, height)
+        menu_box = (wx1 + 140, wy1 + 98, wx1 + 310, wy1 + 184)
+        archive_box = (menu_box[0] + 4, menu_box[1] + 30, menu_box[2] - 4, menu_box[1] + 54)
+        pt_archive = _rect_center_norm(archive_box, width, height)
+
+        f1 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Project Repository",
+            elements=[{"kind": "list", "box": list_box, "items": items, "scroll_offset": 0, "selected_idx": None}],
+            cursor_norm=cursor, status_text="Select artifact via context menu",
+        ))
+        builder.add_action(RecordedTeacherAction(f1, cursor, 3, pt_row, goal, f"Hover over {typed_val}"))
+        cursor = pt_row
+
+        f2 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Project Repository",
+            elements=[{"kind": "list", "box": list_box, "items": items, "scroll_offset": 0, "selected_idx": 1}],
+            cursor_norm=cursor, status_text="Hovered target item",
+        ))
+        builder.add_action(RecordedTeacherAction(f2, cursor, 1, pt_row, goal, f"Right-click {typed_val}"))
+
+        f3 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Project Repository",
+            elements=[
+                {"kind": "list", "box": list_box, "items": items, "scroll_offset": 0, "selected_idx": 1},
+                {"kind": "context_menu", "box": menu_box, "items": ["Open", "Archive", "Properties"], "highlight_idx": 1},
+            ],
+            cursor_norm=cursor, status_text="Context menu open",
+        ))
+        builder.add_action(RecordedTeacherAction(f3, cursor, 0, pt_archive, goal, "Click Archive menu item"))
+        cursor = pt_archive
+
+        f4 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Project Repository",
+            elements=[{"kind": "list", "box": list_box, "items": ["README_enterprise.txt", f"[Archived] {typed_val}", "metrics_q4.csv"], "scroll_offset": 0, "selected_idx": 1}],
+            cursor_norm=cursor, status_text=f"Archived {typed_val}",
+        ))
+        builder.add_action(RecordedTeacherAction(f4, cursor, 9, pt_archive, goal, "Complete task"))
+        return builder.finalize(post_final_rgb=f4)
+
+    if template == "slider_drag_wait":
+        goal = "Wait for timeline sync, drag trim slider to end, and click Commit Trim"
+        slider_box = (wx1 + 24, wy1 + 78, wx2 - 24, wy1 + 126)
+        commit_box = (wx2 - 160, wy2 - 72, wx2 - 22, wy2 - 34)
+        track_x1, track_x2 = slider_box[0] + 20, slider_box[2] - 20
+        mid_y = (slider_box[1] + slider_box[3]) * 0.5
+        start_x = (track_x1 + 0.2 * (track_x2 - track_x1)) / float(max(1, width))
+        end_x = (track_x1 + 0.85 * (track_x2 - track_x1)) / float(max(1, width))
+        mid_yn = mid_y / float(max(1, height))
+        drag_pts = tuple(
+            (round(start_x + (end_x - start_x) * (k / 15.0), 5), round(mid_yn, 5))
+            for k in range(16)
+        )
+        pt_start = drag_pts[0]
+        pt_commit = _rect_center_norm(commit_box, width, height)
+
+        f1 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Timeline Editor",
+            elements=[
+                {"kind": "slider", "box": slider_box, "value": 0.2},
+                {"kind": "button", "box": commit_box, "label": "Loading...", "fill": pal["muted"]},
+            ],
+            cursor_norm=cursor, status_text="Syncing waveform...",
+        ))
+        builder.add_action(RecordedTeacherAction(f1, cursor, 8, cursor, goal, "Wait for timeline sync"))
+
+        f2 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Timeline Editor",
+            elements=[
+                {"kind": "slider", "box": slider_box, "value": 0.2},
+                {"kind": "button", "box": commit_box, "label": "Commit Trim", "fill": pal["accent"]},
+            ],
+            cursor_norm=cursor, status_text="Ready to trim",
+        ))
+        builder.add_action(RecordedTeacherAction(f2, cursor, 4, pt_start, goal, "Drag trim slider to 85%", drag_trajectory_xy=drag_pts))
+        cursor = drag_pts[-1]
+
+        f3 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Timeline Editor",
+            elements=[
+                {"kind": "slider", "box": slider_box, "value": 0.85},
+                {"kind": "button", "box": commit_box, "label": "Commit Trim", "fill": pal["accent"]},
+            ],
+            cursor_norm=cursor, status_text="Trim range set (85%)",
+        ))
+        builder.add_action(RecordedTeacherAction(f3, cursor, 0, pt_commit, goal, "Click Commit Trim"))
+        cursor = pt_commit
+
+        f4 = np.asarray(_render_desktop_scene(
+            width=width, height=height, palette=pal, win_box=win_box, title="Timeline Editor",
+            elements=[
+                {"kind": "slider", "box": slider_box, "value": 0.85},
+                {"kind": "button", "box": commit_box, "label": "Committed", "fill": pal["success"]},
+            ],
+            cursor_norm=cursor, status_text="Trim committed cleanly",
+        ))
+        builder.add_action(RecordedTeacherAction(f4, cursor, 9, pt_commit, goal, "Complete task"))
         return builder.finalize(post_final_rgb=f4)
 
     # Default: modal_interrupt_recovery (tests unexpected modal recovery step)

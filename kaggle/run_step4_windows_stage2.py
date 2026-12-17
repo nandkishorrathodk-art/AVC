@@ -300,7 +300,7 @@ def main() -> None:
     use_teacher_factory = os.environ.get("AVCS_STEP4_USE_TEACHER_FACTORY", "0").strip().lower() in {
         "1", "true", "yes", "on"
     }
-    teacher_episodes = int(os.environ.get("AVCS_STEP4_TEACHER_EPISODES", "36"))
+    teacher_episodes = int(os.environ.get("AVCS_STEP4_TEACHER_EPISODES", "54"))
     teacher_backend = os.environ.get("AVCS_STEP4_TEACHER_BACKEND", "desktop_sandbox")
     demo_dirs: list[str] = []
     if not use_teacher_factory:

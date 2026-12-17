@@ -2898,38 +2898,73 @@ def _split_sequential_episode_samples(
     episode_ids = list(by_episode)
     rng = random.Random(seed)
     rng.shuffle(episode_ids)
-    episode_ids.sort(key=lambda episode_id: len(by_episode[episode_id]))
-    class_episode_counts: Counter[int] = Counter(
-        int(sample.get("action_idx", 0))
-        for episode in by_episode.values()
-        for sample in {int(s.get("action_idx", 0)): s for s in episode}.values()
+    ep_classes_map: Dict[str, set[int]] = {
+        eid: {int(sample.get("action_idx", 0)) for sample in by_episode[eid]}
+        for eid in episode_ids
+    }
+    remaining_train_counts: Counter[int] = Counter(
+        action for eid in episode_ids for action in ep_classes_map[eid]
     )
     target_val_steps = max(1, int(round(len(samples) * min(0.5, max(0.0, val_ratio)))))
     val_ids: set[str] = set()
+    val_classes: set[int] = set()
     val_steps = 0
 
-    for episode_id in episode_ids:
+    def _eligible(eid: str) -> bool:
+        if eid in val_ids or len(val_ids) >= len(episode_ids) - 1:
+            return False
+        # Keep at least one complete training episode containing each primitive.
+        return not any(remaining_train_counts[action] <= 1 for action in ep_classes_map[eid])
+
+    def _commit_val(eid: str) -> None:
+        nonlocal val_steps
+        val_ids.add(eid)
+        val_steps += len(by_episode[eid])
+        for action in ep_classes_map[eid]:
+            remaining_train_counts[action] -= 1
+            val_classes.add(action)
+
+    # Pass 1: greedily cover distinct rare/unseen primitives in held-out validation
+    # so evaluation tests all action kinds rather than only the shortest episodes.
+    while val_steps < target_val_steps and len(val_ids) < len(episode_ids) - 1:
+        best_eid: Optional[str] = None
+        best_score: Tuple[int, int, int] = (0, 0, 0)
+        for eid in episode_ids:
+            if not _eligible(eid):
+                continue
+            new_cov = len(ep_classes_map[eid] - val_classes)
+            if new_cov <= 0:
+                continue
+            if val_ids and val_steps + len(by_episode[eid]) > target_val_steps:
+                continue
+            # Prefer candidates covering rare classes (smaller train frequency) and max new classes
+            rarity = sum(1000 // max(1, remaining_train_counts[a]) for a in (ep_classes_map[eid] - val_classes))
+            cand_score = (new_cov, rarity, -len(by_episode[eid]))
+            if cand_score > best_score:
+                best_score = cand_score
+                best_eid = eid
+        if best_eid is None:
+            break
+        _commit_val(best_eid)
+
+    # Pass 2: fill any remaining target_val_steps budget from eligible episodes.
+    for eid in sorted(episode_ids, key=lambda item: len(by_episode[item])):
         if val_steps >= target_val_steps or len(val_ids) >= len(episode_ids) - 1:
             break
-        episode = by_episode[episode_id]
-        episode_classes = {int(sample.get("action_idx", 0)) for sample in episode}
-        # Keep at least one complete training episode containing each primitive.
-        if any(class_episode_counts[action] <= 1 for action in episode_classes):
+        if not _eligible(eid):
             continue
-        if val_ids and val_steps + len(episode) > target_val_steps:
+        if val_ids and val_steps + len(by_episode[eid]) > target_val_steps:
             continue
-        val_ids.add(episode_id)
-        val_steps += len(episode)
+        _commit_val(eid)
 
     # If the target was smaller than every eligible episode, still hold out the
     # smallest eligible complete episode instead of silently reporting 0% val.
     if not val_ids:
-        for episode_id in episode_ids:
+        for episode_id in sorted(episode_ids, key=lambda item: len(by_episode[item])):
             if len(episode_ids) <= 1:
                 break
-            actions = {int(sample.get("action_idx", 0)) for sample in by_episode[episode_id]}
-            if all(class_episode_counts[action] > 1 for action in actions):
-                val_ids.add(episode_id)
+            if all(remaining_train_counts[action] > 1 for action in ep_classes_map[episode_id]):
+                _commit_val(episode_id)
                 break
 
     train = [sample for episode_id in episode_ids if episode_id not in val_ids for sample in by_episode[episode_id]]

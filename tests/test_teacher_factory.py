@@ -55,7 +55,36 @@ def test_teacher_factory_provenance_and_lerobot_v3_roundtrip(tmp_path: Path) -> 
 
     assert seen_recovery >= 2
     assert seen_diffs > 0
-    assert {0, 2, 5, 6, 7, 9}.issubset(seen_actions)
+    assert set(range(10)).issubset(seen_actions)
+
+    # Stratified episode split on 12 episodes keeps all 10 primitives in BOTH train and held-out val
+    train_path_strat = Path("kaggle/train_vla_gui_actor.py").resolve()
+    spec_s = importlib.util.spec_from_file_location("avcs_test_train_vla_strat", train_path_strat)
+    assert spec_s is not None and spec_s.loader is not None
+    mod_s = importlib.util.module_from_spec(spec_s)
+    spec_s.loader.exec_module(mod_s)
+
+    strat_dir = tmp_path / "teacher_strat_12"
+    generate_teacher_corpus(
+        output_dir=strat_dir,
+        num_episodes=12,
+        backend="desktop_sandbox",
+        seed=17,
+        width=640,
+        height=400,
+    )
+    ds_strat = mod_s.GroundingDataset(
+        dataset_paths=[str(strat_dir)],
+        dataset_source="lerobot_v3",
+        max_samples=200,
+        allow_synthetic_fallback=False,
+    )
+    train_s, val_s = mod_s._split_sequential_episode_samples(ds_strat.samples, val_ratio=0.45, seed=7)
+    train_cls = {int(s["action_idx"]) for s in train_s}
+    val_cls = {int(s["action_idx"]) for s in val_s}
+    assert train_cls == set(range(10))
+    assert val_cls == set(range(10))
+    assert not ({s["episode_id"] for s in train_s} & {s["episode_id"] for s in val_s})
 
 
 def test_teacher_corpus_ingests_cleanly_into_trainer_dataset(tmp_path: Path) -> None:
