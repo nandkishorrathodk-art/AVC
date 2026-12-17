@@ -47,6 +47,8 @@ def test_teacher_factory_provenance_and_lerobot_v3_roundtrip(tmp_path: Path) -> 
         assert qa["sync_within_5ms"] is True
         for step in ep:
             seen_actions.add(step.action_kind)
+            if step.action_kind == 6:
+                assert step.hotkey_ids and 0 <= int(step.hotkey_ids[0]) < 128
             if step.is_recovery_step:
                 seen_recovery += 1
             if step.pixel_diff_ratio > 0.0:

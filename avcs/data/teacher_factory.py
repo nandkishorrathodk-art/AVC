@@ -493,7 +493,7 @@ def generate_desktop_sandbox_episode(
             elements=[{"kind": "list", "box": list_box, "items": items, "scroll_offset": 3, "selected_idx": 4}],
             cursor_norm=cursor, status_text=f"Opened {typed_val}",
         ))
-        builder.add_action(RecordedTeacherAction(f3, cursor, 6, pt_row, goal, "Save selection hotkey", typed_text="ctrl+s"))
+        builder.add_action(RecordedTeacherAction(f3, cursor, 6, pt_row, goal, "Save selection hotkey", typed_text="ctrl+s", hotkey_ids=(83,)))
 
         f4 = np.asarray(_render_desktop_scene(
             width=width, height=height, palette=pal, win_box=win_box, title="Workspace Files",
