@@ -93,9 +93,6 @@ avcs-vla = "avcs_sdk.run_live_agent:main"
 avcs-benchmark = "avcs.benchmark:main"
 avcs-hud = "avcs.dashboard:main"
 avcs-gui = "avcs.gui:launch_gui"
-avcs-pilot = "avcs_pilot.runner:main"
-avcs-m7-validate = "avcs_m7_validation.runner:main"
-avcs-audit-evidence = "avcs_m7_validation.evidence_auditor:main"
 avcs-record-demo = "avcs.training.demo_recorder:main"
 avcs-train-grounder = "avcs.training.train_grounder:main"
 avcs-evaluate-grounder = "avcs.training.evaluate_grounder:main"
@@ -110,8 +107,6 @@ include = ["avcs*", "avcs_sdk*", "avc*", "adapters*", "benchmarks*", "forge*"]
 
 [tool.setuptools.package-data]
 avcs = ["py.typed"]
-avcs_m7_validation = ["py.typed"]
-avcs_pilot = ["py.typed"]
 avcs_sdk = ["py.typed"]
 
 [tool.pytest.ini_options]

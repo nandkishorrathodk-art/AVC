@@ -37,13 +37,13 @@ the local `MSGUIActorSinglePassVLA` path documented in the root README.
   imports to their legacy diagnostic/monitor paths. `LocalVLABridge` no longer
   imports narrator classes at runtime for type annotations.
 
-## Adjacent validation packages
+## Removed standalone legacy packages
 
-| Package | What it is | Relationship to active VLA | Current limitation |
-|---|---|---|---|
-| `avcs_suite_a/` | Deterministic local Windows fixture UI and independent state/target scorer | Architecture-neutral benchmark that could evaluate the active VLA | `runner.py` requires a project adapter; no built-in active-VLA task adapter is wired |
-| `avcs_pilot/` | Milestone 6 controlled-pilot contracts, scenarios, and evaluator | Historical harness only | `RepositoryPilotAdapter` deliberately fails closed; it is not an active-VLA executor |
-| `avcs_m7_validation/` | Milestone 7/8 fixtures, evidence auditor, and certification runners | Historical harness only | Phase C/D scripts identify `UnifiedCortex2M`, pin its old parameter count, and/or require external plugin factories; those results do not measure the active VLA |
+The standalone zero-dependency legacy directories (`avcs_suite_a/`, `avcs_pilot/`,
+`avcs_m7_validation/`, `packages/avc/`, `release/`, `dashboard/`, `examples/`,
+`legacy_tests/`, `notebooks/`, `orchestration/`, and `tools/`) have been removed
+from the repository root while preserving shared dependencies still imported by
+`avcs/`, `avcs_sdk/`, or active tests.
 
 ## Other model-like and integration code
 
@@ -58,7 +58,7 @@ engine.
 | `adapters/openai_operator.py`, `adapters/claude_computer_use.py`, `adapters/langchain_tool.py`, `avcs/drivers/openai_driver.py`, `avcs/drivers/anthropic.py` | External-provider / agent ecosystem integrations | Not part of the sovereign local VLA inference path; keep quarantined from live execution |
 | `adapters/playwright_eye.py` | Browser-page screenshot integration; semantic browser actions currently fail closed | Not a Windows desktop control dependency; do not use it as evidence for pixel-only desktop gates |
 | `avcs/vlm/florence_engine.py` | Separate Florence-2 local vision/OCR engine | Out of scope for the locked zero-OCR active VLA path |
-| `avc/` and `packages/avc/` | Separate Artificial Visual Cortex model/package | Not the GUI-Actor VLA; its checkpoint or metrics must not be presented as active-VLA evidence |
+| `avc/` | Separate Artificial Visual Cortex model/package (imported by `avcs.data.desktop`, `avcs.voice`, `avcs_sdk.telemetry`) | Not the GUI-Actor VLA; its checkpoint or metrics must not be presented as active-VLA evidence |
 | `forge/` | Separate CPU-oriented language/vision/control prototype | Not the active GUI policy; some shared/legacy imports exist, so do not delete the package without dependency analysis |
 | `avcs/system1/`, `avcs/streaming_v1/`, `avcs/cortex/`, `avcs/goal_grounder.py`, `avcs/temporal_cortex.py` | Earlier perception/grounding model paths | Historical or auxiliary; their reported metrics do not establish current VLA gates |
 | `avcs/drivers/ollama.py` | Local Ollama integration | Still an external runtime process/dependency; it is not the active VLA backend |

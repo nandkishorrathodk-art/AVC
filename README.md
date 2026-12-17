@@ -125,15 +125,14 @@ AVC/
 │   └── ace/, cortex/, system1/, streaming_v1/, streaming_v2/, voice/, gui/, ... # Other/legacy modules
 ├── avcs_sdk/               # Packaged in-repo SDK and live-agent adapters
 ├── sdk/                    # Separate `avcs-client-sdk` thin-client package
-├── forge/                  # Separate agent, control, language-model and vision prototype
-├── avc/                    # Standalone AVC package and its setup entry point
-├── packages/avc/           # Packaged AVC source distribution
+├── forge/                  # Separate prototype imported by shared motor/capture utilities
+├── avc/                    # Standalone AVC package imported by legacy lexicon/telemetry modules
+├── adapters/               # External-provider tool schema adapters (imported by avcs/drivers)
 ├── benchmarks/             # Evaluation and performance benchmark programs
 │   └── results/             # Benchmark reports and historical artifacts
 ├── tests/                  # Unit, integration, contract and runner tests
 ├── datasets/, data/         # Dataset assets and supporting visual data
 ├── runs/weights/            # Checkpoint and model artifacts (some artifacts are tracked)
-├── release/                 # Versioned release packages and manifests
 ├── kaggle/                  # Kaggle training, export and evaluation entry points
 │   └── train_objectness_standalone.py # Generated standalone objectness runner
 ├── configs/                 # Model, data, evaluation, pilot and release settings
@@ -143,20 +142,19 @@ AVC/
 │   ├── planning/            # Local-only drafts (gitignored)
 │   ├── CV_PROJECT_LAYOUT.md # Framework-neutral research-to-deployment layout guide
 │   └── ...                  # Model guide, gate evidence and deployment notes
-├── adapters/, examples/     # Legacy external-provider/browser integrations and examples
-├── avcs_m7_validation/, avcs_pilot/, avcs_suite_a/ # Historical/fixture validation harnesses; see docs/VALIDATION_MODEL_ALIGNMENT.md
-├── dashboard/, orchestration/, notebooks/, tools/ # Supporting applications and utilities
 └── scripts/
     ├── avc/                 # Locked AVC distribution builder
     └── legacy/              # Compatibility launchers for retired prototypes
 ```
 
 `avcs/` is the active VLA package; `avcs_sdk/` and `sdk/` are different
-packages with different responsibilities. `forge/`, `avc/`, `packages/avc/`,
-`sdk/`, the M6/M7 validation runners, and older AVCS modules are separate
-prototypes or supporting code, not additional brains in the active VLA path.
-The legacy packages' model alignment and integration gaps are listed in
-[`docs/VALIDATION_MODEL_ALIGNMENT.md`](docs/VALIDATION_MODEL_ALIGNMENT.md).
+packages with different responsibilities. `forge/`, `avc/`, `adapters/`,
+`sdk/`, and older `avcs/` modules (`system1/`, `streaming_v1/`, `voice/`, `ace/`, etc.)
+are separate prototypes or supporting code, not additional brains in the active VLA path.
+See [`docs/VALIDATION_MODEL_ALIGNMENT.md`](docs/VALIDATION_MODEL_ALIGNMENT.md)
+for module-level boundaries (deprecated root harnesses `avcs_pilot/`,
+`avcs_m7_validation/`, `avcs_suite_a/`, `packages/avc/`, `release/`, `dashboard/`,
+`examples/`, `legacy_tests/`, `notebooks/`, `orchestration/`, and `tools/` were removed).
 `runs/` is not wholly ignored:
 some model artifacts are tracked, while generated run outputs are generally
 kept out of version control. See [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md)
