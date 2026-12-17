@@ -149,3 +149,20 @@ def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out
     assert no_replay["dataset_source"] == "lerobot_v3"
     assert no_replay["min_grounding_replay_samples"] == 0
     assert no_replay_options == []
+
+
+def test_step4_prepare_teacher_demo_dirs_and_val_selection(tmp_path):
+    runner = _load_runner()
+    ep_dirs = runner.prepare_teacher_demo_dirs(str(tmp_path / "teacher_stage2"), num_episodes=4, seed=11)
+    assert len(ep_dirs) == 4
+    first_manifest = json.loads((Path(ep_dirs[0]) / "meta" / "recording_manifest.json").read_text(encoding="utf-8"))
+    last_manifest = json.loads((Path(ep_dirs[-1]) / "meta" / "recording_manifest.json").read_text(encoding="utf-8"))
+    selected = runner.select_validation_demo_dirs(
+        ep_dirs,
+        {
+            "windows_train_episode_ids": [first_manifest["episode_id"]],
+            "windows_val_episode_ids": [last_manifest["episode_id"]],
+            "windows_episode_split_disjoint": True,
+        },
+    )
+    assert selected == [ep_dirs[-1]]
