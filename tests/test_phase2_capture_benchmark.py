@@ -98,6 +98,36 @@ def test_capture_only_benchmark_uses_raw_sequence_path_when_available():
     assert result["user_input_sent"] is False
 
 
+def test_capture_only_benchmark_reuses_buffer_provider_when_supported():
+    class PooledRawSequenceCapture(SequenceCapture):
+        def __init__(self) -> None:
+            super().__init__()
+            self.provided_buffers: list[np.ndarray] = []
+
+        def grab_raw_with_timestamp(
+            self,
+            timeout_s: float = 0.0,
+            *,
+            last_seq: int = -1,
+            buffer_provider=None,
+        ):
+            del timeout_s, last_seq
+            self.sequence += 1
+            assert buffer_provider is not None
+            buf = buffer_provider((4, 4, 4), np.uint8)
+            self.provided_buffers.append(buf)
+            return buf, self.sequence, self.sequence, "bgra"
+
+    capture = PooledRawSequenceCapture()
+    result = native_recorder.run_capture_only_benchmark(
+        duration_s=0.1, target_fps=50, capture_adapter=capture, backend_name="wgc",
+    )
+
+    assert len(capture.provided_buffers) == result["capture_samples"] + 1
+    first = capture.provided_buffers[0]
+    assert all(buf is first for buf in capture.provided_buffers)
+
+
 def test_repeated_sequence_is_not_counted_as_fresh_frame():
     capture = SequenceCapture(advance=False)
     result = native_recorder.run_capture_only_benchmark(

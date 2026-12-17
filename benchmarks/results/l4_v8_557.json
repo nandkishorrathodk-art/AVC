@@ -1,0 +1,102 @@
+{
+  "benchmark": "option_a_cloud_gpu_feasibility_sweep",
+  "dry_run": false,
+  "base_model_only": false,
+  "checkpoint_path": "/home/ubuntu/v8_best.pt",
+  "hardware": {
+    "torch_version": "2.14.1+cu130",
+    "cuda_available": true,
+    "target_device": "cuda",
+    "cpu_count": 8,
+    "flash_attn_installed": false,
+    "gpu_name": "NVIDIA L4",
+    "compute_capability": "8.9",
+    "native_bf16_supported": true,
+    "native_fp8_tensorcore_supported": true,
+    "total_vram_mb": 22565.1
+  },
+  "latency_budget_ms": 350.0,
+  "accuracy_floor_pct": 50.0,
+  "any_latency_pass": false,
+  "any_full_option_a_pass": false,
+  "results": [
+    {
+      "backbone_dtype": "bf16",
+      "compiled": false,
+      "max_pixels": 501760,
+      "approx_visual_tokens": 640,
+      "cold_start_ms": 97784.94,
+      "warm_p50_ms": 351.79,
+      "warm_p95_ms": 355.98,
+      "warm_mean_ms": 351.83,
+      "ws_server_p50_ms": 356.37,
+      "ws_server_p95_ms": 358.99,
+      "ws_payload_kb": 18.36,
+      "peak_vram_mb": 7555.81,
+      "showdown_evaluated": 557,
+      "showdown_strict_pct": 45.78,
+      "showdown_15px_pct": 57.45,
+      "showdown_wilson_95_ci": [
+        41.69,
+        49.93
+      ],
+      "latency_budget_ms": 350.0,
+      "under_p95_budget": false,
+      "accuracy_floor_pct": 50.0,
+      "passes_option_a_gate": false,
+      "compile_note": ""
+    },
+    {
+      "backbone_dtype": "bf16",
+      "compiled": false,
+      "max_pixels": 752640,
+      "approx_visual_tokens": 960,
+      "cold_start_ms": 580.85,
+      "warm_p50_ms": 586.0,
+      "warm_p95_ms": 587.6,
+      "warm_mean_ms": 585.86,
+      "ws_server_p50_ms": 578.35,
+      "ws_server_p95_ms": 579.35,
+      "ws_payload_kb": 18.36,
+      "peak_vram_mb": 7624.05,
+      "showdown_evaluated": 557,
+      "showdown_strict_pct": 52.42,
+      "showdown_15px_pct": 62.66,
+      "showdown_wilson_95_ci": [
+        48.27,
+        56.54
+      ],
+      "latency_budget_ms": 350.0,
+      "under_p95_budget": false,
+      "accuracy_floor_pct": 50.0,
+      "passes_option_a_gate": false,
+      "compile_note": ""
+    },
+    {
+      "backbone_dtype": "bf16",
+      "compiled": false,
+      "max_pixels": 1003520,
+      "approx_visual_tokens": 1280,
+      "cold_start_ms": 876.14,
+      "warm_p50_ms": 877.59,
+      "warm_p95_ms": 880.26,
+      "warm_mean_ms": 876.9,
+      "ws_server_p50_ms": 860.81,
+      "ws_server_p95_ms": 869.18,
+      "ws_payload_kb": 18.36,
+      "peak_vram_mb": 7689.77,
+      "showdown_evaluated": 557,
+      "showdown_strict_pct": 55.66,
+      "showdown_15px_pct": 64.81,
+      "showdown_wilson_95_ci": [
+        51.5,
+        59.73
+      ],
+      "latency_budget_ms": 350.0,
+      "under_p95_budget": false,
+      "accuracy_floor_pct": 50.0,
+      "passes_option_a_gate": false,
+      "compile_note": ""
+    }
+  ]
+}

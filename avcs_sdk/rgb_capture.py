@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -40,6 +41,7 @@ class PureRGBFrameCapture:
     def __init__(self, fixture_frame: Optional[np.ndarray] = None) -> None:
         self._fixture_frame = self._validate_frame(fixture_frame) if fixture_frame is not None else None
         self._sct = None
+        self._capture_lock = threading.Lock()
         if self._fixture_frame is not None:
             h, w = self._fixture_frame.shape[:2]
             self.geometry = DesktopGeometry(0, 0, w, h)
@@ -104,7 +106,10 @@ class PureRGBFrameCapture:
             raise RuntimeError("Desktop capture is closed")
         monitor = self._sct.monitors[1]
         try:
-            shot = np.asarray(self._sct.grab(monitor))
+            with self._capture_lock:
+                if self._sct is None:
+                    raise RuntimeError("Desktop capture is closed")
+                shot = np.asarray(self._sct.grab(monitor))
         except Exception as exc:
             raise RuntimeError("MSS failed to capture the desktop; refusing synthetic-frame fallback") from exc
         if shot.ndim != 3 or shot.shape[-1] < 3:
@@ -118,7 +123,9 @@ class PureRGBFrameCapture:
 
     def close(self) -> None:
         if self._sct is not None:
-            close = getattr(self._sct, "close", None)
+            with self._capture_lock:
+                capture = self._sct
+                self._sct = None
+            close = getattr(capture, "close", None)
             if callable(close):
                 close()
-            self._sct = None

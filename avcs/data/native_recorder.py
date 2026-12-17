@@ -16,6 +16,7 @@ import argparse
 from collections import deque
 import ctypes
 from dataclasses import dataclass, field
+import inspect
 import io
 import json
 import logging
@@ -1945,13 +1946,35 @@ def run_capture_only_benchmark(
     has_raw_sequence = callable(raw_timestamp_grab)
     timestamp_grab = getattr(capture, "grab_with_timestamp", None)
     has_sequence = has_raw_sequence or callable(timestamp_grab)
+    reusable_raw_buf: Optional[np.ndarray] = None
+    supports_buffer_provider = False
+    if has_raw_sequence:
+        try:
+            supports_buffer_provider = "buffer_provider" in inspect.signature(raw_timestamp_grab).parameters
+        except (TypeError, ValueError):
+            supports_buffer_provider = False
+
+    def _acquire_bench_buffer(shape: Tuple[int, ...], dtype: Any = np.uint8) -> np.ndarray:
+        # Reuse one preallocated buffer just like PreActionFrameRingBuffer.acquire_buffer()
+        # so 9.2 MB BGRA reads do not trigger OS heap page-faults on every frame.
+        nonlocal reusable_raw_buf
+        if reusable_raw_buf is None or reusable_raw_buf.shape != shape or reusable_raw_buf.dtype != dtype:
+            reusable_raw_buf = np.empty(shape, dtype=dtype)
+        return reusable_raw_buf
 
     def _sequence_sample(timeout_s: float, last_seq: int = -1) -> Tuple[Optional[np.ndarray], int, int]:
         if has_raw_sequence:
-            raw, captured_ns, sequence, _pixel_format = raw_timestamp_grab(
-                timeout_s=timeout_s,
-                last_seq=last_seq,
-            )
+            if supports_buffer_provider:
+                raw, captured_ns, sequence, _pixel_format = raw_timestamp_grab(
+                    timeout_s=timeout_s,
+                    last_seq=last_seq,
+                    buffer_provider=_acquire_bench_buffer,
+                )
+            else:
+                raw, captured_ns, sequence, _pixel_format = raw_timestamp_grab(
+                    timeout_s=timeout_s,
+                    last_seq=last_seq,
+                )
             return raw, captured_ns, sequence
         assert callable(timestamp_grab)
         return timestamp_grab(timeout_s=timeout_s)
@@ -1981,7 +2004,7 @@ def run_capture_only_benchmark(
         while time.perf_counter_ns() < deadline_ns:
             now_ns = time.perf_counter_ns()
             if now_ns < next_poll_ns:
-                time.sleep(min((next_poll_ns - now_ns) / 1e9, 0.01))
+                time.sleep(min((next_poll_ns - now_ns) / 1e9, 0.05))
                 continue
             try:
                 if has_sequence:

@@ -1,0 +1,15 @@
+{
+  "id": "nandkishorrathod/avcs-v8-full557-dev-eval",
+  "title": "AVCS V8 Full 557 Showdown Dev Evaluation",
+  "code_file": "eval_v8_showdown_full557.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "nandkishorrathod/avcs-v8-step4-checkpoint"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
