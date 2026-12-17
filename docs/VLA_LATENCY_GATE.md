@@ -200,3 +200,42 @@ The explicit hint did not improve this small slice, so it is not enabled as a
 runtime default. This diagnostic does not change the production latency gate or
 establish a speed/accuracy pass. Report:
 `runs/ov_export_output/gpu_latency_hint_diagnostic.json`.
+
+## Option A Cloud GPU Gate A1 Benchmarks (2026-12-17)
+
+Following the Option A private-GPU serving pivot (hosting the 3B policy via
+`avcs/runtime/vla_server.py` rather than consumer-laptop OpenVINO inference),
+`benchmarks/benchmark_cloud_gpu_option_a.py` evaluates untouched
+`microsoft/GUI-Actor-3B-Qwen2.5-VL` (`--preset l4-gate-a1`: `bf16`, pixel
+budgets `501,760`, `752,640`, and `1,003,520`, strict accuracy floor `65.0%`,
+warm steady-state target `<350 ms` P95):
+
+- **Kaggle Tesla T4 (`sm_75`, FP16, `flash_attn=False`):**
+  - Untouched base model (`showdown-clicks-dev`, 100-sample slice): **`61.0%`
+    strict / `72.0% @15px`** at `501,760 px` (**`799 ms` P50**), and **`73.0%`
+    strict / `80.0% @15px`** at `1,003,520 px` (**`1,673 ms` P50**).
+  - Pixel-budget reduction sweep (`50`-sample slice): shrinking inputs to
+    `105,840–214,032 px` reduced T4 latency to **`211.95–350.88 ms` P50** but
+    collapsed strict accuracy from **`24.0%` to `6.0%`**; `501,760 px` took
+    **`830.54 ms` P50 / `840.09 ms` P95**.
+- **AIC Cloud RTX 4090 (`24,564 MiB` VRAM, `32 vCPU`, `torch==2.2.1`,
+  `transformers==4.51.3`, eager `BF16`, SDPA fallback, `50` Showdown samples per
+  budget, 2026-12-17 diagnostic stdout before `compile=True` Dynamo failure):**
+  - `501,760 px`: **`68.00%` strict** (`34/50`, Wilson 95% CI
+    `[54.19%, 79.24%]`), **`82.00% @15px`**, warm **`P50 163.13 ms`** /
+    **`P90 164.53 ms`** (mean `160.30 ms`).
+  - `752,640 px`: **`74.00%` strict** (`37/50`, Wilson 95% CI
+    `[60.45%, 84.13%]`), **`84.00% @15px`**, warm **`P50 239.72 ms`** /
+    **`P90 240.30 ms`** (mean `239.77 ms`).
+  - `1,003,520 px`: **`80.00%` strict** (`40/50`, Wilson 95% CI
+    `[66.96%, 88.76%]`), **`84.00% @15px`**, warm **`P50 398.49 ms`** /
+    **`P90 416.53 ms`** (mean `397.31 ms`).
+  - **Scope caveat & runtime fix (`ce03de5`):** During that initial VM sweep, the
+    subsequent `torch.compile` pass failed on `torch.compiler.is_compiling()`
+    under PyTorch `2.2.1` + `transformers==4.51.3` before the JSON file was
+    written (so P95 and WebSocket roundtrip metrics were not finalized for that
+    run). Commit `ce03de5` added automatic eager-backbone fallback on runtime
+    Dynamo errors in `avcs/runtime/vla_engine.py`, `--no-compile`, and
+    per-budget JSON flushing in `benchmarks/benchmark_cloud_gpu_option_a.py`.
+    The full **557-sample** confirmatory Gate A1 run (`runs/rtx4090_557.json`) is
+    pending completion before Gate A1 / Gate 3 status can be updated.
