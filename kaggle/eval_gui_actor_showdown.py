@@ -1006,7 +1006,14 @@ def run_evaluation(
             "p50_ms": round(p50_lat, 2),
             "p90_ms": round(p90_lat, 2),
             "p95_ms": round(latencies[min(len(latencies) - 1, max(0, math.ceil(0.95 * len(latencies)) - 1))], 2) if latencies else 0.0,
-            "speedup_vs_autoregressive_baseline": round(3580.4 / max(0.1, mean_lat), 1),
+            "speed_comparison": {
+                "status": "not_measured",
+                "reason": (
+                    "No matched same-task, same-hardware end-to-end autoregressive run was measured. "
+                    "The historical 3,580.4 ms Qwen2.5-VL reference includes per-step HTTPS image download "
+                    "and is not a comparable speed baseline."
+                ),
+            },
         },
         "predictions": results_detail,
     }
@@ -1021,7 +1028,7 @@ def run_evaluation(
     print(f"Sharpened Centroid (T={temperature}): {acc_sharp:.2f}% (Wilson 95% CI: [{wilson_sharp[0]}%, {wilson_sharp[1]}%]) | 15px: {acc_sharp_15:.2f}%")
     print(f"Soft Centroid (T=1.0):          {acc_soft:.2f}% (Wilson 95% CI: [{wilson_soft[0]}%, {wilson_soft[1]}%]) | 15px: {acc_soft_15:.2f}%")
     print(f"Latency per Step:               {mean_lat:.2f}ms (P50: {p50_lat:.2f}ms, P90: {p90_lat:.2f}ms)")
-    print(f"Inference Acceleration:         {3580.4 / max(0.1, mean_lat):.1f}x faster than autoregressive base model")
+    print("Speed comparison:               not measured (no matched end-to-end baseline)")
     gate_str = "PASS (>= 65.0%)" if gate_eligible and primary_accuracy >= 65.0 else "NOT CONFIRMATORY (development set; locked full-coverage test required)"
     print(f"Primary Metric ({primary_strategy}): {primary_accuracy:.2f}%")
     print(f"Milestone Gate ({primary_strategy}): {gate_str}")

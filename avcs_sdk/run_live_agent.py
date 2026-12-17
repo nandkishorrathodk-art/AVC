@@ -31,7 +31,7 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-from .rgb_capture import PureRGBFrameCapture
+from .rgb_capture import PureRGBFrameCapture, RGBFrame
 from .hand_motor import HandMotor
 from .local_vla_bridge import LocalVLABridge
 from avcs.control.capability import CapabilityKernel, GroundingEvidence, MUTATING_OPS as KERNEL_MUTATING_OPS
@@ -290,15 +290,27 @@ def run_agent(
     openvino_dir: Optional[str] = None,
     ov_device: str = "CPU",
     session_id: Optional[str] = None,
+    continuous_video: bool = False,
+    capture_fps: float = 30.0,
+    stream_fps: float = 8.0,
+    max_action_age_ms: float = 500.0,
 ) -> None:
-    """Runs the sovereign single-brain Pure-RGB frame/action loop.
+    """Run the sovereign single-brain Pure-RGB frame/action loop.
 
     No goal decomposition, foveal classifier, narrator, heuristic planner, or
     external service participates in this active control path. A missing trained
     checkpoint produces WAIT. Motor actions remain capability-gated.
+
+    ``continuous_video`` is available only with a private remote WebSocket VLA;
+    it streams fresh frames while that same single-frame policy is inferring.
     """
     if fixture_image and not dry_run:
         raise ValueError("--fixture-image is restricted to --dry-run; live actuation requires a fresh desktop capture")
+    if continuous_video and not all(
+        math.isfinite(float(rate)) and float(rate) > 0
+        for rate in (capture_fps, stream_fps, max_action_age_ms)
+    ):
+        raise ValueError("continuous video rates and max_action_age_ms must be finite and positive")
 
     dpi_mode = ensure_windows_dpi_awareness()
     print("\n[AVCS Agent] Initializing Single-Brain VLA Agent...")
@@ -381,7 +393,22 @@ def run_agent(
     if sys.platform != "win32":
         print("[Hand Motor] Non-Windows host: motor actuation is disabled (read-only perception).")
 
+    remote_frame_stream = None
     try:
+        if continuous_video:
+            if remote_vla_client is None:
+                raise ValueError("--continuous-video currently requires --base-url for a private WebSocket VLA server")
+            remote_frame_stream = remote_vla_client.start_video_stream(
+                eye.grab_screen,
+                goal,
+                capture_fps=capture_fps,
+                stream_fps=stream_fps,
+                max_action_age_ms=max_action_age_ms,
+            )
+            print(
+                f"[Continuous Pure-RGB Video] capture={capture_fps:g} FPS, "
+                f"send<= {stream_fps:g} FPS, stale-action cutoff={max_action_age_ms:g} ms"
+            )
         for turn in range(1, max_turns + 1):
             tripped, trip_reason = is_kill_switch_pressed(motor)
             if tripped and not dry_run:
@@ -389,8 +416,37 @@ def run_agent(
                 break
 
             print(f"--- [Turn {turn}/{max_turns}] ---")
-            eye_frame = eye.step()
-            directive = brain.act_from_rgb(goal, eye_frame.raw_frame)
+            stream_result = None
+            if remote_frame_stream is not None:
+                while stream_result is None:
+                    try:
+                        stream_result = remote_frame_stream.next_result(timeout=0.25)
+                    except TimeoutError:
+                        tripped, trip_reason = is_kill_switch_pressed(motor)
+                        if tripped and not dry_run:
+                            print(f"[SAFETY] Hardware kill-switch triggered while waiting for stream result ({trip_reason}); halting live agent.")
+                            break
+                if stream_result is None:
+                    break
+                response = stream_result["response"]
+                if response.get("error"):
+                    raise RuntimeError(f"Continuous VLA server error: {response['error']}")
+                eye_frame = RGBFrame(stream_result["frame"], 0.0)
+                frame_age_ms = max(
+                    0.0,
+                    (time.monotonic() - float(stream_result["capture_monotonic"])) * 1000.0,
+                )
+                remote_frame_stream.record_action_freshness(frame_age_ms)
+                if frame_age_ms > max_action_age_ms:
+                    print(
+                        f"[Continuous Pure-RGB Video] Dropped stale result seq={stream_result['seq']} "
+                        f"(frame age={frame_age_ms:.1f} ms > {max_action_age_ms:.1f} ms)."
+                    )
+                    continue
+                directive = brain._command_from_vla_dict(response, goal)
+            else:
+                eye_frame = eye.step()
+                directive = brain.act_from_rgb(goal, eye_frame.raw_frame)
             act = directive.action.lower()
             peak_prob = float(getattr(directive, "confidence", 0.0))
             print(
@@ -750,6 +806,18 @@ def run_agent(
 
             print(f"[CapabilityKernel] Fail-closed NOOP: unsupported action '{act}'.")
     finally:
+        if remote_frame_stream is not None:
+            remote_frame_stream.stop()
+            stats = remote_frame_stream.stats
+            print(
+                "[Continuous Pure-RGB Video] "
+                f"captured={stats['frames_captured']}, sent={stats['frames_sent']}, "
+                f"coalesced={stats['frames_coalesced_before_send']}, "
+                f"matched={stats['responses_matched']}, unmatched={stats['responses_unmatched']}, "
+                f"result_coalesced={stats['results_coalesced_before_consume']}, "
+                f"fresh={stats['predictions_fresh_at_decision']}, stale={stats['predictions_stale_at_decision']}, "
+                f"frame_age_p50/p95_ms={stats['frame_age_p50_ms']}/{stats['frame_age_p95_ms']}"
+            )
         eye.close()
 
 def run_monitor(seconds: int = 10, api_key: Optional[str] = None) -> None:
@@ -875,7 +943,14 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=10, help="Maximum agent perception-action turns")
     parser.add_argument("--overlay-dir", type=str, default="runs/live_dry_run_overlays", help="Directory to write dry-run crosshair preview PNGs")
     parser.add_argument("--fixture-image", type=str, default=None, help="Optional static screenshot PNG path for repeatable dry-run verification")
+    parser.add_argument("--continuous-video", action="store_true", help="Enable continuous RGB frame streaming (also the default when --base-url is set)")
+    parser.add_argument("--screenshot-loop", action="store_true", help="Use the legacy one-frame/one-action loop with --base-url")
+    parser.add_argument("--capture-fps", type=float, default=30.0, help="Desktop capture rate for --continuous-video")
+    parser.add_argument("--stream-fps", type=float, default=8.0, help="Maximum RGB frame send rate for --continuous-video")
+    parser.add_argument("--max-action-age-ms", type=float, default=500.0, help="Fail-closed freshness limit for a streamed frame prediction")
     args = parser.parse_args()
+    if args.continuous_video and args.screenshot_loop:
+        parser.error("--continuous-video and --screenshot-loop are mutually exclusive")
 
     ensure_windows_dpi_awareness()
     if args.check:
@@ -903,6 +978,13 @@ def main() -> None:
             fixture_image=args.fixture_image,
             openvino_dir=args.openvino_dir,
             ov_device=args.ov_device,
+            continuous_video=bool(
+                args.continuous_video
+                or (args.base_url and not args.checkpoint and not args.screenshot_loop)
+            ),
+            capture_fps=args.capture_fps,
+            stream_fps=args.stream_fps,
+            max_action_age_ms=args.max_action_age_ms,
         )
 
 

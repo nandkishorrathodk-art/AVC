@@ -2905,9 +2905,16 @@ def _split_sequential_episode_samples(
     remaining_train_counts: Counter[int] = Counter(
         action for eid in episode_ids for action in ep_classes_map[eid]
     )
+    # Seek two independent held-out episodes per action where support permits,
+    # while always retaining at least one complete training episode per action.
+    target_val_episode_counts = {
+        action: min(2, episode_count - 1)
+        for action, episode_count in remaining_train_counts.items()
+        if episode_count > 1
+    }
     target_val_steps = max(1, int(round(len(samples) * min(0.5, max(0.0, val_ratio)))))
     val_ids: set[str] = set()
-    val_classes: set[int] = set()
+    val_episode_counts: Counter[int] = Counter()
     val_steps = 0
 
     def _eligible(eid: str) -> bool:
@@ -2922,24 +2929,30 @@ def _split_sequential_episode_samples(
         val_steps += len(by_episode[eid])
         for action in ep_classes_map[eid]:
             remaining_train_counts[action] -= 1
-            val_classes.add(action)
+            val_episode_counts[action] += 1
 
-    # Pass 1: greedily cover distinct rare/unseen primitives in held-out validation
-    # so evaluation tests all action kinds rather than only the shortest episodes.
-    while val_steps < target_val_steps and len(val_ids) < len(episode_ids) - 1:
+    # Pass 1: prioritize per-action episode support before the nominal validation
+    # size budget. Otherwise rare actions can receive only one held-out example
+    # or disappear from validation when full episodes exceed the size budget.
+    while any(
+        val_episode_counts[action] < target_count
+        for action, target_count in target_val_episode_counts.items()
+    ) and len(val_ids) < len(episode_ids) - 1:
         best_eid: Optional[str] = None
         best_score: Tuple[int, int, int] = (0, 0, 0)
         for eid in episode_ids:
             if not _eligible(eid):
                 continue
-            new_cov = len(ep_classes_map[eid] - val_classes)
-            if new_cov <= 0:
+            undercovered_classes = {
+                action for action in ep_classes_map[eid]
+                if val_episode_counts[action] < target_val_episode_counts.get(action, 0)
+            }
+            if not undercovered_classes:
                 continue
-            if val_ids and val_steps + len(by_episode[eid]) > target_val_steps:
-                continue
-            # Prefer candidates covering rare classes (smaller train frequency) and max new classes
-            rarity = sum(1000 // max(1, remaining_train_counts[a]) for a in (ep_classes_map[eid] - val_classes))
-            cand_score = (new_cov, rarity, -len(by_episode[eid]))
+            # Prefer episodes that fill more unmet action coverage, then rarer
+            # actions and shorter episodes to limit the validation-size increase.
+            rarity = sum(1000 // max(1, remaining_train_counts[a]) for a in undercovered_classes)
+            cand_score = (len(undercovered_classes), rarity, -len(by_episode[eid]))
             if cand_score > best_score:
                 best_score = cand_score
                 best_eid = eid
@@ -2969,6 +2982,22 @@ def _split_sequential_episode_samples(
 
     train = [sample for episode_id in episode_ids if episode_id not in val_ids for sample in by_episode[episode_id]]
     val = [sample for episode_id in episode_ids if episode_id in val_ids for sample in by_episode[episode_id]]
+    undercovered = {
+        action: (val_episode_counts[action], target_count)
+        for action, target_count in target_val_episode_counts.items()
+        if val_episode_counts[action] < target_count
+    }
+    if undercovered:
+        missing_names = [
+            ACTION_VOCAB_10[action]
+            for action in sorted(undercovered)
+            if 0 <= action < len(ACTION_VOCAB_10)
+        ]
+        raise RuntimeError(
+            "Fail-closed sequential split: could not meet held-out episode support "
+            f"for action classes {missing_names or sorted(undercovered)}; "
+            f"observed/required={undercovered}. Add diverse whole-episode teacher data."
+        )
     return train, val
 
 
@@ -2983,6 +3012,35 @@ def _windows_episode_ids(samples: Sequence[Dict[str, Any]]) -> List[str]:
             episode_id = episode_id.split(marker, 1)[0]
         ids.add(episode_id)
     return sorted(ids)
+
+
+def _windows_action_sample_counts(samples: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """Count Windows action labels by name for split/checkpoint provenance."""
+    counts = Counter(
+        int(sample.get("action_idx", 0))
+        for sample in samples
+        if bool(sample.get("is_windows", False))
+    )
+    return {
+        action_name: int(counts.get(action_idx, 0))
+        for action_idx, action_name in enumerate(ACTION_VOCAB_10)
+    }
+
+
+def _windows_action_episode_counts(samples: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """Count distinct source Windows episodes containing each action label."""
+    episodes_by_action: Dict[int, set[str]] = defaultdict(set)
+    for sample in samples:
+        if not bool(sample.get("is_windows", False)):
+            continue
+        episode_id = str(sample.get("episode_id") or sample.get("image_id") or "ep")
+        for marker in ("::rare_replay_", "::mix_cycle_"):
+            episode_id = episode_id.split(marker, 1)[0]
+        episodes_by_action[int(sample.get("action_idx", 0))].add(episode_id)
+    return {
+        action_name: len(episodes_by_action.get(action_idx, set()))
+        for action_idx, action_name in enumerate(ACTION_VOCAB_10)
+    }
 
 
 def _validate_grounding_replay_coverage(
@@ -3344,6 +3402,19 @@ def run_ddp_training(
         raise RuntimeError(
             "Fail-closed checkpoint provenance: sequential Windows training and validation episode IDs overlap"
         )
+    windows_train_action_counts = _windows_action_sample_counts(train_dataset.samples)
+    windows_val_action_counts = _windows_action_sample_counts(val_dataset.samples)
+    windows_train_action_episode_counts = _windows_action_episode_counts(train_dataset.samples)
+    windows_val_action_episode_counts = _windows_action_episode_counts(val_dataset.samples)
+    windows_action_coverage = {
+        action: {
+            "train_samples": windows_train_action_counts[action],
+            "validation_samples": windows_val_action_counts[action],
+            "train_source_episodes": windows_train_action_episode_counts[action],
+            "validation_source_episodes": windows_val_action_episode_counts[action],
+        }
+        for action in ACTION_VOCAB_10
+    }
     val_eval_dataset = copy.copy(val_dataset)
     if len(val_dataset) > max_val_samples:
         val_eval_dataset.samples = val_dataset.samples[:max_val_samples]
@@ -3369,6 +3440,13 @@ def run_ddp_training(
             f"(Partitioned by {partition_description})",
             flush=True,
         )
+        if sequential_mode:
+            coverage = ", ".join(
+                f"{action}={windows_train_action_counts[action]}/{windows_val_action_counts[action]} "
+                f"samples,{windows_train_action_episode_counts[action]}/{windows_val_action_episode_counts[action]} episodes"
+                for action in ACTION_VOCAB_10
+            )
+            print(f"Windows action samples (train/held-out): {coverage}", flush=True)
 
     device = torch.device(f"cuda:{local_rank}" if (torch.cuda.is_available() and not dry_run) else "cpu")
 
@@ -4200,6 +4278,7 @@ def run_ddp_training(
                 "windows_episode_split_disjoint": windows_episode_split_disjoint,
                 "windows_train_sample_count": sum(bool(s.get("is_windows", False)) for s in train_dataset.samples),
                 "windows_val_sample_count": sum(bool(s.get("is_windows", False)) for s in val_dataset.samples),
+                "windows_action_coverage": windows_action_coverage,
                 "dataset_provenance": {
                     "requested_mode": dataset_source,
                     "ingested_source_counts": dict(full_dataset.source_counts),
