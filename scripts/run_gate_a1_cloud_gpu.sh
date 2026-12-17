@@ -16,7 +16,8 @@ python3 --version
 echo "[2/5] Installing Option A VLA + WebSocket server dependencies..."
 python3 -m pip install -U pip
 python3 -m pip install -e ".[vla,server]"
-python3 -m pip install websocket-client huggingface_hub PyTurboJPEG
+python3 -m pip install websocket-client huggingface_hub PyTurboJPEG httpx
+python3 -c "from fastapi.testclient import TestClient; from avcs.runtime import vla_server; TestClient(vla_server.app)" >/dev/null 2>&1 || python3 -m pip install httpx2 || true
 
 echo "[3/5] Checking/installing FlashAttention-2..."
 if ! python3 -c "import flash_attn" >/dev/null 2>&1; then
@@ -34,6 +35,6 @@ python3 -m benchmarks.benchmark_cloud_gpu_option_a \
   --preset l4-gate-a1 \
   --eval-limit "${EVAL_LIMIT}" \
   --download-hf-model \
-  --output "${OUT_PATH}"
+  --output "${OUT_PATH}" "${@:3}"
 
 echo "DONE! Report saved to: ${OUT_PATH}"

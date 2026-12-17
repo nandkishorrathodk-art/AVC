@@ -235,6 +235,8 @@ class FastVLAInferenceEngine:
     def compile_model_backbone(self, mode: str = "reduce-overhead") -> bool:
         """Optionally compile the underlying PyTorch backbone with torch.compile on CUDA."""
         self._backbone_compiled = False
+        self._compile_restore_info = None
+        self._compile_fallback_note = ""
         if self.device.type != "cuda" or not hasattr(torch, "compile"):
             return False
         backbone = getattr(self.model, "backbone", None)
@@ -244,17 +246,58 @@ class FastVLAInferenceEngine:
         try:
             compiled = torch.compile(target, mode=mode, dynamic=True)
             if backbone is not None and hasattr(backbone, "model"):
+                self._compile_restore_info = (backbone, "model", target)
                 backbone.model = compiled
             elif backbone is not None:
+                self._compile_restore_info = (self.model, "backbone", target)
                 self.model.backbone = compiled
             else:
+                self._compile_restore_info = (self, "model", target)
                 self.model = compiled
             self._backbone_compiled = True
             logger.info("Compiled VLA backbone with torch.compile(mode=%s, dynamic=True).", mode)
             return True
         except Exception as exc:
+            self._compile_restore_info = None
             logger.warning("torch.compile unavailable or failed (%s); continuing eager.", exc)
             return False
+
+    @staticmethod
+    def _is_torch_compile_runtime_error(exc: BaseException) -> bool:
+        mod = getattr(type(exc), "__module__", "") or ""
+        name = type(exc).__name__
+        msg = str(exc)
+        if mod.startswith(("torch._dynamo", "torch._inductor")):
+            return True
+        if name in {"InternalTorchDynamoError", "BackendCompilerFailed", "TorchRuntimeError", "Unsupported"}:
+            return True
+        return "is_compiling" in msg or "torch._dynamo" in msg
+
+    def _restore_eager_backbone_on_compile_error(self, exc: BaseException) -> bool:
+        if not getattr(self, "_backbone_compiled", False):
+            return False
+        if not self._is_torch_compile_runtime_error(exc):
+            return False
+        info = getattr(self, "_compile_restore_info", None)
+        if not info:
+            return False
+        holder, attr_name, orig_target = info
+        setattr(holder, attr_name, orig_target)
+        self._backbone_compiled = False
+        self._compile_restore_info = None
+        self._compile_fallback_note = f"torch.compile_runtime_fallback:{type(exc).__name__}"
+        try:
+            dynamo = getattr(torch, "_dynamo", None)
+            if dynamo is not None and hasattr(dynamo, "reset"):
+                dynamo.reset()
+        except Exception:
+            pass
+        logger.warning(
+            "torch.compile failed at first forward (%s: %s); unwrapped back to eager mode.",
+            type(exc).__name__,
+            exc,
+        )
+        return True
 
     @classmethod
     def from_checkpoint(
@@ -701,7 +744,12 @@ class FastVLAInferenceEngine:
                 sp_kwargs["prev_actions"] = torch.tensor([prev_act_idx], dtype=torch.long, device=self.device)
                 sp_kwargs["cursor_pre_xy"] = torch.tensor([prev_xy], dtype=torch.float32, device=self.device)
             with torch.no_grad():
-                out = self.model([pil_img], queries=[instruction], **sp_kwargs)
+                try:
+                    out = self.model([pil_img], queries=[instruction], **sp_kwargs)
+                except Exception as exc:
+                    if not self._restore_eager_backbone_on_compile_error(exc):
+                        raise
+                    out = self.model([pil_img], queries=[instruction], **sp_kwargs)
         else:
             # 1. Preprocess & Turbo JPEG decode
             tensor, (in_w, in_h) = self.preprocess_image(image)

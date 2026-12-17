@@ -580,3 +580,67 @@ def test_vla_server_http_act_preserves_drag_start_coordinate_and_cli_base_model_
     assert mock_load.call_args.kwargs["checkpoint_path"] is None
     assert mock_load.call_args.kwargs["dry_run"] is False
     mock_run.assert_called_once()
+
+
+def test_l4_gate_a1_no_compile_flag_and_dynamo_runtime_fallback() -> None:
+    import torch
+    import torch.nn as nn
+    from PIL import Image
+    from benchmarks import benchmark_cloud_gpu_option_a as bench
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    opts = bench.resolve_cli_options(
+        bench.build_cli_parser().parse_args(["--preset", "l4-gate-a1", "--no-compile", "--eval-limit", "-1"])
+    )
+    assert opts.base_model_only is True
+    assert opts.compile is False
+    assert opts.dtypes == ["bf16"]
+    assert opts.pixel_budgets == [501760, 752640, 1003520]
+    assert opts.accuracy_floor_pct == 65.0
+
+    class _DummySubBackbone(nn.Module):
+        def forward(self, *args, **kwargs):
+            return {"ok": True}
+
+    class _DummySinglePass(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.generate_calls = 0
+            self.query_proj = nn.Identity()
+            self.backbone = nn.Module()
+            self.backbone.model = _DummySubBackbone()
+
+        def forward(self, images, queries=None, **kwargs):
+            self.generate_calls += 1
+            res = self.backbone.model(images, queries)
+            assert res == {"ok": True}
+            return {
+                "action_types": ["left_click"],
+                "action_logits": torch.tensor([[5.0] + [0.0] * 9], dtype=torch.float32),
+                "target_coords": torch.tensor([[0.5, 0.5]], dtype=torch.float32),
+                "attn_logits": torch.tensor([[8.0, 0.0]], dtype=torch.float32),
+                "attn_probs": torch.tensor([[0.95, 0.05]], dtype=torch.float32),
+                "patch_coords": torch.tensor([[[0.5, 0.5], [0.1, 0.1]]], dtype=torch.float32),
+            }
+
+    class _BrokenCompiledWrapper(nn.Module):
+        def forward(self, *args, **kwargs):
+            raise RuntimeError("torch._dynamo.exc.InternalTorchDynamoError: is_compiling")
+
+    engine = FastVLAInferenceEngine(device="cpu", dry_run=True)
+    wrapper = _DummySinglePass()
+    orig_sub = wrapper.backbone.model
+    wrapper.backbone.model = _BrokenCompiledWrapper()
+    engine.model = wrapper
+    engine.checkpoint_loaded = True
+    engine._backbone_compiled = True
+    engine._compile_restore_info = (wrapper.backbone, "model", orig_sub)
+
+    img = Image.new("RGB", (64, 64), (120, 120, 120))
+    res = engine.act(img, instruction="Click Save", canvas_w=64, canvas_h=64, session_id="dynamo-fallback")
+    assert wrapper.generate_calls == 2
+    assert res["action"] == "left_click"
+    assert res["peak_probability"] >= 0.9
+    assert engine._backbone_compiled is False
+    assert wrapper.backbone.model is orig_sub
+    assert "torch.compile_runtime_fallback" in engine._compile_fallback_note

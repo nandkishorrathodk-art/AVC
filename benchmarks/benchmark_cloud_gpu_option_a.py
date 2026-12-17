@@ -367,6 +367,28 @@ def run_option_a_sweep(
     hw = collect_hardware_info(resolved_device)
     rows: List[SweepRow] = []
 
+    def _build_report() -> Dict[str, Any]:
+        return {
+            "benchmark": "option_a_cloud_gpu_feasibility_sweep",
+            "dry_run": bool(dry_run or (not checkpoint_path and not base_model_only)),
+            "base_model_only": bool(base_model_only),
+            "checkpoint_path": checkpoint_path,
+            "hardware": hw,
+            "latency_budget_ms": float(latency_budget_ms),
+            "accuracy_floor_pct": float(accuracy_floor_pct),
+            "any_latency_pass": any(r.under_p95_budget for r in rows),
+            "any_full_option_a_pass": any(r.passes_option_a_gate for r in rows),
+            "results": [dataclasses.asdict(r) for r in rows],
+        }
+
+    def _flush_report() -> Dict[str, Any]:
+        rep = _build_report()
+        if output_path:
+            out_file = Path(output_path)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        return rep
+
     for dtype in dtypes:
         for use_compile in compile_modes:
             engine, compile_note = _build_engine(
@@ -399,6 +421,7 @@ def run_option_a_sweep(
                     under_lat = lat_stats["warm_p95_ms"] < latency_budget_ms
                     strict_pct = acc_stats["strict_pct"]
                     acc_ok = (strict_pct is not None) and (strict_pct >= accuracy_floor_pct)
+                    effective_note = getattr(engine, "_compile_fallback_note", "") or compile_note
                     rows.append(
                         SweepRow(
                             backbone_dtype=dtype,
@@ -421,33 +444,16 @@ def run_option_a_sweep(
                             under_p95_budget=under_lat,
                             accuracy_floor_pct=float(accuracy_floor_pct),
                             passes_option_a_gate=bool(under_lat and acc_ok),
-                            compile_note=compile_note,
+                            compile_note=effective_note,
                         )
                     )
+                    _flush_report()
             finally:
                 del engine
                 if resolved_device.startswith("cuda") and torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-    report = {
-        "benchmark": "option_a_cloud_gpu_feasibility_sweep",
-        "dry_run": bool(dry_run or (not checkpoint_path and not base_model_only)),
-        "base_model_only": bool(base_model_only),
-        "checkpoint_path": checkpoint_path,
-        "hardware": hw,
-        "latency_budget_ms": float(latency_budget_ms),
-        "accuracy_floor_pct": float(accuracy_floor_pct),
-        "any_latency_pass": any(r.under_p95_budget for r in rows),
-        "any_full_option_a_pass": any(r.passes_option_a_gate for r in rows),
-        "results": [dataclasses.asdict(r) for r in rows],
-    }
-
-    if output_path:
-        out_file = Path(output_path)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
-
-    return report
+    return _flush_report()
 
 
 def _format_summary_table(report: Dict[str, Any]) -> str:
@@ -489,6 +495,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", type=str, default=None, help="Target device: cuda or cpu (default: auto)")
     parser.add_argument("--dtypes", nargs="+", default=None, choices=["auto", "fp16", "bf16"])
     parser.add_argument("--compile", action="store_true", help="Also sweep torch.compile(dynamic=True)")
+    parser.add_argument("--no-compile", action="store_true", help="Skip torch.compile even when a preset enables it")
     parser.add_argument("--pixel-budgets", nargs="+", type=int, default=None)
     parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--measure-steps", type=int, default=20)
@@ -525,6 +532,8 @@ def resolve_cli_options(args: argparse.Namespace) -> argparse.Namespace:
             args.pixel_budgets = list(DEFAULT_PIXEL_BUDGETS)
         if args.accuracy_floor_pct is None:
             args.accuracy_floor_pct = 50.0
+    if getattr(args, "no_compile", False):
+        args.compile = False
     return args
 
 
