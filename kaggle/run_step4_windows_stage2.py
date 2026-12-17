@@ -195,23 +195,25 @@ def main() -> None:
         check=True,
     )
 
-    repo = "/tmp/AVCS-v1"
+    repo = "/tmp/AVC"
+    git_repo = os.environ.get("AVCS_GIT_REPO", "https://github.com/nandkishorrathodk-art/AVC.git")
+    git_branch = os.environ.get("AVCS_GIT_BRANCH", "option-a-p0-fixes")
     if not os.path.exists(repo):
         subprocess.run(
             [
                 "git",
                 "clone",
                 "-b",
-                "forge-bounded-agency",
-                "https://github.com/nandkishorrathodk-art/AVCS-v1.git",
+                git_branch,
+                git_repo,
                 repo,
             ],
             check=True,
         )
     os.chdir(repo)
-    subprocess.run(["git", "fetch", "origin", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "checkout", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "pull", "origin", "forge-bounded-agency"], check=True)
+    subprocess.run(["git", "fetch", "origin", git_branch], check=True)
+    subprocess.run(["git", "checkout", git_branch], check=True)
+    subprocess.run(["git", "pull", "origin", git_branch], check=True)
     subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
 
     ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"
@@ -278,6 +280,10 @@ def main() -> None:
         "2",
         "--log-interval",
         "20",
+        "--subgoal-dropout",
+        os.environ.get("AVCS_STEP4_SUBGOAL_DROPOUT", "0.5"),
+        "--windows-class-max-weight",
+        os.environ.get("AVCS_STEP4_CLASS_MAX_WEIGHT", "12.0"),
         "--no-early-abort",
         "--save-dir",
         save_dir,
