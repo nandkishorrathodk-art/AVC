@@ -30,6 +30,8 @@ def test_checkpoint_model_kwargs_recreates_stage2_topology() -> None:
     assert kwargs == {
         "lora_layers": 8,
         "lora_r": 16,
+        "lora_alpha": 32.0,
+        "lora_dropout": 0.05,
         "train_pointer_head": True,
         "enable_rolling_kv": True,
         "enable_flow_drag": True,

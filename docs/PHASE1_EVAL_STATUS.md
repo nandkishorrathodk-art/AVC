@@ -200,3 +200,20 @@ pointer restored, token pruning disabled, `max_pixels=1003520`, Tesla T4 FP16,
 - **Stage-2 held-out Windows Gate 3 task (`overfit_check.py`, Task 5):**
   - Failed closed as designed (`RuntimeError: Fail-closed Gate 3: No valid LeRobot v3 episodes found`) on the 7 archived held-out Windows episodes (`demo_17, 18, 22, 38, 56, 57, 59`). Under the hardened `<5.0 ms` Golden sync rule in `docs/PHASE2_DATA_QUALITY.md`, 0/40 archived episodes in `avcs-windows-clean-demos` pass `<5 ms` P95 sync (the 7 validation episodes measure `9.99–19.70 ms` P95 sync, passing `<=25 ms` operational freshness only). Gate 3 held-out re-certification requires Golden `<5 ms` Windows validation episodes (e.g. captured via `avcs.data.native_recorder` with WGC sync `<5 ms`).
 - **Auxiliary Task 1 & 2 diagnostics (v19):** LeRobot v3 synthetic 1080p loader measured `30.98` decoded frames/s (`clears_120fps_target: false`); lightweight `PureRGBVLAPolicy` profiler (`1080x1920`, rolling history `16`, not 3B VLA) measured warm P50 `34.796 ms`, P95 `36.563 ms`, `0.0 MB` CUDA growth after step 16, and TRT parity max diff `0.0` (`live_trt_ready: false`).
+
+## Option A Base GUI-Actor-3B Cloud GPU Gate A1 (2026-12-17)
+
+To verify whether untouched `microsoft/GUI-Actor-3B-Qwen2.5-VL` preserves
+grounding while meeting `<350 ms` on private/cloud NVIDIA hardware before any
+additional fine-tuning or 500-episode recording:
+
+- **Kaggle Tesla T4 baseline (`100` Showdown-Clicks Dev samples, FP16, SDPA):**
+  Untouched `GUI-Actor-3B` scored **`61.0%` strict / `72.0% @15px`** at
+  `501,760 px` (`799 ms` P50) and **`73.0%` strict / `80.0% @15px`** at
+  `1,003,520 px` (`1,673 ms` P50), confirming that the Step-4 Stage-2 `19.75%` /
+  `24%` collapse came from fine-tuning drift rather than base pointer weights.
+- **AIC Cloud RTX 4090 Full `557`-Sample Confirmatory Sweep (`option-a-p0-fixes` @ `ce03de5`, eager `BF16`, SDPA fallback, `runs/rtx4090_557.json`, `benchmark_cloud_gpu_option_a.py --preset l4-gate-a1 --no-compile --eval-limit -1`):**
+  - `501,760 px` (`~640` tokens): **`54.94%` strict** (`95% CI [50.79%, 59.02%]`), **`65.71% @15px`**, warm **`P50 154.68 ms` / `P95 155.16 ms`**, WS `/ws/act` `P95 164.48 ms` (`7,549.89 MB` VRAM).
+  - `752,640 px` (`~960` tokens): **`60.50%` strict** (`95% CI [56.38%, 64.48%]`), **`68.40% @15px`**, warm **`P50 239.06 ms` / `P95 239.50 ms`**, WS `/ws/act` `P95 246.54 ms` (`7,618.11 MB` VRAM).
+  - `1,003,520 px` (`~1,280` tokens): **`63.55%` strict** (`95% CI [59.48%, 67.45%]`), **`71.63% @15px`**, warm **`P50 337.20 ms` / `P95 337.55 ms`**, WS `/ws/act` `P95 342.15 ms` (`7,683.81 MB` VRAM).
+- **Gate status:** All 3 pixel budgets pass the `<350 ms P95` latency bar (`any_latency_pass: true`, including WebSocket transport at `342.15 ms P95`), establishing that `3B` Pure-RGB serving meets real-time latency on a single RTX 4090 even without `flash-attn`, `torch.compile`, or FP8. Zero-shot untouched `GUI-Actor-3B` reaches `63.55%` (`1.45%` below the `65.0%` Gate 1 strict bar on `showdown-clicks-dev`), so `any_full_option_a_pass` is `false` and Gate 1 remains open until multi-step fine-tuning/OS evaluation meets accuracy floors without losing latency.

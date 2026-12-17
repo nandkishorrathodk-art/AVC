@@ -50,11 +50,18 @@ HID_VK_TO_KEY: Dict[int, str] = {
     13: "enter",
     27: "esc",
     32: "space",
+    33: "page_up",
+    34: "page_down",
+    35: "end",
+    36: "home",
     37: "left",
     38: "up",
     39: "right",
     40: "down",
+    45: "insert",
     46: "delete",
+    91: "win",
+    92: "win",
     **{code: chr(code).lower() for code in range(48, 58)},
     **{code: chr(code).lower() for code in range(65, 91)},
     **{111 + i: f"f{i}" for i in range(1, 13)},
@@ -91,11 +98,18 @@ class FastVLAInferenceEngine:
         ov_device: str = "CPU",
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
         collect_stage_timings: bool = False,
+        backbone_dtype: Optional[str] = None,
+        compile_backbone: bool = False,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
         self.precision = precision.lower()
+        resolved_backbone_dtype = (backbone_dtype or "").strip().lower()
+        if not resolved_backbone_dtype:
+            resolved_backbone_dtype = "bf16" if self.precision == "bf16" else "auto"
+        self.backbone_dtype = resolved_backbone_dtype
+        self.compile_backbone = bool(compile_backbone)
         self.enable_token_pruning = enable_token_pruning
         self.target_token_budget = target_token_budget
         self.enable_rolling_kv = enable_rolling_kv
@@ -207,12 +221,83 @@ class FastVLAInferenceEngine:
             if self.memory is not None:
                 self.memory = self.memory.half()
 
+        if self.compile_backbone:
+            self.compile_model_backbone()
+
         logger.info(
             f"FastVLAInferenceEngine initialized on {self.device} (backend={self.model_backend}, "
-            f"precision={self.precision}, coord_strategy={self.coord_strategy}, max_pixels={self.max_pixels}, "
-            f"token_pruning={self.enable_token_pruning}, rolling_kv={self.enable_rolling_kv}, "
-            f"cuda_graphs={self.enable_cuda_graphs}, ckpt_loaded={self.checkpoint_loaded})"
+            f"precision={self.precision}, backbone_dtype={self.backbone_dtype}, coord_strategy={self.coord_strategy}, "
+            f"max_pixels={self.max_pixels}, token_pruning={self.enable_token_pruning}, "
+            f"rolling_kv={self.enable_rolling_kv}, cuda_graphs={self.enable_cuda_graphs}, "
+            f"compiled={getattr(self, '_backbone_compiled', False)}, ckpt_loaded={self.checkpoint_loaded})"
         )
+
+    def compile_model_backbone(self, mode: str = "reduce-overhead") -> bool:
+        """Optionally compile the underlying PyTorch backbone with torch.compile on CUDA."""
+        self._backbone_compiled = False
+        self._compile_restore_info = None
+        self._compile_fallback_note = ""
+        if self.device.type != "cuda" or not hasattr(torch, "compile"):
+            return False
+        backbone = getattr(self.model, "backbone", None)
+        target = getattr(backbone, "model", None) or backbone or self.model
+        if not isinstance(target, nn.Module):
+            return False
+        try:
+            compiled = torch.compile(target, mode=mode, dynamic=True)
+            if backbone is not None and hasattr(backbone, "model"):
+                self._compile_restore_info = (backbone, "model", target)
+                backbone.model = compiled
+            elif backbone is not None:
+                self._compile_restore_info = (self.model, "backbone", target)
+                self.model.backbone = compiled
+            else:
+                self._compile_restore_info = (self, "model", target)
+                self.model = compiled
+            self._backbone_compiled = True
+            logger.info("Compiled VLA backbone with torch.compile(mode=%s, dynamic=True).", mode)
+            return True
+        except Exception as exc:
+            self._compile_restore_info = None
+            logger.warning("torch.compile unavailable or failed (%s); continuing eager.", exc)
+            return False
+
+    @staticmethod
+    def _is_torch_compile_runtime_error(exc: BaseException) -> bool:
+        mod = getattr(type(exc), "__module__", "") or ""
+        name = type(exc).__name__
+        msg = str(exc)
+        if mod.startswith(("torch._dynamo", "torch._inductor")):
+            return True
+        if name in {"InternalTorchDynamoError", "BackendCompilerFailed", "TorchRuntimeError", "Unsupported"}:
+            return True
+        return "is_compiling" in msg or "torch._dynamo" in msg
+
+    def _restore_eager_backbone_on_compile_error(self, exc: BaseException) -> bool:
+        if not getattr(self, "_backbone_compiled", False):
+            return False
+        if not self._is_torch_compile_runtime_error(exc):
+            return False
+        info = getattr(self, "_compile_restore_info", None)
+        if not info:
+            return False
+        holder, attr_name, orig_target = info
+        setattr(holder, attr_name, orig_target)
+        self._backbone_compiled = False
+        self._compile_restore_info = None
+        self._compile_fallback_note = f"torch.compile_runtime_fallback:{type(exc).__name__}"
+        try:
+            dynamo = getattr(torch, "_dynamo", None)
+            if dynamo is not None and hasattr(dynamo, "reset"):
+                dynamo.reset()
+        except Exception:
+            pass
+        logger.warning(
+            "torch.compile failed at first forward (%s: %s); unwrapped back to eager mode.",
+            type(exc).__name__,
+            exc,
+        )
+        return True
 
     @classmethod
     def from_checkpoint(
@@ -237,6 +322,8 @@ class FastVLAInferenceEngine:
         ov_device: str = "CPU",
         type_text_burst_decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
         collect_stage_timings: bool = False,
+        backbone_dtype: Optional[str] = None,
+        compile_backbone: bool = False,
     ) -> "FastVLAInferenceEngine":
         """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
@@ -259,6 +346,8 @@ class FastVLAInferenceEngine:
             ov_device=ov_device,
             type_text_burst_decoder=type_text_burst_decoder,
             collect_stage_timings=collect_stage_timings,
+            backbone_dtype=backbone_dtype,
+            compile_backbone=compile_backbone,
         )
 
     def _build_default_model(
@@ -355,6 +444,13 @@ class FastVLAInferenceEngine:
                 collect_stage_timings=collect_stage_timings,
             )
             if cleaned_state is not None:
+                lora_keys = [k for k in cleaned_state.keys() if ".lora_" in k or k.endswith(".base_layer.weight")]
+                if lora_keys:
+                    logger.warning(
+                        "[Single-Pass VLA] OpenVINO backend ignoring %d unmerged LoRA checkpoint tensor(s); "
+                        "merge LoRA weights into the exported OpenVINO IR first for parity.",
+                        len(lora_keys),
+                    )
                 incompatible = model.load_state_dict(cleaned_state, strict=False)
                 offset_keys = {
                     key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
@@ -392,7 +488,7 @@ class FastVLAInferenceEngine:
 
             model = MSGUIActorSinglePassVLA(
                 max_pixels=int(max_pixels),
-                backbone_dtype="auto",
+                backbone_dtype=self.backbone_dtype,
                 query_dim=qdim,
                 backbone_hidden_dim=hdim,
                 train_pointer_head=True,
@@ -648,7 +744,12 @@ class FastVLAInferenceEngine:
                 sp_kwargs["prev_actions"] = torch.tensor([prev_act_idx], dtype=torch.long, device=self.device)
                 sp_kwargs["cursor_pre_xy"] = torch.tensor([prev_xy], dtype=torch.float32, device=self.device)
             with torch.no_grad():
-                out = self.model([pil_img], queries=[instruction], **sp_kwargs)
+                try:
+                    out = self.model([pil_img], queries=[instruction], **sp_kwargs)
+                except Exception as exc:
+                    if not self._restore_eager_backbone_on_compile_error(exc):
+                        raise
+                    out = self.model([pil_img], queries=[instruction], **sp_kwargs)
         else:
             # 1. Preprocess & Turbo JPEG decode
             tensor, (in_w, in_h) = self.preprocess_image(image)
@@ -722,7 +823,7 @@ class FastVLAInferenceEngine:
         else:
             act_name = "left_click"
 
-        peak_probability = 1.0
+        peak_probability = 0.0
         raw_peak_probability: Optional[float] = None
         sharpened_peak_probability: Optional[float] = None
         cluster_3x3_probability: Optional[float] = None
@@ -783,11 +884,23 @@ class FastVLAInferenceEngine:
             target_coords = subpixel_coords
         elif self.coord_strategy == "sharpened" and sharpened_coords is not None:
             target_coords = sharpened_coords
+        elif self.coord_strategy == "soft" and soft_coords is not None:
+            target_coords = soft_coords
         else:
             target_coords = sharpened_coords if sharpened_coords is not None else (subpixel_coords if subpixel_coords is not None else soft_coords)
 
         # Fail-closed capability kernel safety check on point actions
-        point_ops = {"left_click", "right_click", "double_click", "drag", "drag_start"}
+        point_ops = {
+            "left_click",
+            "right_click",
+            "double_click",
+            "triple_click",
+            "middle_click",
+            "mouse_move",
+            "drag",
+            "drag_start",
+            "left_click_drag",
+        }
         authorized = math.isfinite(peak_probability) and (
             (act_name not in point_ops) or (peak_probability >= self.min_peak_probability)
         )
@@ -797,16 +910,23 @@ class FastVLAInferenceEngine:
         eff_w = int(canvas_w) if canvas_w is not None else (int(in_w) if is_singlepass else 1280)
         eff_h = int(canvas_h) if canvas_h is not None else (int(in_h) if is_singlepass else 800)
 
-        # Coordinates normalized [0, 1] mapped to canvas pixels; never fabricate a center click when missing (C-022)
+        # Coordinates normalized [0, 1] mapped to canvas pixels; never fabricate a center click when missing or non-finite (C-022)
         if target_coords is not None:
             norm_xy = target_coords[0].detach().cpu().float().numpy().tolist()
-            nx = float(np.clip(norm_xy[0], 0.0, 1.0)) if math.isfinite(norm_xy[0]) else 0.5
-            ny = float(np.clip(norm_xy[1], 0.0, 1.0)) if math.isfinite(norm_xy[1]) else 0.5
-            pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
-            pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
-            coord: Optional[List[int]] = [pixel_x, pixel_y]
+            if len(norm_xy) >= 2 and math.isfinite(norm_xy[0]) and math.isfinite(norm_xy[1]):
+                nx = float(np.clip(norm_xy[0], 0.0, 1.0))
+                ny = float(np.clip(norm_xy[1], 0.0, 1.0))
+                pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
+                pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
+                coord: Optional[List[int]] = [pixel_x, pixel_y]
+            else:
+                nx, ny = 0.0, 0.0
+                coord = None
+                if act_name in point_ops:
+                    act_name = "wait"
+                    authorized = False
         else:
-            nx, ny = 0.5, 0.5
+            nx, ny = 0.0, 0.0
             coord = None
             if act_name in point_ops:
                 act_name = "wait"
@@ -824,13 +944,22 @@ class FastVLAInferenceEngine:
                     scroll_delta_val = [sx_d, sy_d]
 
         raw_drag = out.get("drag_trajectory") if isinstance(out, dict) else getattr(out, "drag_trajectory", None)
+        start_coordinate_val: Optional[List[int]] = None
         end_coordinate_val: Optional[List[int]] = None
         if self.flow_drag_trained and act_name in ("drag", "drag_start", "left_click_drag") and torch.is_tensor(raw_drag) and raw_drag.dim() >= 2 and raw_drag.shape[-1] == 2:
-            end_pt = raw_drag.reshape(-1, 2)[-1].detach().cpu().float().tolist()
+            flat_drag = raw_drag.reshape(-1, 2)
+            start_pt = flat_drag[0].detach().cpu().float().tolist()
+            end_pt = flat_drag[-1].detach().cpu().float().tolist()
+            if all(math.isfinite(v) for v in start_pt):
+                sx = min(int(round(max(0.0, min(1.0, start_pt[0])) * eff_w)), max(0, eff_w - 1))
+                sy = min(int(round(max(0.0, min(1.0, start_pt[1])) * eff_h)), max(0, eff_h - 1))
+                start_coordinate_val = [sx, sy]
             if all(math.isfinite(v) for v in end_pt):
                 ex = min(int(round(max(0.0, min(1.0, end_pt[0])) * eff_w)), max(0, eff_w - 1))
                 ey = min(int(round(max(0.0, min(1.0, end_pt[1])) * eff_h)), max(0, eff_h - 1))
                 end_coordinate_val = [ex, ey]
+        if act_name in ("drag", "drag_start", "left_click_drag") and start_coordinate_val is None and coord is not None:
+            start_coordinate_val = list(coord)
 
         keys_val: Optional[List[str]] = None
         if self.key_payload_trained and act_name == "hotkey":
@@ -844,7 +973,7 @@ class FastVLAInferenceEngine:
                 combo.append(key_name)
                 keys_val = combo
 
-        if self.enable_rolling_kv and session_id:
+        if self.enable_rolling_kv and session_id and authorized and (coord is not None or act_name not in point_ops):
             act_idx_cur = ACTION_VOCAB_10.index(act_name) if act_name in ACTION_VOCAB_10 else len(ACTION_VOCAB_10)
             with self._memory_lock:
                 self._session_cursors[session_id] = (act_idx_cur, (nx, ny))
@@ -866,6 +995,7 @@ class FastVLAInferenceEngine:
         res = {
             "action": act_name,
             "coordinate": coord,
+            "start_coordinate": start_coordinate_val,
             "end_coordinate": end_coordinate_val,
             "keys": keys_val,
             "normalized_xy": [round(nx, 6), round(ny, 6)],

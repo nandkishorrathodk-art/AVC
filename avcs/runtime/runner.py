@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from avcs.protocol.actions import Action, ActionKind
 from avcs.runtime.agent import AceAgent
@@ -1444,6 +1444,7 @@ class AceRunner:
                     ActionKind.TRIPLE_CLICK,
                     ActionKind.KEY,
                     ActionKind.TYPE,
+                    ActionKind.TYPE_TEXT,
                     ActionKind.LEFT_CLICK_DRAG,
                 ):
                     repetition_count = session.get_repetition_count(new_action=action)
@@ -1477,6 +1478,7 @@ class AceRunner:
                         ActionKind.DOUBLE_CLICK,
                         ActionKind.TRIPLE_CLICK,
                         ActionKind.TYPE,
+                        ActionKind.TYPE_TEXT,
                     ) and action.coordinate:
                         orig_x, orig_y = action.coordinate
                         jitter_offsets = [
@@ -1596,7 +1598,7 @@ class AceRunner:
                 logger.info(f"Planned Action: {action.kind.value} {act_detail} | Reason: {action.reason} | Latency: {plan_latency_ms:.1f}ms")
 
                 # Track TYPE actions performed under active sub-goal
-                if action.kind == ActionKind.TYPE:
+                if action.kind in (ActionKind.TYPE, ActionKind.TYPE_TEXT):
                     subgoal_typed_actions[subgoal_idx] = True
 
                 # Check Premature STOP sub-goal completion contract
@@ -1625,7 +1627,7 @@ class AceRunner:
                         continue
 
                 # Focus verification before TYPE action
-                if action.kind == ActionKind.TYPE and action.coordinate:
+                if action.kind in (ActionKind.TYPE, ActionKind.TYPE_TEXT) and action.coordinate:
                     logger.info(
                         f"Focus verification before TYPE: Target coordinate {action.coordinate} verified with 100ms dwell."
                     )

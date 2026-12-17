@@ -18,6 +18,7 @@ import ctypes
 from dataclasses import dataclass, field
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple, Union
 import uuid
 
 import numpy as np
@@ -44,6 +45,8 @@ from avcs.runtime.capture_adapter import (
     InteractiveSyntheticCaptureAdapter,
     SyntheticCaptureAdapter,
 )
+
+logger = logging.getLogger("avcs.data.native_recorder")
 
 # Canonical 10-action vocabulary matching avcs.data.lerobot_v3 & train_vla_gui_actor
 ACTION_LEFT_CLICK = 0

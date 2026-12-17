@@ -363,7 +363,7 @@ class CapabilityKernel:
                 margin=peak - self.min_peak_probability,
             )
 
-        if clean_op == "drag":
+        if clean_op in ("drag", "left_click_drag", "drag_start"):
             # A drag has *two* ends. The source is grounded above; the destination
             # must also be a real, above-floor target, or the hand would drop the
             # item at a guessed point. Both ends are checked in the same decision

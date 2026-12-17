@@ -296,14 +296,32 @@ def _apply_transformers_compat_shims(Qwen2_5_VLForConditionalGenerationWithPoint
     """Patches transformers v4/v5 attribute & conversion differences for GUI-Actor."""
     if not hasattr(Qwen2_5_VLForConditionalGenerationWithPointer, "visual"):
         def _get_visual(self):
-            if hasattr(self, "model") and hasattr(self.model, "visual"):
-                return self.model.visual
-            return getattr(self, "_visual", None)
+            mods = self.__dict__.get("_modules", {})
+            if "visual" in mods:
+                return mods["visual"]
+            model_mod = mods.get("model") or self.__dict__.get("model")
+            if model_mod is not None and hasattr(model_mod, "visual"):
+                return model_mod.visual
+            return self.__dict__.get("_visual")
 
         def _set_visual(self, val):
-            self._visual = val
+            mods = self.__dict__.get("_modules", {})
+            model_mod = mods.get("model") or self.__dict__.get("model")
+            if model_mod is not None and hasattr(model_mod, "visual"):
+                self.__dict__["_visual"] = val
+            elif isinstance(val, nn.Module):
+                nn.Module.__setattr__(self, "visual", val)
+            else:
+                self.__dict__["_visual"] = val
 
-        Qwen2_5_VLForConditionalGenerationWithPointer.visual = property(_get_visual, _set_visual)
+        def _del_visual(self):
+            mods = self.__dict__.get("_modules", {})
+            if "visual" in mods:
+                nn.Module.__delattr__(self, "visual")
+            else:
+                self.__dict__.pop("_visual", None)
+
+        Qwen2_5_VLForConditionalGenerationWithPointer.visual = property(_get_visual, _set_visual, _del_visual)
 
     Qwen2_5_VLForConditionalGenerationWithPointer.is_custom_code = classmethod(lambda cls: False)
 
@@ -313,12 +331,27 @@ def _apply_transformers_compat_shims(Qwen2_5_VLForConditionalGenerationWithPoint
         except ImportError:
             from transformers import Qwen2_5_VLModel
 
-        if not hasattr(Qwen2_5_VLModel, "embed_tokens"):
-            Qwen2_5_VLModel.embed_tokens = property(lambda self: getattr(self, "language_model", self).embed_tokens)
-        if not hasattr(Qwen2_5_VLModel, "layers"):
-            Qwen2_5_VLModel.layers = property(lambda self: getattr(self, "language_model", self).layers)
-        if not hasattr(Qwen2_5_VLModel, "norm"):
-            Qwen2_5_VLModel.norm = property(lambda self: getattr(self, "language_model", self).norm)
+        def _make_lm_forwarder(attr_name: str):
+            def _getter(self):
+                mods = self.__dict__.get("_modules", {})
+                if attr_name in mods:
+                    return mods[attr_name]
+                lm = mods.get("language_model")
+                if lm is not None:
+                    return getattr(lm, attr_name)
+                raise AttributeError(f"'{type(self).__name__}' object has no attribute '{attr_name}'")
+
+            def _setter(self, val):
+                nn.Module.__setattr__(self, attr_name, val)
+
+            def _deleter(self):
+                nn.Module.__delattr__(self, attr_name)
+
+            return property(_getter, _setter, _deleter)
+
+        for _attr in ("embed_tokens", "layers", "norm"):
+            if not hasattr(Qwen2_5_VLModel, _attr):
+                setattr(Qwen2_5_VLModel, _attr, _make_lm_forwarder(_attr))
     except Exception:
         pass
 
@@ -679,6 +712,18 @@ def prepare_qwen25vl_inputs(
                 ip.min_pixels = min_px
             if hasattr(ip, "max_pixels"):
                 ip.max_pixels = int(max_pixels)
+            if isinstance(getattr(ip, "size", None), dict):
+                ip.size["shortest_edge"] = min_px
+                ip.size["longest_edge"] = int(max_pixels)
+    else:
+        # Explicitly restore high uncapped budget so earlier capped calls do not leak.
+        uncapped_max = 16384 * 28 * 28
+        ip = getattr(processor, "image_processor", None)
+        if ip is not None:
+            if hasattr(ip, "max_pixels"):
+                ip.max_pixels = uncapped_max
+            if isinstance(getattr(ip, "size", None), dict):
+                ip.size["longest_edge"] = uncapped_max
 
     texts: List[str] = []
     image_inputs_all: List[Any] = []
@@ -728,6 +773,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         backbone_hidden_dim: int = 2048,
         lora_layers: int = 0,
         lora_r: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.05,
         train_pointer_head: bool = True,
         enable_rolling_kv: bool = False,
         enable_flow_drag: bool = False,
@@ -830,6 +877,10 @@ class MSGUIActorSinglePassVLA(nn.Module):
         )
         self.subpixel_offset_head = PatchLocalOffsetHead(self.backbone_hidden_dim)
         self.subpixel_offset_weights_loaded = False
+        if not bool(train_pointer_head):
+            for p in self.subpixel_offset_head.parameters():
+                p.requires_grad = False
+            self.subpixel_offset_head.eval()
         self.rolling_memory: Optional[RollingKVMemory] = None
         self.prev_action_embed: Optional[nn.Embedding] = None
         self.cursor_proj: Optional[nn.Linear] = None
@@ -867,7 +918,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
         )
 
         if int(lora_layers) > 0 and not dry_run:
-            self.enable_lora(lora_layers=int(lora_layers), r=int(lora_r))
+            self.enable_lora(
+                lora_layers=int(lora_layers),
+                r=int(lora_r),
+                lora_alpha=float(lora_alpha),
+                lora_dropout=float(lora_dropout),
+            )
 
     def _sync_token_pruner_state(self) -> None:
         """Synchronize fail-closed pruner gates with model flags and loaded weights."""
@@ -1007,8 +1063,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         batch_size: int,
         device: torch.device,
         max_recent_steps: int = 4,
+        current_query: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
-        """Projects last-N RollingKVMemory step summaries into pointer query space.
+        """Projects last-N RollingKVMemory step summaries (conditioned on current frame/prompt) into pointer query space.
 
         Returns None when memory_state is None or empty (step=0 / single-frame),
         preserving 73.00% Showdown parity bit-for-bit before and after training.
@@ -1037,6 +1094,16 @@ class MSGUIActorSinglePassVLA(nn.Module):
             normed.append(t)
 
         history_vec = torch.stack(normed, dim=0).mean(dim=0)
+        q_proj = getattr(self, "query_proj", None)
+        if current_query is not None and q_proj is not None:
+            cur_t = current_query.to(device=device, dtype=torch.float32)
+            if cur_t.dim() == 1:
+                cur_t = cur_t.unsqueeze(0)
+            if cur_t.shape[0] == 1 and batch_size > 1:
+                cur_t = cur_t.expand(batch_size, -1)
+            elif cur_t.shape[0] != batch_size:
+                cur_t = cur_t[:1].expand(batch_size, -1)
+            history_vec = history_vec + torch.tanh(q_proj(cur_t))
         return trh(history_vec)
 
     def _decode_temporal_and_actions(
@@ -1167,9 +1234,11 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 statuses[index] = "invalid_context"
                 continue
             pointer_state = pointer_states[index].detach().float()
-            if pointer_state.device.type != "cpu" or not bool(torch.isfinite(pointer_state).all()):
+            if pointer_state.device.type not in ("cpu", "cuda") or not bool(torch.isfinite(pointer_state).all()):
                 statuses[index] = "invalid_context"
                 continue
+            if pointer_state.device.type != "cpu":
+                pointer_state = pointer_state.cpu()
             instruction = queries[index] if index < len(queries) else ""
             if not isinstance(instruction, str) or not instruction.strip():
                 statuses[index] = "invalid_instruction"
@@ -1210,8 +1279,8 @@ class MSGUIActorSinglePassVLA(nn.Module):
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("type_text requires a non-empty instruction")
         model_device = next(self.backbone.parameters()).device
-        if model_device.type != "cpu":
-            raise RuntimeError("type_text burst generation is CPU-only")
+        if model_device.type not in ("cpu", "cuda"):
+            raise RuntimeError("type_text burst generation requires CPU or CUDA device")
         prompt = (
             "Copy the exact quoted literal after TEXT. Output only that literal, "
             "with no quotes or explanation.\nTEXT: "
@@ -1304,7 +1373,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
         while len(q_vecs) < b:
             q_vecs.append(self.dry_q_emb(torch.tensor([1], device=device)).squeeze(0))
         raw_pointer_hidden = torch.stack(q_vecs, dim=0)
-        temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
+        temporal_delta = self._compute_temporal_pointer_residual(
+            memory_state, b, device, current_query=raw_pointer_hidden
+        )
         pointer_hidden = (
             raw_pointer_hidden + temporal_delta.to(dtype=raw_pointer_hidden.dtype)
             if temporal_delta is not None
@@ -1579,16 +1650,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
         coords_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
 
-        fp32_ctx = torch.amp.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
-        with fp32_ctx:
-            temporal_delta = self._compute_temporal_pointer_residual(memory_state, b, device)
-
+        raw_ptr_batch: List[torch.Tensor] = []
+        vis_emb_batch: List[torch.Tensor] = []
         for i in range(b):
             vis_idx = torch.nonzero(input_ids[i] == img_tok_id, as_tuple=False).squeeze(-1)
             ptr_idx = torch.nonzero(input_ids[i] == ptr_pad_id, as_tuple=False).squeeze(-1)
             if ptr_idx.numel() == 0:
                 ptr_idx = torch.tensor([input_ids.shape[1] - 1], device=device)
-
             vis_emb_i = inputs_embeds[i][vis_idx].float()
             raw_ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
             if not torch.isfinite(vis_emb_i).all():
@@ -1597,6 +1665,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
             if not torch.isfinite(raw_ptr_hid_i).all():
                 overflow = True
                 raw_ptr_hid_i = torch.nan_to_num(raw_ptr_hid_i, nan=0.0, posinf=64.0, neginf=-64.0)
+            vis_emb_batch.append(vis_emb_i)
+            raw_ptr_batch.append(raw_ptr_hid_i)
+
+        fp32_ctx = torch.amp.autocast(device_type=device.type, enabled=False) if device.type in ("cuda", "cpu") else nullcontext()
+        with fp32_ctx:
+            cur_query_stack = torch.cat(raw_ptr_batch, dim=0) if raw_ptr_batch else None
+            temporal_delta = self._compute_temporal_pointer_residual(
+                memory_state, b, device, current_query=cur_query_stack
+            )
+
+        for i in range(b):
+            vis_emb_i = vis_emb_batch[i]
+            raw_ptr_hid_i = raw_ptr_batch[i]
             # Route raw backbone state to action/rolling-KV heads; apply temporal_delta
             # strictly to the spatial pointer query so Action CE never corrupts pointer attention.
             ptr_vecs.append(raw_ptr_hid_i.squeeze(0))

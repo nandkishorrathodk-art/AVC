@@ -49,6 +49,78 @@ def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
     return discover_verified_demo_dirs(input_root=input_root)
 
 
+def prepare_teacher_demo_dirs(
+    output_root: str,
+    *,
+    num_episodes: int = 36,
+    seed: int = 7,
+    backend: str = "desktop_sandbox",
+) -> list[str]:
+    """Generate `<5 ms` QA-verified teacher-sandbox-rollouts as per-episode shard dirs."""
+    repo_candidate = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if os.path.isdir(os.path.join(repo_candidate, "avcs")) and repo_candidate not in sys.path:
+        sys.path.insert(0, repo_candidate)
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+    from avcs.data.lerobot_v3 import QADoctor, save_lerobot_v3_shards
+    from avcs.data.provenance import DataProvenanceGate, ProvenanceError
+    from avcs.data.teacher_factory import (
+        TEACHER_DATASET_ID,
+        _WORKFLOW_TEMPLATES,
+        generate_desktop_sandbox_episode,
+        generate_playwright_episodes,
+        playwright_available,
+    )
+
+    gate = DataProvenanceGate(manifest_path="configs/DATA_PROVENANCE.yaml")
+    dec = gate.check_source(TEACHER_DATASET_ID)
+    if not dec.allowed_for_training:
+        raise ProvenanceError(f"Teacher dataset blocked by DataProvenanceGate: {dec.reason}")
+
+    mode = (backend or "auto").strip().lower()
+    if mode == "auto":
+        mode = "playwright" if playwright_available() else "desktop_sandbox"
+
+    if mode == "playwright":
+        episodes = generate_playwright_episodes(num_episodes=int(num_episodes), seed=int(seed))
+    elif mode == "desktop_sandbox":
+        episodes = [
+            generate_desktop_sandbox_episode(
+                template=_WORKFLOW_TEMPLATES[idx % len(_WORKFLOW_TEMPLATES)],
+                seed=int(seed) + idx,
+            )
+            for idx in range(int(num_episodes))
+        ]
+    else:
+        raise ValueError(f"Unsupported teacher backend: {backend}")
+
+    os.makedirs(output_root, exist_ok=True)
+    ep_dirs: list[str] = []
+    for idx, ep in enumerate(episodes):
+        if not ep:
+            continue
+        qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=5.0)
+        if not qa["valid"] or not qa.get("sync_within_5ms", False):
+            raise RuntimeError(f"Generated teacher episode failed <5 ms QA sync: {qa}")
+        ep_dir = os.path.join(output_root, f"teacher_ep_{idx:03d}")
+        save_lerobot_v3_shards([ep], ep_dir, video_mp4=False)
+        meta_dir = os.path.join(ep_dir, "meta")
+        os.makedirs(meta_dir, exist_ok=True)
+        with open(os.path.join(meta_dir, "recording_manifest.json"), "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "episode_id": str(ep[0].episode_id),
+                    "dataset_id": TEACHER_DATASET_ID,
+                    "backend": mode,
+                    "provenance_verified": True,
+                },
+                mf,
+                indent=2,
+            )
+        ep_dirs.append(ep_dir)
+    return ep_dirs
+
+
 def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict) -> list[str]:
     """Fail closed unless checkpoint metadata identifies disjoint Windows validation episodes."""
     raw_train_ids = checkpoint_metadata.get("windows_train_episode_ids", [])
@@ -195,23 +267,25 @@ def main() -> None:
         check=True,
     )
 
-    repo = "/tmp/AVCS-v1"
+    repo = "/tmp/AVC"
+    git_repo = os.environ.get("AVCS_GIT_REPO", "https://github.com/nandkishorrathodk-art/AVC.git")
+    git_branch = os.environ.get("AVCS_GIT_BRANCH", "option-a-p0-fixes")
     if not os.path.exists(repo):
         subprocess.run(
             [
                 "git",
                 "clone",
                 "-b",
-                "forge-bounded-agency",
-                "https://github.com/nandkishorrathodk-art/AVCS-v1.git",
+                git_branch,
+                git_repo,
                 repo,
             ],
             check=True,
         )
     os.chdir(repo)
-    subprocess.run(["git", "fetch", "origin", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "checkout", "forge-bounded-agency"], check=True)
-    subprocess.run(["git", "pull", "origin", "forge-bounded-agency"], check=True)
+    subprocess.run(["git", "fetch", "origin", git_branch], check=True)
+    subprocess.run(["git", "checkout", git_branch], check=True)
+    subprocess.run(["git", "pull", "origin", git_branch], check=True)
     subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
 
     ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"
@@ -223,10 +297,32 @@ def main() -> None:
             check=True,
         )
 
-    demo_dirs = find_verified_demo_dirs()
-    if len(demo_dirs) == 0:
-        raise RuntimeError("Fail-closed Step 4 gate: no verified demo_10+ dirs found under /kaggle/input/!")
-    print(f"Verified Windows demos ({len(demo_dirs)} dirs): {demo_dirs}", flush=True)
+    use_teacher_factory = os.environ.get("AVCS_STEP4_USE_TEACHER_FACTORY", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    teacher_episodes = int(os.environ.get("AVCS_STEP4_TEACHER_EPISODES", "36"))
+    teacher_backend = os.environ.get("AVCS_STEP4_TEACHER_BACKEND", "desktop_sandbox")
+    demo_dirs: list[str] = []
+    if not use_teacher_factory:
+        demo_dirs = find_verified_demo_dirs()
+    if use_teacher_factory or len(demo_dirs) == 0:
+        allow_fallback = use_teacher_factory or os.environ.get("AVCS_STEP4_ALLOW_TEACHER_FALLBACK", "1").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        if not allow_fallback:
+            raise RuntimeError("Fail-closed Step 4 gate: no verified demo_10+ dirs found under /kaggle/input/!")
+        teacher_root = os.path.join(repo, "data", "teacher_stage2")
+        demo_dirs = prepare_teacher_demo_dirs(
+            teacher_root,
+            num_episodes=teacher_episodes,
+            backend=teacher_backend,
+        )
+        print(
+            f"Staged {len(demo_dirs)} QA-verified (<5ms) teacher-sandbox-rollouts episodes in {teacher_root}",
+            flush=True,
+        )
+    else:
+        print(f"Verified Windows demos ({len(demo_dirs)} dirs): {demo_dirs}", flush=True)
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -278,12 +374,21 @@ def main() -> None:
         "2",
         "--log-interval",
         "20",
+        "--subgoal-dropout",
+        os.environ.get("AVCS_STEP4_SUBGOAL_DROPOUT", "0.5"),
+        "--windows-class-max-weight",
+        os.environ.get("AVCS_STEP4_CLASS_MAX_WEIGHT", "12.0"),
         "--no-early-abort",
         "--save-dir",
         save_dir,
     ]
     train_cmd.extend(training_options)
     train_cmd.extend(data_options)
+    if os.environ.get("AVCS_STEP4_DOWNLOAD_HF_MODEL", "1").strip().lower() in {"1", "true", "yes", "on"}:
+        from huggingface_hub import snapshot_download
+
+        print("[HF] Staging microsoft/GUI-Actor-3B-Qwen2.5-VL into local HF cache...", flush=True)
+        snapshot_download("microsoft/GUI-Actor-3B-Qwen2.5-VL")
     print("\nStep 4-Train: Sequential Stage 2 LoRA + pointer training (Token Pruning OFF)...", flush=True)
     rc = run_live(train_cmd, "/kaggle/working/step4_train.log", env)
     if rc != 0:

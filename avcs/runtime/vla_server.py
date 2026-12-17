@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+from contextlib import asynccontextmanager
+import hmac
 import io
 import json
 import logging
@@ -35,9 +37,10 @@ from avcs.runtime.turbo_jpeg import (
     decode_turbo_jpeg_to_numpy,
     encode_turbo_jpeg,
 )
-from benchmarks.eval_qwen_showdown import parse_prediction, smart_resize
 
 logger = logging.getLogger("avcs.runtime.vla_server")
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Assistant prefill prefix enforcing instant coordinate emission without markdown or prose
 ASSISTANT_PREFILL = '{"action": "left_click", "coordinate": ['
@@ -67,10 +70,18 @@ def get_assistant_prefill(instruction: str = "") -> Tuple[str, str]:
     return act, f'{{"action": "{act}", "coordinate": ['
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Initializes configured VLA backend cleanly on server startup."""
+    _run_startup_initialization()
+    yield
+
+
 app = FastAPI(
     title="AVCS Low-Latency Production VLA Inference Engine",
     description="Sub-350ms real-time execution engine with zero-copy binary WebSocket streaming and TensorRT-LLM acceleration.",
     version="2.0.0",
+    lifespan=_lifespan,
 )
 
 # Global model state & backend configuration
@@ -80,6 +91,7 @@ _cuda_graph_runner: Any = None
 _fast_engine: Any = None
 _device: str = "cpu"
 _custom_inference_handler: Optional[Callable[..., Dict[str, Any]]] = None
+_configured_api_key: Optional[str] = None
 
 # Global thread pool for CPU/GPU offloaded inference execution
 _inference_executor: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(
@@ -91,20 +103,26 @@ _inference_executor: concurrent.futures.ThreadPoolExecutor = concurrent.futures.
 class ActRequest(BaseModel):
     instruction: str = Field(..., description="Goal instruction for desktop action")
     image_base64: str = Field(..., description="Base64 encoded JPEG or PNG screen frame")
-    width: int = Field(1280, description="Native canvas width")
-    height: int = Field(800, description="Native canvas height")
+    width: int = Field(1280, gt=0, description="Native canvas width")
+    height: int = Field(800, gt=0, description="Native canvas height")
     seq: Optional[Union[int, str]] = Field(None, description="Client sequence or correlation ID")
+    session_id: Optional[str] = Field(None, description="Optional stateful session ID for RollingKV")
 
 
 class ActResponse(BaseModel):
     action: str = Field("wait", description="Predicted action kind")
     coordinate: Optional[List[int]] = Field(None, description="Predicted (x, y) screen coordinates")
+    start_coordinate: Optional[List[int]] = Field(None, description="Predicted drag start coordinates")
     end_coordinate: Optional[List[int]] = Field(None, description="Predicted drag end coordinates")
+    normalized_xy: Optional[List[float]] = Field(None, description="Normalized [0, 1] pointer coordinates")
     keys: Optional[List[str]] = Field(None, description="Predicted hotkey/key sequence")
     text_payload: Optional[str] = Field(None, description="Predicted text payload for type_text")
     scroll_delta: Optional[List[int]] = Field(None, description="Predicted continuous scroll delta")
     peak_probability: Optional[float] = Field(None, description="Calibrated spatial peak confidence")
     authorized: Optional[bool] = Field(None, description="Whether prediction met confidence floor")
+    coord_strategy: Optional[str] = Field(None, description="Pointer decoding strategy")
+    checkpoint_loaded: Optional[bool] = Field(None, description="Whether custom checkpoint weights were restored")
+    error: Optional[str] = Field(None, description="Optional server execution error detail")
     raw_response: str = Field("", description="Raw model generation or assistant prefill output")
     latency_ms: float = Field(..., description="Server model execution latency in milliseconds")
     decode_ms: float = Field(0.0, description="Image decompression latency in milliseconds")
@@ -130,8 +148,10 @@ def set_cuda_graph_runner(runner: Any) -> None:
 
 def set_fast_engine(engine: Any) -> None:
     """Registers FastVLAInferenceEngine for sub-350ms production inference."""
-    global _fast_engine
+    global _fast_engine, _device
     _fast_engine = engine
+    if engine is not None and getattr(engine, "device", None) is not None:
+        _device = str(engine.device)
 
 
 def get_fast_engine() -> Any:
@@ -140,9 +160,124 @@ def get_fast_engine() -> Any:
     return _fast_engine
 
 
-@app.on_event("startup")
-async def startup_event():
-    """Initializes model on server startup if GPU is present or VLA_AUTO_LOAD is set."""
+def set_api_key(api_key: Optional[str]) -> None:
+    """Configures the expected API key for /act and /ws/act (None reverts to env check)."""
+    global _configured_api_key
+    cleaned = api_key.strip() if isinstance(api_key, str) else None
+    _configured_api_key = cleaned or None
+
+
+def get_api_key() -> Optional[str]:
+    """Returns the active API key from programmatic config or environment."""
+    if _configured_api_key:
+        return _configured_api_key
+    env_key = os.environ.get("AVCS_VLA_API_KEY") or os.environ.get("VLA_SERVER_API_KEY") or ""
+    cleaned = env_key.strip()
+    return cleaned or None
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = (host or "").strip().lower().strip("[]")
+    return normalized in _LOOPBACK_HOSTS
+
+
+def _extract_token_from_headers(headers: Any, query_token: Optional[str] = None) -> Optional[str]:
+    if headers is not None:
+        x_api = headers.get("x-api-key")
+        if isinstance(x_api, str) and x_api.strip():
+            return x_api.strip()
+        auth_hdr = headers.get("authorization")
+        if isinstance(auth_hdr, str):
+            parts = auth_hdr.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+                return parts[1].strip()
+    if isinstance(query_token, str) and query_token.strip():
+        return query_token.strip()
+    return None
+
+
+def _verify_api_key(headers: Any, query_token: Optional[str] = None) -> bool:
+    expected = get_api_key()
+    if expected is None:
+        return True
+    provided = _extract_token_from_headers(headers, query_token=query_token)
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def load_fast_vla_engine(
+    checkpoint_path: Optional[str] = None,
+    *,
+    model_backend: str = "gui_actor_3b",
+    device: Optional[str] = None,
+    precision: str = "auto",
+    backbone_dtype: Optional[str] = None,
+    max_pixels: int = 560 * 896,
+    min_peak_probability: float = 0.75,
+    enable_rolling_kv: bool = True,
+    compile_backbone: bool = False,
+    dry_run: bool = False,
+) -> Any:
+    """Loads single-pass FastVLAInferenceEngine and registers it with the server."""
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    if checkpoint_path:
+        engine = FastVLAInferenceEngine.from_checkpoint(
+            checkpoint_path=checkpoint_path,
+            device=device,
+            precision=precision,
+            backbone_dtype=backbone_dtype,
+            dry_run=dry_run,
+            max_pixels=int(max_pixels),
+            min_peak_probability=float(min_peak_probability),
+            enable_rolling_kv=bool(enable_rolling_kv),
+            model_backend=model_backend,
+            compile_backbone=bool(compile_backbone),
+        )
+    else:
+        engine = FastVLAInferenceEngine(
+            device=device,
+            precision=precision,
+            backbone_dtype=backbone_dtype,
+            dry_run=dry_run,
+            max_pixels=int(max_pixels),
+            min_peak_probability=float(min_peak_probability),
+            enable_rolling_kv=bool(enable_rolling_kv),
+            model_backend=model_backend,
+            compile_backbone=bool(compile_backbone),
+        )
+    set_fast_engine(engine)
+    return engine
+
+
+def _run_startup_initialization() -> None:
+    """Initializes single-pass FastVLA engine when configured, or legacy model on VLA_AUTO_LOAD=1."""
+    ckpt_env = (os.environ.get("AVCS_VLA_CHECKPOINT") or os.environ.get("VLA_CHECKPOINT_PATH") or "").strip()
+    base_model_env = os.environ.get("AVCS_VLA_BASE_MODEL_ONLY", "0") == "1"
+    if (ckpt_env or base_model_env) and _fast_engine is None:
+        max_px = int(os.environ.get("VLA_MAX_PIXELS", str(560 * 896)))
+        backend = os.environ.get("VLA_MODEL_BACKEND", "gui_actor_3b")
+        dtype_env = os.environ.get("VLA_BACKBONE_DTYPE") or None
+        device_env = os.environ.get("VLA_DEVICE") or None
+        min_peak = float(os.environ.get("VLA_MIN_PEAK_PROB", "0.75"))
+        compile_env = os.environ.get("VLA_COMPILE", "0") == "1"
+        logger.info(
+            "[STARTUP] Loading single-pass FastVLAInferenceEngine (%s)...",
+            ckpt_env or "base_model_only",
+        )
+        load_fast_vla_engine(
+            checkpoint_path=ckpt_env or None,
+            model_backend=backend,
+            device=device_env,
+            backbone_dtype=dtype_env,
+            max_pixels=max_px,
+            min_peak_probability=min_peak,
+            compile_backbone=compile_env,
+            dry_run=False,
+        )
+        return
+
     try:
         import torch
         has_cuda = torch.cuda.is_available()
@@ -150,7 +285,7 @@ async def startup_event():
         has_cuda = False
 
     # Do not implicitly start the legacy autoregressive Qwen server on GPU.
-    # The active single-policy VLA is loaded explicitly by the desktop runtime.
+    # The active single-policy VLA is loaded explicitly via AVCS_VLA_CHECKPOINT or load_fast_vla_engine().
     auto_load = os.environ.get("VLA_AUTO_LOAD", "0") == "1"
     if auto_load and has_cuda:
         logger.info("[STARTUP] GPU detected: Loading real Qwen/Qwen2.5-VL-3B-Instruct in pure FP16 (device_map={'': 0})...")
@@ -219,6 +354,7 @@ def run_inference_with_prefill(
     instruction: str,
     canvas_w: int = 1280,
     canvas_h: int = 800,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Executes model inference using Assistant Prefill for zero syntax error and minimal latency."""
     global _custom_inference_handler, _model, _processor, _device, _cuda_graph_runner, _fast_engine
@@ -236,9 +372,19 @@ def run_inference_with_prefill(
     # 2. Fast VLA Production Inference Engine (Sub-350ms path)
     if _fast_engine is not None:
         try:
-            return _fast_engine.act(image, instruction, canvas_w, canvas_h)
+            return _fast_engine.act(image, instruction, canvas_w, canvas_h, session_id=session_id)
         except Exception as exc:
-            logger.warning(f"FastVLA engine execution error ({exc}); falling back.")
+            logger.warning(f"FastVLA engine execution error ({exc}); failing closed to WAIT.")
+            latency_ms = max(0.01, (time.perf_counter() - t0) * 1000.0)
+            return {
+                "action": "wait",
+                "coordinate": None,
+                "authorized": False,
+                "peak_probability": 0.0,
+                "error": str(exc),
+                "raw_response": '{"action": "wait", "coordinate": null}',
+                "latency_ms": round(latency_ms, 2),
+            }
 
     # 2. CUDA Graph / Static Tensor PureRGBVLAPolicy Runner (Sub-40ms Cloud GPU path)
     if _cuda_graph_runner is not None:
@@ -360,6 +506,8 @@ def run_inference_with_prefill(
 
             # Calculate smart_resize space for accurate coordinate mapping
             # Qwen2.5-VL image_grid_thw stores (T, H // 14, W // 14) unmerged patch grid dimensions
+            from benchmarks.eval_qwen_showdown import parse_prediction, smart_resize
+
             resized_h, resized_w = smart_resize(pil_img.height, pil_img.width)
             if "image_grid_thw" in inputs:
                 grid = inputs["image_grid_thw"]
@@ -405,6 +553,7 @@ class AsyncInferencePipeline:
         canvas_h: int,
         seq: Optional[Union[int, str]] = None,
         t_decode_ms: float = 0.0,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Executes inference off the event loop, reporting granular latency telemetry."""
         loop = asyncio.get_running_loop()
@@ -418,6 +567,7 @@ class AsyncInferencePipeline:
             instruction,
             canvas_w,
             canvas_h,
+            session_id,
         )
 
         queue_ms = (time.perf_counter() - t_queue_start) * 1000.0 - result.get("latency_ms", 0.0)
@@ -439,15 +589,25 @@ async def health_check() -> Dict[str, Any]:
         "status": "healthy",
         "engine": "AVCS Production VLA Server v2.0",
         "device": _device,
-        "has_weights": _model is not None,
+        "has_weights": (_model is not None) or bool(getattr(_fast_engine, "checkpoint_loaded", False)),
+        "has_fast_engine": _fast_engine is not None,
+        "checkpoint_loaded": bool(getattr(_fast_engine, "checkpoint_loaded", False)),
+        "model_backend": getattr(_fast_engine, "model_backend", None),
+        "max_pixels": getattr(_fast_engine, "max_pixels", None),
+        "auth_enabled": get_api_key() is not None,
         "has_cuda_graph": _cuda_graph_runner is not None,
         "has_custom_handler": _custom_inference_handler is not None,
     }
 
 
 @app.post("/act", response_model=ActResponse)
-async def http_act(req: ActRequest) -> ActResponse:
+async def http_act(req: ActRequest, request: Request) -> ActResponse:
     """HTTP POST /act endpoint for single-turn actuation."""
+    if not _verify_api_key(request.headers):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid VLA API key",
+        )
     t0 = time.perf_counter()
     loop = asyncio.get_running_loop()
     try:
@@ -459,7 +619,7 @@ async def http_act(req: ActRequest) -> ActResponse:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid base64 JPEG payload: {exc}",
-        )
+        ) from exc
 
     t_inf_0 = time.perf_counter()
     res = await loop.run_in_executor(
@@ -469,6 +629,7 @@ async def http_act(req: ActRequest) -> ActResponse:
         req.instruction,
         req.width,
         req.height,
+        req.session_id,
     )
     inference_ms = res.get("latency_ms", 0.0)
     queue_ms = max(0.0, (time.perf_counter() - t_inf_0) * 1000.0 - inference_ms)
@@ -477,12 +638,17 @@ async def http_act(req: ActRequest) -> ActResponse:
     return ActResponse(
         action=res.get("action", "wait"),
         coordinate=res.get("coordinate"),
+        start_coordinate=res.get("start_coordinate"),
         end_coordinate=res.get("end_coordinate"),
+        normalized_xy=res.get("normalized_xy"),
         keys=res.get("keys"),
         text_payload=res.get("text_payload", res.get("type_text_payload", res.get("text"))),
         scroll_delta=res.get("scroll_delta"),
         peak_probability=res.get("peak_probability"),
         authorized=res.get("authorized"),
+        coord_strategy=res.get("coord_strategy"),
+        checkpoint_loaded=res.get("checkpoint_loaded"),
+        error=res.get("error"),
         raw_response=res.get("raw_response", ""),
         latency_ms=inference_ms,
         decode_ms=round(decode_ms, 2),
@@ -496,20 +662,27 @@ async def http_act(req: ActRequest) -> ActResponse:
 async def websocket_act(
     websocket: WebSocket,
     instruction: str = Query("Perform a left click on the primary target"),
-    width: int = Query(1280),
-    height: int = Query(800),
+    width: int = Query(1280, gt=0),
+    height: int = Query(800, gt=0),
+    api_key: Optional[str] = Query(None),
+    session_id: Optional[str] = Query(None),
 ):
     """Persistent WebSocket streaming endpoint accepting zero-copy binary Turbo JPEG frames."""
+    if not _verify_api_key(websocket.headers, query_token=api_key):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
     await websocket.accept()
     session_instruction = instruction
     session_width = width
     session_height = height
+    ws_session_id = session_id or f"ws_{id(websocket)}"
 
+    loop = asyncio.get_running_loop()
     pipeline = AsyncInferencePipeline(_inference_executor)
     logger.info(f"WebSocket client connected for /ws/act: {session_instruction} ({session_width}x{session_height})")
 
     latest_event = asyncio.Event()
-    latest_item: Optional[Tuple[Any, str, int, int, Optional[Union[int, str]], float]] = None
+    latest_item: Optional[Tuple[Any, str, int, int, Optional[Union[int, str]], float, str]] = None
     closed = False
     send_lock = asyncio.Lock()
 
@@ -528,7 +701,7 @@ async def websocket_act(
                 if closed:
                     break
                 continue
-            img, inst, cw, ch, seq, dec_ms = item
+            img, inst, cw, ch, seq, dec_ms, item_sess_id = item
             try:
                 res = await pipeline.execute_async(
                     image=img,
@@ -537,17 +710,19 @@ async def websocket_act(
                     canvas_h=ch,
                     seq=seq,
                     t_decode_ms=dec_ms,
+                    session_id=item_sess_id,
                 )
                 await _send_json_safe(res)
-            except (WebSocketDisconnect, RuntimeError):
+            except WebSocketDisconnect:
                 break
             except Exception as exc:
                 logger.error(f"WebSocket worker error: {exc}")
                 try:
                     await _send_json_safe({
                         "error": f"Inference failed: {exc}",
-                        "action": "stop",
+                        "action": "wait",
                         "coordinate": None,
+                        "authorized": False,
                         "latency_ms": 0.0,
                         "total_server_ms": 0.0,
                         "seq": seq,
@@ -571,6 +746,7 @@ async def websocket_act(
             if "bytes" in message and message["bytes"]:
                 raw_data: bytes = message["bytes"]
                 req_seq: Optional[Union[int, str]] = None
+                req_sess_id = ws_session_id
                 t_decode_start = time.perf_counter()
 
                 # Zero-copy memoryview wrapper
@@ -594,10 +770,18 @@ async def websocket_act(
                                     session_instruction = str(inst_val)
                                 w_val = header_json.get("width")
                                 if w_val is not None:
-                                    session_width = int(w_val)
+                                    w_int = int(w_val)
+                                    if w_int <= 0:
+                                        raise ValueError("width must be positive")
+                                    session_width = w_int
                                 h_val = header_json.get("height")
                                 if h_val is not None:
-                                    session_height = int(h_val)
+                                    h_int = int(h_val)
+                                    if h_int <= 0:
+                                        raise ValueError("height must be positive")
+                                    session_height = h_int
+                                if header_json.get("session_id"):
+                                    req_sess_id = str(header_json["session_id"])
                                 req_seq = header_json.get("seq")
                                 frame_bytes = mv[4 + header_len :]
                             except Exception as exc:
@@ -608,8 +792,9 @@ async def websocket_act(
                 if header_error is not None:
                     await _send_json_safe({
                         "error": header_error,
-                        "action": "stop",
+                        "action": "wait",
                         "coordinate": None,
+                        "authorized": False,
                         "latency_ms": 0.0,
                         "total_server_ms": 0.0,
                         "seq": req_seq,
@@ -617,14 +802,16 @@ async def websocket_act(
                     continue
 
                 try:
-                    # Fast decoding from buffer
-                    image = decode_turbo_jpeg(frame_bytes)
+                    # Fast decoding off the event loop
+                    raw_slice = frame_bytes.tobytes() if isinstance(frame_bytes, memoryview) else frame_bytes
+                    image = await loop.run_in_executor(_inference_executor, decode_turbo_jpeg, raw_slice)
                     decode_ms = (time.perf_counter() - t_decode_start) * 1000.0
                 except Exception as exc:
                     await _send_json_safe({
                         "error": f"Failed to decode binary JPEG frame: {exc}",
-                        "action": "stop",
+                        "action": "wait",
                         "coordinate": None,
+                        "authorized": False,
                         "latency_ms": 0.0,
                         "total_server_ms": 0.0,
                         "seq": req_seq,
@@ -632,7 +819,7 @@ async def websocket_act(
                     continue
 
                 # Stale-frame coalescing: overwrite unconsumed frame so worker always sees newest
-                latest_item = (image, session_instruction, session_width, session_height, req_seq, decode_ms)
+                latest_item = (image, session_instruction, session_width, session_height, req_seq, decode_ms, req_sess_id)
                 latest_event.set()
 
             # --------------------------------------------------------------- #
@@ -651,9 +838,9 @@ async def websocket_act(
                 if payload.get("type") == "config":
                     if payload.get("instruction") is not None:
                         session_instruction = str(payload["instruction"])
-                    if payload.get("width") is not None:
+                    if payload.get("width") is not None and int(payload["width"]) > 0:
                         session_width = int(payload["width"])
-                    if payload.get("height") is not None:
+                    if payload.get("height") is not None and int(payload["height"]) > 0:
                         session_height = int(payload["height"])
                     await _send_json_safe({"status": "configured", "instruction": session_instruction})
                     continue
@@ -661,26 +848,39 @@ async def websocket_act(
                 req_instruction = str(payload.get("instruction") or session_instruction)
                 req_w = int(payload.get("width") or session_width)
                 req_h = int(payload.get("height") or session_height)
+                if req_w <= 0 or req_h <= 0:
+                    await _send_json_safe({
+                        "error": "width and height must be positive integers",
+                        "action": "wait",
+                        "coordinate": None,
+                        "authorized": False,
+                        "latency_ms": 0.0,
+                        "total_server_ms": 0.0,
+                        "seq": payload.get("seq"),
+                    })
+                    continue
                 req_seq = payload.get("seq")
+                req_sess_id = str(payload.get("session_id") or ws_session_id)
                 b64_str = payload.get("image_base64", "")
 
                 t_decode_start = time.perf_counter()
                 try:
                     raw_bytes = base64.b64decode(b64_str)
-                    image = decode_turbo_jpeg(raw_bytes)
+                    image = await loop.run_in_executor(_inference_executor, decode_turbo_jpeg, raw_bytes)
                     decode_ms = (time.perf_counter() - t_decode_start) * 1000.0
                 except Exception as exc:
                     await _send_json_safe({
                         "error": f"Invalid base64 JPEG payload: {exc}",
-                        "action": "stop",
+                        "action": "wait",
                         "coordinate": None,
+                        "authorized": False,
                         "latency_ms": 0.0,
                         "total_server_ms": 0.0,
                         "seq": req_seq,
                     })
                     continue
 
-                latest_item = (image, req_instruction, req_w, req_h, req_seq, decode_ms)
+                latest_item = (image, req_instruction, req_w, req_h, req_seq, decode_ms, req_sess_id)
                 latest_event.set()
 
     except (WebSocketDisconnect, RuntimeError) as exc:
@@ -699,6 +899,59 @@ async def websocket_act(
             pass
 
 
-if __name__ == "__main__":
+def cli_main(argv: Optional[List[str]] = None) -> int:
+    """CLI entrypoint for launching the Option A Cloud/Local GPU VLA server."""
+    import argparse
     import uvicorn
-    uvicorn.run("avcs.runtime.vla_server:app", host="127.0.0.1", port=8000, reload=False)
+
+    parser = argparse.ArgumentParser(description="AVCS Production VLA Inference Server")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--checkpoint", type=str, default=os.environ.get("AVCS_VLA_CHECKPOINT", ""))
+    parser.add_argument("--model-backend", type=str, default="gui_actor_3b")
+    parser.add_argument("--backbone-dtype", type=str, default="auto", choices=["auto", "fp16", "bf16"])
+    parser.add_argument("--max-pixels", type=int, default=560 * 896)
+    parser.add_argument("--min-peak-prob", type=float, default=0.75)
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--compile", action="store_true", help="Attempt torch.compile on backbone")
+    parser.add_argument(
+        "--base-model-only",
+        action="store_true",
+        help="Load untouched microsoft/GUI-Actor-3B-Qwen2.5-VL without a custom .pt checkpoint",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Boot dry single-pass engine without 3B weights")
+    parser.add_argument("--api-key", type=str, default=None, help="Require API key on /act and /ws/act")
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Allow non-loopback bind without an API key (use only inside isolated VPCs)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.api_key:
+        set_api_key(args.api_key)
+
+    if not _is_loopback_host(args.host) and get_api_key() is None and not args.allow_unauthenticated:
+        raise SystemExit(
+            f"Refusing to bind non-loopback host '{args.host}' without an API key. "
+            "Pass --api-key (or set AVCS_VLA_API_KEY) or explicitly pass --allow-unauthenticated."
+        )
+
+    if args.checkpoint or args.base_model_only or args.dry_run:
+        load_fast_vla_engine(
+            checkpoint_path=args.checkpoint or None,
+            model_backend=args.model_backend,
+            device=args.device,
+            backbone_dtype=args.backbone_dtype,
+            max_pixels=args.max_pixels,
+            min_peak_probability=args.min_peak_prob,
+            compile_backbone=bool(args.compile),
+            dry_run=args.dry_run,
+        )
+
+    uvicorn.run(app, host=args.host, port=int(args.port), reload=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())

@@ -86,6 +86,15 @@ datasets:
     role: "stage1_action_schema"
     notes: "First-party procedurally generated desktop action schema workflows."
 
+  teacher-sandbox-rollouts:
+    license: "First-Party-Owned"
+    status: "approved"
+    allow_train: true
+    eval_only: false
+    pure_rgb_compatible: true
+    role: "stage2_teacher_sandbox"
+    notes: "Automated Teacher-Script (Playwright / sandbox UI) -> Pure-RGB LeRobot v3.0 trajectories with recovery steps; distinct from manual human Golden demos."
+
   # --- Blocked / Held Training Sources ---
   scalecua-data:
     license: "UNSTATED"

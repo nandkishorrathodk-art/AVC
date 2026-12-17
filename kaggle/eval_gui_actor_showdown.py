@@ -199,6 +199,8 @@ def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "lora_layers": int(lora.get("lora_layers", 0)),
         "lora_r": int(lora.get("r", 16)),
+        "lora_alpha": float(lora.get("lora_alpha", 32.0)),
+        "lora_dropout": float(lora.get("lora_dropout", 0.05)),
         "train_pointer_head": not bool(payload.get("pointer_frozen", True)),
         "enable_rolling_kv": bool(payload.get("rolling_kv_enabled", False)),
         "enable_flow_drag": bool(payload.get("flow_drag_trained", False)),
@@ -591,7 +593,7 @@ def run_evaluation(
                 def safe_out_init(self, lm_loss=None, pointer_loss=None, pointer_scores=None, *args, **kwargs):
                     if "past_key_values" in kwargs and "cache" not in kwargs:
                         kwargs["cache"] = kwargs.pop("past_key_values")
-                    return orig_out_init(self, lm_loss=lm_loss, pointer_loss=pointer_loss, pointer_scores=pointer_scores, *args, **kwargs)
+                    return orig_out_init(self, lm_loss, pointer_loss, pointer_scores, *args, **kwargs)
                 QwenVLwithVisionHeadOutputWithPast.__init__ = safe_out_init
                 if not hasattr(QwenVLwithVisionHeadOutputWithPast, "past_key_values"):
                     QwenVLwithVisionHeadOutputWithPast.past_key_values = property(lambda self: getattr(self, "cache", None))
@@ -709,7 +711,7 @@ def run_evaluation(
     results_detail: List[Dict[str, Any]] = []
     skipped_samples: List[Dict[str, str]] = []
 
-    print(f"\nEvaluating {total_samples} samples across pointer decoding heads...")
+    print(f"\nEvaluating {total_samples} samples across pointer decoding heads...", flush=True)
     t_start = time.time()
 
     for idx, row in enumerate(samples):
@@ -891,7 +893,8 @@ def run_evaluation(
                 f"Subpixel (Argmax): {acc_sub:5.2f}% ({sub_strict_hits}/{evaluated_so_far}) | "
                 f"Sharpened (T={temperature}): {acc_sharp:5.2f}% | "
                 f"Soft Centroid: {acc_soft:5.2f}% | "
-                f"Latency: {avg_lat:5.1f}ms/step"
+                f"Latency: {avg_lat:5.1f}ms/step",
+                flush=True,
             )
 
     elapsed_sec = time.time() - t_start

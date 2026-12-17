@@ -30,6 +30,35 @@ if TYPE_CHECKING:
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_BLOCKED_CLOUD_HOSTS = frozenset({
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.fireworks.ai",
+    "api.mistral.ai",
+    "api.cohere.ai",
+    "openrouter.ai",
+    "api-inference.huggingface.co",
+    "api.deepseek.com",
+    "api.parthlabs.in",
+})
+_BLOCKED_CLOUD_SUFFIXES = (
+    ".openai.com",
+    ".anthropic.com",
+    ".googleapis.com",
+    ".groq.com",
+    ".together.xyz",
+    ".fireworks.ai",
+    ".mistral.ai",
+    ".cohere.ai",
+    ".openrouter.ai",
+    ".huggingface.co",
+    ".deepseek.com",
+    ".parthlabs.in",
+)
 logger = logging.getLogger("avcs_sdk.local_vla_bridge")
 
 
@@ -41,6 +70,20 @@ def _is_local_url(url: str) -> bool:
         return False
     host = (parsed.hostname or "").lower()
     return parsed.scheme in ("http", "https", "ws", "wss") and host in _LOCAL_HOSTS
+
+
+def _is_valid_private_vla_url(url: str) -> bool:
+    """Validate an explicit private/VPC Option A VLA server URL, blocking third-party cloud LLMs."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https", "ws", "wss") or not host:
+        return False
+    if host in _BLOCKED_CLOUD_HOSTS or any(host.endswith(sfx) for sfx in _BLOCKED_CLOUD_SUFFIXES):
+        return False
+    return True
 
 
 def encode_patch_to_base64(patch: np.ndarray) -> str:
@@ -114,6 +157,7 @@ _ACTION_MAP: Dict[str, str] = {
     "secondary_click": "right_click",
     "double_click": "double_click",
     "triple_click": "triple_click",
+    "middle_click": "middle_click",
     "mouse_move": "mouse_move",
     "move": "mouse_move",
     "hover": "mouse_move",
@@ -147,7 +191,7 @@ _ACTION_MAP: Dict[str, str] = {
 }
 _VALID_COMMANDS = frozenset(_ACTION_MAP.values())
 _POINTER_COMMANDS = frozenset(
-    {"click", "right_click", "double_click", "triple_click", "mouse_move", "left_click_drag"}
+    {"click", "right_click", "double_click", "triple_click", "middle_click", "mouse_move", "left_click_drag"}
 )
 
 
@@ -224,6 +268,8 @@ class LocalVLABridge:
         vision_enabled: bool = False,
         vla_engine: Optional[Any] = None,
         in_process_only: bool = False,
+        remote_vla_client: Optional[Any] = None,
+        allow_private_vla_server: bool = False,
     ) -> None:
         self.api_key = ""
         raw_url = (
@@ -236,7 +282,8 @@ class LocalVLABridge:
                 or DEFAULT_BASE_URL
             )
         ).rstrip("/")
-        if not _is_local_url(raw_url):
+        url_ok = _is_valid_private_vla_url(raw_url) if allow_private_vla_server else _is_local_url(raw_url)
+        if not url_ok:
             raise ValueError(
                 f"External cloud LLM URLs are disabled ({raw_url!r}); "
                 "AVCS operates 100% locally via the local VLA engine."
@@ -252,6 +299,9 @@ class LocalVLABridge:
         self.vision_enabled = vision_enabled
         self._vla_engine = vla_engine
         self._vla_engine_attempted = False
+        self._remote_vla_client: Optional[Any] = remote_vla_client
+        self._allow_private_vla_server = bool(allow_private_vla_server)
+        self._remote_api_key: Optional[str] = api_key.strip() if (allow_private_vla_server and isinstance(api_key, str) and api_key.strip()) else None
         self._embedded_runtime: Optional[Any] = None
         self._embedded_attempted = False
         self._last_vla_error: Optional[str] = None
@@ -339,38 +389,7 @@ class LocalVLABridge:
                     res = None
 
                 if isinstance(res, dict):
-                    raw_act = str(res.get("action") or res.get("action_name") or "wait").strip().lower()
-                    mapped = _map_action_name(raw_act)
-                    coord = _coerce_coord(res.get("coordinate"))
-                    start_coord = _coerce_coord(res.get("start_coordinate"))
-                    end_coord = _coerce_coord(res.get("end_coordinate"))
-                    keys = _coerce_keys(res.get("keys"))
-                    scroll_delta = _coerce_scroll_delta(res.get("scroll_delta"))
-                    raw_text = res.get("text_payload", res.get("type_text_payload", res.get("text")))
-                    text_val = str(raw_text) if raw_text is not None else None
-                    target_val = (
-                        str(res["target"])
-                        if res.get("target") is not None
-                        else (user_goal if mapped in _POINTER_COMMANDS else None)
-                    )
-                    raw_conf = res.get("peak_probability", res.get("confidence", 0.0))
-                    try:
-                        conf_val = float(raw_conf) if raw_conf is not None and np.isfinite(float(raw_conf)) else 0.0
-                    except (TypeError, ValueError):
-                        conf_val = 0.0
-                    return VLACommand(
-                        action=mapped,
-                        target=target_val,
-                        text=text_val,
-                        reason=str(res.get("reason") or f"Local FastVLAInferenceEngine predicted {raw_act}"),
-                        source="local_vla",
-                        coordinate=coord,
-                        start_coordinate=start_coord,
-                        end_coordinate=end_coord,
-                        keys=keys,
-                        scroll_delta=scroll_delta,
-                        confidence=conf_val,
-                    )
+                    return self._command_from_vla_dict(res, user_goal)
             except Exception as exc:
                 self._last_vla_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Local FastVLAInferenceEngine inference failed: %s", self._last_vla_error)
@@ -400,6 +419,41 @@ class LocalVLABridge:
 
         return None
 
+    def _command_from_vla_dict(self, res: Dict[str, Any], user_goal: str) -> VLACommand:
+        """Convert a normalized engine/server response dict into a VLACommand."""
+        raw_act = str(res.get("action") or res.get("action_name") or "wait").strip().lower()
+        mapped = _map_action_name(raw_act)
+        coord = _coerce_coord(res.get("coordinate"))
+        start_coord = _coerce_coord(res.get("start_coordinate"))
+        end_coord = _coerce_coord(res.get("end_coordinate"))
+        keys = _coerce_keys(res.get("keys"))
+        scroll_delta = _coerce_scroll_delta(res.get("scroll_delta"))
+        raw_text = res.get("text_payload", res.get("type_text_payload", res.get("text")))
+        text_val = str(raw_text) if raw_text is not None else None
+        target_val = (
+            str(res["target"])
+            if res.get("target") is not None
+            else (user_goal if mapped in _POINTER_COMMANDS else None)
+        )
+        raw_conf = res.get("peak_probability", res.get("confidence", 0.0))
+        try:
+            conf_val = float(raw_conf) if raw_conf is not None and np.isfinite(float(raw_conf)) else 0.0
+        except (TypeError, ValueError):
+            conf_val = 0.0
+        return VLACommand(
+            action=mapped,
+            target=target_val,
+            text=text_val,
+            reason=str(res.get("reason") or f"Local FastVLAInferenceEngine predicted {raw_act}"),
+            source="local_vla",
+            coordinate=coord,
+            start_coordinate=start_coord,
+            end_coordinate=end_coord,
+            keys=keys,
+            scroll_delta=scroll_delta,
+            confidence=conf_val,
+        )
+
     def act_from_rgb(self, user_goal: str, frame: np.ndarray) -> VLACommand:
         """Run the sovereign single-pass model directly on one RGB frame.
 
@@ -407,26 +461,64 @@ class LocalVLABridge:
         fallback, and heuristic planning. Inference errors return a local WAIT.
         """
         engine = self._vla_engine
-        if engine is None or not bool(getattr(engine, "checkpoint_loaded", False)):
+        if engine is not None:
+            if not bool(getattr(engine, "checkpoint_loaded", False)):
+                return VLACommand(
+                    action="wait",
+                    reason="No trained local VLA checkpoint is loaded; failing closed.",
+                    confidence=0.0,
+                    failure=True,
+                )
+            self._last_vla_error = None
+            command = self._call_local_vla(
+                user_goal,
+                commentary=None,
+                frame=frame,
+                allow_fallback=False,
+            )
+            if command is not None:
+                return command
+            detail = f" ({self._last_vla_error})" if self._last_vla_error else ""
             return VLACommand(
                 action="wait",
-                reason="No trained local VLA checkpoint is loaded; failing closed.",
+                reason=f"Local single-pass VLA unavailable or inference failed{detail}; failing closed.",
                 confidence=0.0,
                 failure=True,
             )
-        self._last_vla_error = None
-        command = self._call_local_vla(
-            user_goal,
-            commentary=None,
-            frame=frame,
-            allow_fallback=False,
-        )
-        if command is not None:
-            return command
-        detail = f" ({self._last_vla_error})" if self._last_vla_error else ""
+
+        remote_client = self._remote_vla_client
+        if remote_client is None and self._allow_private_vla_server:
+            from avcs.runtime.vla_client import VLAClient
+
+            remote_client = VLAClient(
+                server_url=self.base_url,
+                timeout_s=float(self.timeout),
+                api_key=self._remote_api_key,
+            )
+            self._remote_vla_client = remote_client
+
+        if remote_client is not None:
+            self._last_vla_error = None
+            try:
+                h, w = frame.shape[:2] if isinstance(frame, np.ndarray) and frame.ndim >= 2 else (800, 1280)
+                res = remote_client.act(frame, instruction=user_goal, width=int(w), height=int(h))
+                if isinstance(res, dict):
+                    return self._command_from_vla_dict(res, user_goal)
+                self._last_vla_error = "Remote VLA response was not a JSON object"
+            except Exception as exc:
+                self._last_vla_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Private Option A VLA client inference failed: %s", self._last_vla_error)
+            detail = f" ({self._last_vla_error})" if self._last_vla_error else ""
+            return VLACommand(
+                action="wait",
+                reason=f"Private Option A VLA server failed{detail}; failing closed.",
+                confidence=0.0,
+                failure=True,
+            )
+
         return VLACommand(
             action="wait",
-            reason=f"Local single-pass VLA unavailable or inference failed{detail}; failing closed.",
+            reason="No trained local VLA checkpoint is loaded; failing closed.",
             confidence=0.0,
             failure=True,
         )
@@ -445,7 +537,7 @@ class LocalVLABridge:
         action = _map_action_name(raw_action)
 
         target = data.get("target")
-        text = data.get("text")
+        text = data.get("text_payload", data.get("type_text_payload", data.get("text")))
         return VLACommand(
             action=action,
             target=str(target) if target else None,

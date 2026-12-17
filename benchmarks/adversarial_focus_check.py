@@ -330,7 +330,6 @@ def test_typing_prevention_and_gating() -> Dict[str, object]:
 
     # Check 1: Does HumanEyeClient.type_text check focus?
     import inspect
-    from avcs.sdk import HumanEyeClient
     type_text_src = inspect.getsource(HumanEyeClient.type_text)
     type_text_has_focus_check = "focus" in type_text_src.lower() or "verify" in type_text_src.lower()
 
@@ -339,7 +338,6 @@ def test_typing_prevention_and_gating() -> Dict[str, object]:
     type_into_has_focus_check = "focus" in type_into_src.lower() or "verify" in type_into_src.lower()
 
     # Check 3: Does VisualRippleVerifier.execute_and_verify check focus BEFORE typing?
-    from avcs.verifier import VisualRippleVerifier
     exec_verify_src = inspect.getsource(VisualRippleVerifier.execute_and_verify)
 
     # Find position of type_text call vs verify_action call
@@ -366,7 +364,6 @@ def test_typing_prevention_and_gating() -> Dict[str, object]:
     virtual_driver = VirtualCursorDriver()
     blank_frame = np.full((360, 640, 3), 255, dtype=np.uint8)
 
-    from avcs.human_eye import HumanEye
     eye = HumanEye(source="synthetic")
     verifier = VisualRippleVerifier(eye=eye, driver=virtual_driver)
 

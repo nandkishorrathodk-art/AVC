@@ -20,7 +20,7 @@ from enum import Enum
 import re
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -746,10 +746,16 @@ class WindowsComputer:
         if self._threaded_capture is not None:
             try:
                 raw_np = self._threaded_capture.grab()
-                # Fast TurboJPEG encoding strictly capped at 35KB
-                from avcs.runtime.turbo_jpeg import encode_turbo_jpeg
-                encoded_bytes = encode_turbo_jpeg(raw_np, quality=68)
-                fmt_out = "jpeg"
+                if format.lower() == "webp":
+                    buf = io.BytesIO()
+                    Image.fromarray(raw_np).save(buf, format="WEBP", quality=80, method=0)
+                    encoded_bytes = buf.getvalue()
+                    fmt_out = "webp"
+                else:
+                    # Fast TurboJPEG encoding strictly capped at 35KB
+                    from avcs.runtime.turbo_jpeg import encode_turbo_jpeg
+                    encoded_bytes = encode_turbo_jpeg(raw_np, quality=68)
+                    fmt_out = "jpeg"
                 t1 = time.time()
                 t_present_ns = time.monotonic_ns()
                 # Record exact virtual-screen source geometry stretched into CANONICAL_WIDTH x CANONICAL_HEIGHT (C-014)

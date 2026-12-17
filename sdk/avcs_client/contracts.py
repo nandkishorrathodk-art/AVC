@@ -49,6 +49,7 @@ _ACTION_ALIASES = {
     "move": "mouse_move",
     "hover": "mouse_move",
     "drag": "left_click_drag",
+    "drag_start": "left_click_drag",
     "left_click_drag": "left_click_drag",
     "type": "type_text",
     "type_text": "type_text",
@@ -80,6 +81,7 @@ GRANT_ALIASES = {
     "key": "press_key",
     "hotkey": "press_key",
     "drag": "left_click_drag",
+    "drag_start": "left_click_drag",
 }
 
 
@@ -117,6 +119,7 @@ class RemoteVLAPrediction:
     height: int
     coordinate_px: Optional[Tuple[int, int]] = None
     normalized_xy: Optional[Tuple[float, float]] = None
+    start_coordinate_px: Optional[Tuple[int, int]] = None
     end_coordinate_px: Optional[Tuple[int, int]] = None
     keys: Tuple[str, ...] = ()
     text_payload: Optional[str] = None

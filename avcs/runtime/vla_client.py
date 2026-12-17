@@ -12,6 +12,7 @@ import base64
 import io
 import json
 import logging
+import os
 import threading
 import time
 import urllib.parse
@@ -40,14 +41,28 @@ class VLAClient:
         use_websocket: bool = True,
         jpeg_quality: int = 68,
         timeout_s: float = 15.0,
+        api_key: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.use_websocket = use_websocket
         self.jpeg_quality = jpeg_quality
         self.timeout_s = timeout_s
+        env_key = os.environ.get("AVCS_VLA_API_KEY") or os.environ.get("VLA_SERVER_API_KEY") or ""
+        cleaned_key = api_key.strip() if isinstance(api_key, str) else env_key.strip()
+        self.api_key: Optional[str] = cleaned_key or None
+        self.session_id: Optional[str] = str(session_id).strip() if isinstance(session_id, str) and session_id.strip() else None
         self._ws: Optional[Any] = None
         self._ws_lock = threading.Lock()
         self._http_act_url = self._resolve_http_url()
+
+    def _auth_headers(self) -> Dict[str, str]:
+        if not self.api_key:
+            return {}
+        return {
+            "X-API-Key": self.api_key,
+            "Authorization": f"Bearer {self.api_key}",
+        }
 
     @staticmethod
     def _strip_endpoint_suffixes(url: str) -> str:
@@ -102,7 +117,12 @@ class VLAClient:
 
         ws_url = self._resolve_ws_url(instruction, width, height)
         logger.info(f"Connecting persistent WebSocket to {ws_url}...")
-        self._ws = websocket.create_connection(ws_url, timeout=self.timeout_s)
+        auth_headers = self._auth_headers()
+        if auth_headers:
+            ws_headers = [f"{k}: {v}" for k, v in auth_headers.items()]
+            self._ws = websocket.create_connection(ws_url, timeout=self.timeout_s, header=ws_headers)
+        else:
+            self._ws = websocket.create_connection(ws_url, timeout=self.timeout_s)
         return self._ws
 
     def close(self) -> None:
@@ -130,6 +150,7 @@ class VLAClient:
         width: int = 1280,
         height: int = 800,
         seq: Optional[Union[int, str]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Dispatches screen frame to VLA server and receives predicted action.
 
@@ -150,14 +171,31 @@ class VLAClient:
             jpeg_bytes = encode_turbo_jpeg(frame, quality=self.jpeg_quality)
             t_enc_ms = (time.perf_counter() - t_enc_start) * 1000.0
 
+        eff_session = session_id if session_id is not None else self.session_id
         if self.use_websocket:
             try:
-                return self._act_websocket(jpeg_bytes, instruction, width, height, t_enc_ms, seq=seq)
+                return self._act_websocket(
+                    jpeg_bytes,
+                    instruction,
+                    width,
+                    height,
+                    t_enc_ms,
+                    seq=seq,
+                    session_id=eff_session,
+                )
             except Exception as exc:
                 logger.warning(f"WebSocket execution failed ({exc}); falling back to HTTP /act...")
                 self.close()
 
-        return self._act_http(jpeg_bytes, instruction, width, height, t_enc_ms, seq=seq)
+        return self._act_http(
+            jpeg_bytes,
+            instruction,
+            width,
+            height,
+            t_enc_ms,
+            seq=seq,
+            session_id=eff_session,
+        )
 
     def _act_websocket(
         self,
@@ -167,6 +205,7 @@ class VLAClient:
         height: int,
         t_enc_ms: float,
         seq: Optional[Union[int, str]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         # Build framed packet: [4-byte header_len] [header JSON] [jpeg binary]
         header_dict: Dict[str, Any] = {
@@ -176,6 +215,8 @@ class VLAClient:
         }
         if seq is not None:
             header_dict["seq"] = seq
+        if session_id:
+            header_dict["session_id"] = session_id
 
         header_bytes = json.dumps(header_dict).encode("utf-8")
         packet = len(header_bytes).to_bytes(4, byteorder="big") + header_bytes + jpeg_bytes
@@ -206,6 +247,7 @@ class VLAClient:
         height: int,
         t_enc_ms: float,
         seq: Optional[Union[int, str]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         b64_str = base64.b64encode(jpeg_bytes).decode("utf-8")
         payload_dict: Dict[str, Any] = {
@@ -216,14 +258,17 @@ class VLAClient:
         }
         if seq is not None:
             payload_dict["seq"] = seq
+        if session_id:
+            payload_dict["session_id"] = session_id
 
         payload = json.dumps(payload_dict).encode("utf-8")
 
         http_url = self._resolve_http_url()
+        http_headers = {"Content-Type": "application/json", **self._auth_headers()}
         req = urllib.request.Request(
             http_url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=http_headers,
         )
 
         t_net_start = time.perf_counter()

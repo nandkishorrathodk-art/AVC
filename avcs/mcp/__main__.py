@@ -17,7 +17,8 @@ from forge.vision.capture import SyntheticScreen
 def main() -> None:
     parser = argparse.ArgumentParser(description="AVCS Model Context Protocol (MCP) Server")
     parser.add_argument("--synthetic", action="store_true", help="Use synthetic screen source instead of physical display")
-    parser.add_argument("--virtual-motor", action="store_true", help="Use in-memory virtual cursor & keyboard driver")
+    parser.add_argument("--virtual-motor", action="store_true", help="Use in-memory virtual cursor & keyboard driver (default)")
+    parser.add_argument("--physical-motor", action="store_true", help="Allow physical OS cursor & keyboard actuation (opt-in)")
     parser.add_argument("--device", default="cpu", help="PyTorch compute device (default: cpu)")
     args = parser.parse_args()
 
@@ -33,7 +34,8 @@ def main() -> None:
 
     source = SyntheticScreen() if args.synthetic else None
     eye = ScreenEye(source=source, device=args.device)
-    server = AVCSMCPServer(eye=eye, stdout=mcp_stdout, force_virtual_motor=args.virtual_motor)
+    force_virtual = True if args.virtual_motor else (not args.physical_motor)
+    server = AVCSMCPServer(eye=eye, stdout=mcp_stdout, force_virtual_motor=force_virtual)
 
     try:
         server.run()

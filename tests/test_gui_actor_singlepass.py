@@ -1381,3 +1381,148 @@ def test_recorder_minimize_terminal_flag_exists():
     assert "SW_RESTORE" in src, "SW_RESTORE (9) constant must be referenced in native_recorder.py"
 
 
+def test_transformers_compat_shims_no_recursion_for_flat_4_51_and_nested_5_x():
+    import torch.nn as nn
+    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLModel
+    from avcs.models.gui_actor_singlepass import _apply_transformers_compat_shims
+
+    class _DummyWithPointer(nn.Module):
+        pass
+
+    _apply_transformers_compat_shims(_DummyWithPointer)
+
+    # 1. Flat 4.51.3-style Qwen2_5_VLModel instance without `language_model`
+    flat_inst = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
+    nn.Module.__init__(flat_inst)
+    flat_inst.embed_tokens = nn.Embedding(8, 4)
+    flat_inst.layers = nn.ModuleList([nn.Linear(4, 4)])
+    flat_inst.norm = nn.LayerNorm(4)
+    assert isinstance(flat_inst.embed_tokens, nn.Embedding)
+    assert len(flat_inst.layers) == 1
+    assert isinstance(flat_inst.norm, nn.LayerNorm)
+
+    # Missing attr raises clean AttributeError instead of infinite RecursionError
+    empty_inst = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
+    nn.Module.__init__(empty_inst)
+    try:
+        _ = empty_inst.embed_tokens
+        raise AssertionError("Expected AttributeError when neither embed_tokens nor language_model exists")
+    except AttributeError:
+        pass
+
+    # 2. Nested 5.x-style instance with `language_model`
+    nested_inst = Qwen2_5_VLModel.__new__(Qwen2_5_VLModel)
+    nn.Module.__init__(nested_inst)
+    lm = nn.Module()
+    lm.embed_tokens = nn.Embedding(16, 4)
+    lm.layers = nn.ModuleList([nn.Linear(4, 4)])
+    lm.norm = nn.LayerNorm(4)
+    nested_inst.language_model = lm
+    assert nested_inst.embed_tokens is lm.embed_tokens
+    assert nested_inst.layers is lm.layers
+    assert nested_inst.norm is lm.norm
+
+    # 3. _DummyWithPointer.visual preserves _modules registration on flat layout and delegates on nested layout
+    flat_ptr = _DummyWithPointer()
+    vis_mod = nn.Linear(4, 4)
+    flat_ptr.visual = vis_mod
+    assert flat_ptr.visual is vis_mod
+    assert "visual" in dict(flat_ptr.named_modules())
+
+    nested_ptr = _DummyWithPointer()
+    nested_model = nn.Module()
+    nested_model.visual = vis_mod
+    nested_ptr.model = nested_model
+    assert nested_ptr.visual is vis_mod
+
+
+def test_temporal_residual_query_conditioning_and_subgoal_dropout(tmp_path) -> None:
+    """Verify temporal_delta conditions on current screen+query AND subgoal dropout avoids val leakage."""
+    import torch
+    import torch.nn as nn
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import RollingMemoryState
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_shards
+    import importlib.util
+    from pathlib import Path
+    from PIL import Image
+    import io
+
+    # 1. Same memory_state + different current_query produces different temporal_delta
+    vla = MSGUIActorSinglePassVLA(
+        backbone_hidden_dim=64,
+        query_dim=32,
+        dry_run=True,
+        enable_rolling_kv=True,
+        enable_flow_drag=False,
+    )
+    with torch.no_grad():
+        for p in vla.temporal_residual_head.parameters():
+            nn.init.normal_(p, std=0.25)
+    mem = RollingMemoryState(max_history_steps=8)
+    mem.step_summaries.append(torch.ones(1, 32) * 0.3)
+    d1 = vla._compute_temporal_pointer_residual(mem, 1, torch.device("cpu"), current_query=torch.ones(1, 64))
+    d2 = vla._compute_temporal_pointer_residual(mem, 1, torch.device("cpu"), current_query=-torch.ones(1, 64))
+    assert d1 is not None and d2 is not None
+    assert not torch.allclose(d1, d2, atol=1e-5)
+
+    # 2. LeRobot v3 subgoal_instruction preservation + stochastic dropout + val task-only forcing
+    mod_path = Path(__file__).resolve().parents[1] / "kaggle" / "train_vla_gui_actor.py"
+    spec = importlib.util.spec_from_file_location("avcs_test_train_subgoal", mod_path)
+    assert spec is not None and spec.loader is not None
+    train_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_mod)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (40, 80, 120)).save(buf, format="JPEG")
+    jpg = buf.getvalue()
+
+    def _make_ep(ep_id: str) -> list:
+        steps = []
+        base_ns = 1_700_000_000_000_000_000
+        for idx in range(3):
+            steps.append(
+                LeRobotV3TrajectoryEpisode(
+                    episode_id=ep_id,
+                    step_index=idx,
+                    video_frame_index=idx,
+                    frame_present_ns=base_ns + idx * 50_000_000,
+                    frame_verified_ns=base_ns + idx * 50_000_000 + 200_000,
+                    action_event_ns=base_ns + idx * 50_000_000 + 2_000_000,
+                    screen_width=64,
+                    screen_height=64,
+                    task_instruction="Global task goal",
+                    subgoal_instruction=f"Subgoal step {idx}",
+                    cursor_pre_xy=(0.2, 0.2),
+                    action_kind=(9 if idx == 2 else 0),
+                    target_xy=(0.5, 0.5),
+                    image_bytes=jpg,
+                    pixel_diff_ratio=0.02,
+                    task_success=True,
+                )
+            )
+        return steps
+
+    shard_root = tmp_path / "shards"
+    save_lerobot_v3_shards([_make_ep("ep_a"), _make_ep("ep_b"), _make_ep("ep_c")], shard_root)
+
+    ds = train_mod.GroundingDataset(
+        dataset_paths=[str(shard_root)],
+        dataset_source="lerobot_v3",
+        target_size=(64, 64),
+        stream_hf=False,
+        subgoal_dropout=0.5,
+    )
+    seen_train_instr = {ds[i % len(ds)]["instruction"] for i in range(40)}
+    assert "Global task goal" in seen_train_instr
+    assert any(s.startswith("Subgoal step") for s in seen_train_instr)
+
+    train_ds, val_ds, _ = train_mod.build_mixed_train_val(
+        ds, val_ratio=0.34, sequential_episodes=True, seed=7
+    )
+    assert val_ds.subgoal_dropout == 1.0
+    for idx in range(len(val_ds)):
+        assert val_ds[idx]["instruction"] == "Global task goal"
+
+
+

@@ -20,6 +20,8 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 from avcs.auth.license import (
+    LicenseConfigurationError,
+    LicenseError,
     LicenseManager,
     LicensePayload,
     LicenseTier,
@@ -35,7 +37,6 @@ class EnterpriseLicensingServer:
 
     def __init__(self, master_signing_key: Optional[str] = None) -> None:
         self.manager = LicenseManager(signing_key=master_signing_key)
-        self.master_key = self.manager.signing_key.decode("utf-8")
 
     def issue_enterprise_license(
         self,
@@ -83,26 +84,71 @@ class EnterpriseLicensingServer:
             "features": payload.features,
         }
 
+    def verify_api_key(self, api_key: str) -> Dict[str, Any]:
+        """Cryptographically verifies an API key via HMAC-SHA256."""
+        return self.manager.verify_api_key(api_key)
+
+
+def _allowed_cors_origin(origin_header: Optional[str]) -> Optional[str]:
+    """Allow explicit configured origins or loopback origins only (never wildcard `*`)."""
+    origin = (origin_header or "").strip()
+    if not origin:
+        return None
+    extra = {
+        o.strip().rstrip("/")
+        for o in os.environ.get("AVCS_CORS_ALLOWED_ORIGINS", "").split(",")
+        if o.strip()
+    }
+    normalized = origin.rstrip("/")
+    if normalized in extra:
+        return origin
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ):
+        return origin
+    return None
+
+
+def _authenticate_gateway_token(token: str) -> tuple[int, Dict[str, Any]]:
+    """Verify an API key fail-closed using configured AVCS_SIGNING_KEY HMAC verification."""
+    try:
+        verifier = EnterpriseLicensingServer()
+    except LicenseConfigurationError:
+        return 503, {"error": "Gateway authentication signing key (AVCS_SIGNING_KEY) is not configured"}
+
+    try:
+        claims = verifier.verify_api_key(token)
+        return 200, claims
+    except LicenseError as exc:
+        return 403, {"error": f"Invalid or tampered AVC_API_KEY: {exc}"}
+
 
 class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
     """HTTP Request Handler implementing the Parth Labs Unified API Gateway."""
+
+    def _send_cors_headers(self) -> None:
+        allowed_origin = _allowed_cors_origin(self.headers.get("Origin"))
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
     def _send_json(self, status_code: int, data: Dict[str, Any]) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._send_cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -136,34 +182,23 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
 
         # 1. License & Vault Verification Endpoint
         if path in ("/v1/auth/verify", "/auth/verify"):
-            api_key = body.get("api_key") or self.headers.get("Authorization", "").replace("Bearer ", "")
+            api_key = (
+                body.get("api_key") or self.headers.get("Authorization", "").replace("Bearer ", "")
+            ).strip()
             if not api_key:
                 self._send_json(401, {"error": "Missing API key"})
                 return
 
-            # Community key or live developer key
-            is_valid = (
-                api_key.startswith("avc_live_")
-                or api_key.startswith("avc_test_")
-                or api_key == "avcs-community-free-2026"
-                or api_key == "avc-community-free-2026"
-            )
-            if not is_valid:
-                self._send_json(403, {"error": "Invalid or expired AVC_API_KEY"})
+            auth_code, claims = _authenticate_gateway_token(api_key)
+            if auth_code != 200:
+                self._send_json(auth_code, claims)
                 return
-
-            if api_key.startswith("avc_live_") or api_key.startswith("avc_test_"):
-                tier = "developer"
-                org_id = "developer"
-            else:
-                tier = "community"
-                org_id = "parth_community"
 
             self._send_json(200, {
                 "valid": True,
                 "status": "authorized",
-                "org_id": org_id,
-                "tier": tier,
+                "org_id": claims.get("org_id", "unknown"),
+                "tier": claims.get("tier", "developer"),
                 "quota_remaining": 10000,
                 "server_time": time.time(),
             })
@@ -176,14 +211,9 @@ class ParthLabsGatewayHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "Authentication Required: Missing Bearer AVC_API_KEY"})
                 return
 
-            is_valid = (
-                token.startswith("avc_live_")
-                or token.startswith("avc_test_")
-                or token == "avcs-community-free-2026"
-                or token == "avc-community-free-2026"
-            )
-            if not is_valid:
-                self._send_json(403, {"error": "Invalid or expired AVC_API_KEY"})
+            auth_code, auth_err = _authenticate_gateway_token(token)
+            if auth_code != 200:
+                self._send_json(auth_code, auth_err)
                 return
 
             # Cloud backend proxy forwarding is disabled in 100% self-contained local VLA mode.
@@ -267,7 +297,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Parth Labs AVC Platform Gateway")
     parser.add_argument("--serve", action="store_true", help="Launch the HTTP API Gateway server")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)), help="Port to bind server (default: 8000)")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host interface (default: 0.0.0.0)")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
     parser.add_argument("--issue", action="store_true", help="Issue an enterprise license key")
     parser.add_argument("--verify", type=str, help="Verify a license token")
     parser.add_argument("--org", type=str, default="enterprise_client", help="Organization ID")

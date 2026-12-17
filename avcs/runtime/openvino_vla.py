@@ -329,7 +329,7 @@ def compute_qwen25vl_text_rope_index(
     tokens_per_second: int = 2,
 ) -> torch.Tensor:
     """Computes ``(3, B, S)`` MRoPE position_ids matching ``Qwen2_5_VLModel.get_rope_index``."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     try:
         from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLModel
@@ -342,10 +342,15 @@ def compute_qwen25vl_text_rope_index(
                 )
             )
         )
-        stub.get_vision_position_ids = Qwen2_5_VLModel.get_vision_position_ids
+        # Bind the method to `stub` so `self` is passed before `start_position`.
+        stub.get_vision_position_ids = MethodType(Qwen2_5_VLModel.get_vision_position_ids, stub)
         mm_tok = torch.zeros_like(input_ids, dtype=torch.int32)
         mm_tok[input_ids == int(image_token_id)] = 1
         mm_tok[input_ids == int(video_token_id)] = 2
+        if image_grid_thw is not None and not torch.is_tensor(image_grid_thw):
+            image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long, device=input_ids.device)
+        if torch.is_tensor(image_grid_thw) and image_grid_thw.ndim == 1:
+            image_grid_thw = image_grid_thw.unsqueeze(0)
         pos_ids, _ = Qwen2_5_VLModel.get_rope_index(
             stub,
             input_ids=input_ids,
@@ -763,18 +768,24 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         coords_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
 
+        raw_ptr_batch: List[torch.Tensor] = []
+        vis_emb_batch: List[torch.Tensor] = []
+        for i in range(b):
+            vis_idx = torch.nonzero(input_ids[i] == self.image_token_id, as_tuple=False).squeeze(-1)
+            ptr_idx = torch.nonzero(input_ids[i] == self.pointer_pad_token_id, as_tuple=False).squeeze(-1)
+            if ptr_idx.numel() == 0:
+                ptr_idx = torch.tensor([input_ids.shape[1] - 1], dtype=torch.long)
+            vis_emb_batch.append(inputs_embeds[i][vis_idx].float())
+            raw_ptr_batch.append(last_hidden[i][ptr_idx[:1]].float())
+
         with torch.no_grad(), torch.amp.autocast(device_type="cpu", enabled=False):
+            cur_query_stack = torch.cat(raw_ptr_batch, dim=0) if raw_ptr_batch else None
             temporal_delta = MSGUIActorSinglePassVLA._compute_temporal_pointer_residual(
-                self, memory_state, b, torch.device("cpu")  # type: ignore[arg-type]
+                self, memory_state, b, torch.device("cpu"), current_query=cur_query_stack  # type: ignore[arg-type]
             )
             for i in range(b):
-                vis_idx = torch.nonzero(input_ids[i] == self.image_token_id, as_tuple=False).squeeze(-1)
-                ptr_idx = torch.nonzero(input_ids[i] == self.pointer_pad_token_id, as_tuple=False).squeeze(-1)
-                if ptr_idx.numel() == 0:
-                    ptr_idx = torch.tensor([input_ids.shape[1] - 1], dtype=torch.long)
-
-                vis_emb_i = inputs_embeds[i][vis_idx].float()
-                raw_ptr_hid_i = last_hidden[i][ptr_idx[:1]].float()
+                vis_emb_i = vis_emb_batch[i]
+                raw_ptr_hid_i = raw_ptr_batch[i]
                 ptr_vecs.append(raw_ptr_hid_i.squeeze(0))
                 ptr_query_i = (
                     raw_ptr_hid_i + temporal_delta[i : i + 1].float()
