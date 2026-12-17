@@ -40,6 +40,63 @@ The ordinary action/pointer policy is primarily discriminative: it classifies
 an action and scores screen patches. `generate_calls=0` on that normal path is
 not a claim that every optional feature is non-generative.
 
+## Continuous desktop video: current state and target
+
+AVCS's authenticated `/ws/act` endpoint accepts binary JPEG frame messages over
+a persistent WebSocket and keeps only the newest unconsumed frame while
+inference is busy. The normal packaged `run_live_agent` path and
+`VLAClient.act()` remain synchronous one-frame/one-action calls. The CLI now
+uses continuous streaming by default when `--base-url` selects a private VLA
+server; `--screenshot-loop` opts back into synchronous turns. The
+`--continuous-video` path runs capture, frame sending, and result receiving on
+separate threads. It associates each result with its source frame sequence,
+uses bounded queues, coalesces unsent captures, and drops predictions older
+than the configured freshness limit (500 ms by default). This implementation
+has not yet been exercised in an end-to-end run or accepted by a streaming
+performance gate. Its shutdown telemetry includes captured/sent/coalesced
+frame counts, matched and unmatched predictions, stale-result counts, and
+capture-to-decision frame-age P50/P95.
+
+The live path streams a sequence of timestamped RGB frames from desktop capture
+while inference and actuation run, coalescing stale frames under load. Each
+prediction is tied to its exact source frame sequence, and the runtime rejects
+results that are too old before the `CapabilityKernel` can authorize an action.
+Capture remains Pure-RGB: no DOM, accessibility tree, OCR, window-title
+scraping, or visible overlays enter the policy input. The action gate, kill
+switch, and fresh post-action verification remain in the loop.
+
+```mermaid
+flowchart LR
+    D["Windows desktop"] -->|continuous RGB frames<br/>sequence + capture time| C["PureRGBFrameCapture (MSS)<br/>bounded latest-frame buffer"]
+    C -->|authenticated binary frame stream| W["Persistent WebSocket"]
+    W -->|newest available frame| M["Single-frame VLA policy"]
+    M -->|action + source sequence| G["Freshness check<br/>CapabilityKernel"]
+    G -->|authorized action| D
+    D -->|fresh post-action frame| C
+```
+
+The current capture timestamp is the local monotonic time immediately after
+the MSS capture returns; it is not a WGC presentation timestamp and does not
+meet the separate Gate 2 synchronization requirement. WGC-backed timestamps
+and recorder integration remain follow-up work.
+
+This is continuous **frame streaming**, not native video-token input or
+interleaved audio/video reasoning. The active model still runs one visual frame
+per forward pass; native audio understanding is not implemented. The current
+T4 Stage-2 Showdown model latency is about 1.55 seconds per inference, longer
+than the stream's default 500 ms action freshness limit. The new path therefore
+continues to capture and stream frames but will drop those stale actions until
+serving latency improves or a stricter matched safety/latency gate justifies a
+different freshness limit. Report the capture rate, dropped/coalesced frames,
+frame-age-at-action, end-to-end P50/P95, and task success together before
+claiming this path provides a low-latency interactive experience.
+
+To use the remote stream on Windows, run
+`python -m avcs_sdk.run_live_agent --goal "..." --base-url <private-vla-url>`.
+Use `--screenshot-loop` to force the previous synchronous capture/action loop.
+Live hardware control still requires `--live` and explicit `--grant` values;
+dry-run remains the default.
+
 ## What “generative” means here
 
 There are three different things that should not be conflated:

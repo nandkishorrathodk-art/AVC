@@ -175,6 +175,52 @@ started.
 ### Capture-only raw-frame copy reduction (2026-12-03)
 
 The capture-only WGC benchmark now uses the raw sequence-aware accessor and passes the last observed frame sequence. It avoids RGB conversion and avoids copying pixel buffers for duplicate polls; frame timestamps, sequence checks, and the 20 ms freshness schedule remain unchanged. Focused tests passed **21/21** across checkpoint-config and capture-benchmark coverage. A 6.0018 s Windows capture-only measurement at requested 240 Hz reported 235 polls, 131 fresh frames (21.827 FPS), 104 duplicates, zero errors/invalid sequences, and 2.5253% normalized CPU across 10 logical CPUs. It reduced measured CPU from the earlier 6.6854% sample, but was not a controlled same-load comparison and remains above the `<2%` target; fresh-frame rate was also lower. It sent no input, wrote no dataset, and did not measure event sync or full recording/encoding cost. Gate 2 remains open.
+
+### Repeated live WGC capture-only diagnostics (2026-12-17)
+
+Using the repository `.venv` on the current Windows machine, two read-only
+`native_recorder --capture-benchmark --backend wgc --fps 240` runs completed.
+They sent no input and wrote no frames or dataset. The WGC static verification
+schedule capped polling at 50 Hz; both runs had zero capture errors and invalid
+sequences:
+
+| Duration | Polls/samples | Fresh frames | Duplicate polls | Normalized CPU / 10 CPUs |
+|---|---:|---:|---:|---:|
+| 6.010 s | 265 (44.09/s) | 247 (41.10 FPS) | 18 | 4.1595% |
+| 10.002 s | 439 (43.89/s) | 340 (33.99 FPS) | 99 | 3.3275% |
+
+These are uncontrolled current-desktop diagnostics; no deliberate screen
+animation was used. They measure capture freshness, not event/frame sync or an
+episode recording. Both exceed the `<2%` recorder CPU target. Because
+`event_sync_measured=false`, neither satisfies the strict `<5 ms` Golden episode
+gate; Gate 2 remains open.
+
+### Capture-only buffer reuse optimization (2026-12-17, `07f8023`)
+
+Commit `07f8023` updated `avcs.data.native_recorder.run_capture_only_benchmark` to supply a reusable `buffer_provider` into `grab_raw_with_timestamp` (avoiding per-poll raw-frame heap allocations) and raised the poll sleep cap to `0.05 s`. A subsequent read-only 10 s Windows WGC diagnostic (`.venv`, `--capture-benchmark --backend wgc --fps 240 --benchmark-duration 10`) completed with `0` capture errors and `0` invalid sequences:
+
+| Duration | Polls/samples | Fresh frames | Duplicate polls | Normalized CPU / 10 CPUs |
+|---|---:|---:|---:|---:|
+| 10.000 s | 449 (44.898/s) | 369 (36.899 FPS) | 80 | **1.5624%** (`1.5625 s` process CPU) |
+
+This clears the `<2%` recorder CPU ceiling in capture-only mode (`cpu_metric_reliable=true`), though `event_sync_measured=false` and `dataset_written=false`; end-to-end Gate 2 requires recording and passing `<5 ms`-synced real Windows episodes across all 10 primitives.
+
+### Current local recording-corpus audit (2026-12-17)
+
+The read-only `--audit-corpus --corpus-root runs/recordings` audit scanned 61
+shard directories and 63 episodes (4,573 rows): **1 episode / 69 steps passes**
+the strict sync and reliable CPU criteria; 62 episodes fail, and
+`live_sync_probe` contains both a passing and a failing episode, so the corpus
+gate remains false. The sole pass is WGC episode `ep_a55c3fb821`: P95 sync
+`3.9029 ms`, atomic P95 `4.052 ms`, reliable normalized CPU `1.9348%` over
+`15.021 s`. Its raw pixel-age P95 is `1,216.123 ms`, with 3,806 duplicate
+polls out of 4,199, so its sync pass does not establish consistently fresh
+screen frames. Passing-step primitive counts are `left_click: 3`,
+`right_click: 0`, `double_click: 1`, `mouse_move: 49`, `drag_start: 0`,
+`scroll: 2`, `hotkey: 6`, `type_text: 3`, `wait: 5`, `stop: 0`. Thus there is
+one strict-synced episode, not a representative 10-action corpus; right-click,
+drag, and stop have no passing steps. The historical 0/55 audit above is not
+the current corpus inventory.
 ## Loader metric correction
 
 The v19 1080p synthetic report measured 30.98 frames/s after shard decode. Its Parquet/MP4 load and JPEG frame materialization took another 4.2743 s; including that startup stage gives 144 / (4.2743 + 4.6477) = **16.14 end-to-end frames/s** for this short two-epoch run. The loader benchmark now reports decode-inclusive end-to-end FPS separately from post-load iteration FPS, plus actual `next(loader)` wait P50/P95/P99. The previous `batch_consume` timing only measured shape/count work after each batch arrived and should not be read as data-loader latency. This corrects benchmark observability; it does not yet optimize throughput or satisfy the 120 FPS target.
