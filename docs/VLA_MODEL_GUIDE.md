@@ -97,6 +97,14 @@ Use `--screenshot-loop` to force the previous synchronous capture/action loop.
 Live hardware control still requires `--live` and explicit `--grant` values;
 dry-run remains the default.
 
+- **Long-term unified target (`Frontier Vision`, unimplemented in 3B baseline):**
+  The roadmap target for Gate A4+ transitions from the current vision+text-only
+  `GUI-Actor-3B-Qwen2.5-VL` base to a single unified Omni backbone that handles
+  live desktop frames, native audio, compressed reasoning, and action heads in
+  one model (`<350 ms` E2E budget) without separate ASR/TTS planner hops. Current
+  `<5 ms` `LeRobot v3` Windows 11 recordings and action heads remain directly
+  reusable across that backbone transition.
+
 ## What “generative” means here
 
 There are three different things that should not be conflated:
