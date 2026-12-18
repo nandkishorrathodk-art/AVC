@@ -1567,6 +1567,7 @@ class ZeroLagWindowsRecorder:
         has_raw_grab = callable(getattr(self.capture, "grab_raw_with_timestamp", None))
         has_ts_grab = hasattr(self.capture, "grab_with_timestamp")
         last_seq = -1
+        last_ring_seq: Optional[int] = None
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
             try:
@@ -1575,7 +1576,11 @@ class ZeroLagWindowsRecorder:
                         if float(self.config.max_sync_target_ms) > 5.0:
                             wait_s = max(interval_s, WGC_STATIC_VERIFY_INTERVAL_S)
                         else:
-                            strict_budget_s = max(0.001, float(self.config.max_sync_target_ms) * 0.5 / 1000.0)
+                            # Keep ~1.5ms timeout so Windows scheduler wakeup jitter + 2ms margin hold <5ms P95.
+                            strict_budget_s = max(
+                                0.001,
+                                min(0.0018, float(self.config.max_sync_target_ms) * 0.30 / 1000.0),
+                            )
                             wait_s = min(interval_s, strict_budget_s)
                     else:
                         wait_s = interval_s
@@ -1593,6 +1598,11 @@ class ZeroLagWindowsRecorder:
                     poll_ns = time.perf_counter_ns()
                     self._capture_polls += 1
                     if frame_seq != last_seq and raw_buf is not None:
+                        if last_ring_seq is not None:
+                            self.ring_buffer.mark_latest_verified(
+                                max(0, int(cap_ns) - 1),
+                                expected_seq=last_ring_seq,
+                            )
                         entry = self.ring_buffer.push_frame(
                             raw_buf,
                             dpi_scale=self.geometry.dpi_scale,
@@ -1601,6 +1611,7 @@ class ZeroLagWindowsRecorder:
                             pixel_format=pix_fmt,
                         )
                         last_seq = frame_seq
+                        last_ring_seq = entry.seq
                         self._frames_captured += 1
                         # Confirm WGC seq is still unchanged after buffer copy/preview.
                         cur_seq = getattr(self.capture, "_frame_seq", frame_seq)

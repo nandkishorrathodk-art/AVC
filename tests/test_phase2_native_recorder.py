@@ -23,6 +23,7 @@ from avcs.data.native_recorder import (
     ACTION_TYPE,
     ACTION_VOCAB_10,
     ACTION_WAIT,
+    BaseCaptureAdapter,
     PreActionFrameRingBuffer,
     RawInputActionAssembler,
     RawInputEvent,
@@ -640,7 +641,61 @@ def test_capture_loop_does_not_retimestamp_repeated_wgc_buffers():
     strict_thread.start()
     strict_thread.join(timeout=1.0)
     assert not strict_thread.is_alive()
-    assert all(timeout <= 0.004 for timeout in strict_capture.timeouts)
+    assert all(timeout <= 0.002 for timeout in strict_capture.timeouts)
+
+
+def test_capture_loop_marks_previous_frame_verified_before_pushing_new_frame():
+    """Advancing prior frame's last_verified_ns to cap_ns - 1 avoids staleness during frame handoff."""
+    frame_a = np.full((32, 32, 3), 10, dtype=np.uint8)
+    frame_b = np.full((32, 32, 3), 20, dtype=np.uint8)
+
+    class TwoFrameCapture(BaseCaptureAdapter):
+        def __init__(self):
+            self.calls = 0
+            self.stop_event = None
+
+        def open(self):
+            return self
+
+        def close(self):
+            pass
+
+        def supported_modes(self):
+            return ("rgb",)
+
+        def grab(self):
+            return frame_a
+
+        def get_geometry(self):
+            return DisplayGeometry(0, 0, 32, 32, 1.0, False)
+
+        def grab_with_timestamp(self, timeout_s=0.0):
+            del timeout_s
+            self.calls += 1
+            if self.calls == 1:
+                return frame_a, self.t1_ns, 1
+            if self.stop_event is not None:
+                self.stop_event.set()
+            return frame_b, self.t2_ns, 2
+
+    base_ns = time.perf_counter_ns() + 100_000_000
+    cap = TwoFrameCapture()
+    cap.t1_ns = base_ns
+    cap.t2_ns = base_ns + 7_000_000
+    rec = ZeroLagWindowsRecorder(
+        RecorderConfig(backend="synthetic", target_fps=240.0, max_sync_target_ms=5.0),
+        capture_adapter=cap,
+        backend_name="wgc",
+        use_os_raw_input=False,
+    )
+    cap.stop_event = rec._stop_event
+    rec._capture_loop()
+
+    frames = list(rec.ring_buffer._frames)
+    assert len(frames) == 2
+    assert frames[0].present_ns == cap.t1_ns
+    assert frames[0].last_verified_ns == cap.t2_ns - 1
+    assert frames[1].present_ns == cap.t2_ns
 
 
 def test_static_screen_last_verified_ns_passes_25ms_gate_with_strict_causality(tmp_path):
