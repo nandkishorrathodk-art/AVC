@@ -711,6 +711,15 @@ class PreActionFrameRingBuffer:
         return float(min(1.0, max(0.0, delta)))
 
 
+_STOP_COMBOS = frozenset({"ctrl+shift+f12", "alt+ctrl+x"})
+
+
+def is_stop_hotkey_combo(vk_code: int, modifiers: Sequence[str]) -> bool:
+    """Return True for recorder stop hotkeys (Ctrl+Alt+X or Ctrl+Shift+F12)."""
+    _, combo, _ = _vk_to_label_and_char(vk_code, sorted(modifiers))
+    return combo in _STOP_COMBOS
+
+
 def _vk_to_label_and_char(vk_code: int, modifiers: Sequence[str]) -> Tuple[bool, str, str]:
     """Maps a Win32 virtual key code cleanly into (is_hotkey, hotkey_label, typed_char)."""
     ctrl_or_alt = any(m in ("ctrl", "alt", "win") for m in modifiers)
@@ -1173,7 +1182,7 @@ class Win32RawInputListener:
                             elif not is_up:
                                 mods = tuple(sorted(self._down_mods))
                                 is_hotkey, combo, ch = _vk_to_label_and_char(vk, mods)
-                                if combo == "ctrl+shift+f12":
+                                if is_stop_hotkey_combo(vk, mods):
                                     self._queue.put(RawInputEvent(now_ns, "stop", vk_code=vk, modifiers=mods))
                                 elif is_hotkey or ch:
                                     self._queue.put(
@@ -2951,8 +2960,8 @@ def main() -> None:
                 )
                 raise SystemExit(2)
             print(
-                f"Recording pure-RGB ({rec.backend_name}) + Raw Input for {args.duration:.1f}s "
-                f"(press Ctrl+Shift+F12 to stop early)..."
+                f"Recording desktop ({rec.backend_name}) + Raw Input for {args.duration:.1f}s "
+                f"(press Ctrl+Alt+X or Ctrl+Shift+F12 to stop early)..."
             )
             res = rec.record_session(
                 duration_s=args.duration,
