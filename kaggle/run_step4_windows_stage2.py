@@ -600,6 +600,9 @@ def main() -> None:
     if rc_sd != 0:
         raise RuntimeError(f"Step 4 Showdown parity check failed with exit code {rc_sd}")
 
+    zip_best_only = os.environ.get("AVCS_STEP4_ZIP_BEST_ONLY", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
     zip_path = "/kaggle/working/avcs_step4_windows_stage2_results.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel_dir in (save_dir, os.path.join(repo, "benchmarks", "results"), ov_dir):
@@ -607,6 +610,8 @@ def main() -> None:
                 continue
             for root_d, _, files in os.walk(rel_dir):
                 for fn in files:
+                    if zip_best_only and fn.endswith(".pt") and fn != os.path.basename(best_ckpt):
+                        continue
                     if fn.endswith((".json", ".pt", ".png")):
                         fp = os.path.join(root_d, fn)
                         zf.write(fp, arcname=os.path.relpath(fp, repo))
