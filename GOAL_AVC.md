@@ -42,8 +42,8 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 |---|---|---|
 | **Backbone** | `GUI-Actor-3B-Qwen2.5-VL` (`3.75B` open base + `38.36M` LoRA/action heads) | Unified Audio + Video + Thinking + Action Omni backbone |
 | **Input / Reasoning** | Single desktop frame + text instruction (`0` native audio, `0` CoT thinking) | Continuous live video + native audio + interleaved fast thinking |
-| **Windows 11 Control** | `v8` failed closed on live Windows 11 (`0` real Windows demos in `v8`); **`17 / 500`** clean `<5 ms` episodes collected | Reliable execution across daily Windows apps + error recovery |
-| **Grounding (`Showdown-557`)** | Untouched base `63.55%` strict; `v8` scored `55.66%` strict / `64.81% @15px` (`benchmarks/results/l4_v8_557.json`) | `>= 65-73%+` grounding + strong OSWorld / Windows task completion |
+| **Windows 11 Control** | Real-Windows Kaggle T4 run (`avcs-win11-100-stage2-train`, Epoch 5 `best.pt`, `95` real Win11 episodes, `0` synthetic fallback): held-out `13` episodes hit `hotkey 12/12`, `type_text 8/8`, `stop 1/2`, `left_click 17/42`, `wait 29/54` (`action_acc=33.50%`, `sharp_bbox=49.12%` on `overfit_check --max-samples 200`; `right_click`/`double_click`/`drag_start`/`scroll` `0%` due to low counts). **`95 / 500`** clean `<5 ms` episodes collected (`5,847` steps, `10/10` actions). | Reliable execution across daily Windows apps + error recovery |
+| **Grounding (`Showdown`)** | Untouched base `63.55%` strict (`557`, RTX 4090); `v8` `55.66%` strict / `64.81% @15px` (`557`, L4, [`benchmarks/results/l4_v8_557.json`](benchmarks/results/l4_v8_557.json)); **Real-Windows `95`-ep Epoch 5 `best.pt`**: **`68.00%` strict / `77.00% @15px` on `Showdown-100` dev** (`1,003,520 px`, T4 `1,776.30 ms` mean; full-557 dev eval pending) | `>= 65-73%+` grounding + strong OSWorld / Windows task completion |
 | **Serving Latency** | RTX 4090 loopback: `342.15 ms` WS P95 (`1,003,520 px`); AWS L4 eager `bf16`: `880.26 ms` P95; laptop CPU: OOM / iGPU `~13.3 s` | **`< 350 ms` E2E** on private serving GPU (`<= 210-250 ms` server P95) |
 
 ---
@@ -52,10 +52,10 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 
 > Every Windows 11 trajectory recorded today (`LeRobot v3` MP4 + `<5 ms`-synced Parquet actions) is **backbone-agnostic**. Recording clean Windows 11 data now directly trains both today's `3B` policy and tomorrow's unified Omni backbone without re-recording.
 
-### Phase 1 — Prove Live Windows 11 Execution (`v9`, Immediate)
-- Record **Round 5 (`#021-#025`)** using `avcs.data.native_recorder` with `Ctrl+Alt+X` stop so all `10/10` primitives (`right_click`, `double_click`, `drag_start`, `stop`) reach clean coverage (`22+` verified episodes in `runs/golden_corpus_verified`).
-- Train **`v9`** on free Kaggle T4 mixing our real Windows 11 demos + commercial-safe **`AgentNet` (`22.6K` human OS trajectories, MIT)** + **`ShowUI-desktop`** grounding replay (preserving `>= 65%` grounding).
-- Verify live actuation on real Windows 11 apps (`Notepad`, `File Explorer`, `Browser`, `Calculator`).
+### Phase 1 — Real Windows 11 Execution (In Progress — `95 / 500` Verified)
+- **`95` real `<5 ms`-synced Windows 11 episodes** (`5,847` steps, `10/10` actions, 2 UIPI wait-only Task Manager clips excluded) uploaded privately to `nandkishorrathod/avcs-win11-100-verified` and trained on free Kaggle T4 (`avcs-win11-100-stage2-train`, `COMPLETE`).
+- Epoch 5 `best.pt` preserved `Showdown-100` dev grounding at **`68.00%` strict / `77.00% @15px`** and learned `hotkey (12/12)`, `type_text (8/8)`, `stop (1/2)`, and `left_click (17/42)` on `13` unseen Windows 11 episodes.
+- **Immediate gap:** Scale rare actions (`right_click`, `double_click`, `drag_start`, `scroll`, `stop`) + mix commercial-safe **`AgentNet`** trajectories, run full-557 dev eval, and verify live actuation on real Windows 11 apps (`Notepad`, `File Explorer`, `Browser`, `Calculator`).
 
 ### Phase 2 — Scale Verified Windows Corpus & Serving Speed (Gate 2 + Latency)
 - Scale verified `<5 ms`-synced / `<2%`-CPU Windows 11 demos from `22 -> 500` (including `10-15%` human recovery clips where misclicks/wrong windows are corrected).
