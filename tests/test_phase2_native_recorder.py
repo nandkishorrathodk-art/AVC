@@ -698,6 +698,15 @@ def test_capture_loop_marks_previous_frame_verified_before_pushing_new_frame():
     assert frames[1].present_ns == cap.t2_ns
 
 
+def test_is_stop_hotkey_combo_accepts_ctrl_alt_x_and_ctrl_shift_f12():
+    from avcs.data.native_recorder import VK_F12, is_stop_hotkey_combo
+
+    assert is_stop_hotkey_combo(VK_F12, ("ctrl", "shift")) is True
+    assert is_stop_hotkey_combo(ord("X"), ("ctrl", "alt")) is True
+    assert is_stop_hotkey_combo(ord("X"), ("alt", "ctrl")) is True
+    assert is_stop_hotkey_combo(ord("C"), ("ctrl",)) is False
+
+
 def test_static_screen_last_verified_ns_passes_25ms_gate_with_strict_causality(tmp_path):
     """Static screen holds advance last_verified_ns without duplicate frames, pass <=25ms, and keep >=2ms causality."""
     from avcs.data.lerobot_v3 import save_lerobot_v3_shards

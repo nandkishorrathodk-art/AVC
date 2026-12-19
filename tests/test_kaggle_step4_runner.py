@@ -166,3 +166,91 @@ def test_step4_prepare_teacher_demo_dirs_and_val_selection(tmp_path):
         },
     )
     assert selected == [ep_dirs[-1]]
+
+
+def test_step4_discovers_multi_episode_corpus_dir(tmp_path):
+    runner = _load_runner()
+    corpus = tmp_path / "avcs-win11-100-verified"
+    (corpus / "data" / "chunk-000").mkdir(parents=True)
+    (corpus / "manifest.json").write_text(
+        json.dumps({"episodes": [{"episode_id": "ep_1"}, {"episode_id": "ep_2"}]}),
+        encoding="utf-8",
+    )
+    assert runner.find_verified_corpus_dirs(str(tmp_path), env={}) == [str(corpus)]
+    assert runner.find_verified_corpus_dirs(str(tmp_path), env={"AVCS_STEP4_CORPUS_DIR": str(corpus)}) == [str(corpus)]
+
+
+def test_step4_materialize_validation_demo_dirs_from_multi_episode_corpus(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    runner = _load_runner()
+    corpus = tmp_path / "corpus"
+    data_dir = corpus / "data" / "chunk-000"
+    vid_dir = corpus / "videos" / "chunk-000"
+    data_dir.mkdir(parents=True)
+    vid_dir.mkdir(parents=True)
+    (vid_dir / "ep_val.mp4").write_bytes(b"fake-mp4-val")
+    (vid_dir / "ep_train.mp4").write_bytes(b"fake-mp4-train")
+
+    table = pa.table({
+        "episode_id": ["ep_train", "ep_train", "ep_val"],
+        "step_index": [0, 1, 0],
+        "video_relpath": [
+            "videos/chunk-000/ep_train.mp4",
+            "videos/chunk-000/ep_train.mp4",
+            "videos/chunk-000/ep_val.mp4",
+        ],
+    })
+    pq.write_table(table, data_dir / "file-000.parquet")
+
+    out_root = tmp_path / "val_out"
+    val_dirs = runner.materialize_validation_demo_dirs(
+        [str(corpus)],
+        {
+            "windows_train_episode_ids": ["ep_train"],
+            "windows_val_episode_ids": ["ep_val"],
+            "windows_episode_split_disjoint": True,
+        },
+        out_root=str(out_root),
+    )
+    assert len(val_dirs) == 1
+    val_dir = Path(val_dirs[0])
+    manifest = json.loads((val_dir / "meta" / "recording_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["episode_id"] == "ep_val"
+    assert (val_dir / "videos" / "chunk-000" / "ep_val.mp4").exists()
+    assert not (val_dir / "videos" / "chunk-000" / "ep_train.mp4").exists()
+    loaded = pq.read_table(val_dir / "data" / "chunk-000" / "file-000.parquet")
+    assert loaded["episode_id"].to_pylist() == ["ep_val"]
+
+
+def test_trainer_routes_lerobot_dir_with_golden_in_name_to_lerobot_loader(tmp_path, monkeypatch):
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from kaggle import train_vla_gui_actor as trainer
+
+    corpus = tmp_path / "golden_corpus_verified"
+    (corpus / "data").mkdir(parents=True)
+    called: list[str] = []
+
+    def fake_ingest_lerobot(self, root_dir, max_samples):
+        called.append(f"lerobot:{root_dir.name}")
+        self.samples.append({"stub": True})
+
+    def fake_ingest_golden(self, golden_dir):
+        called.append(f"golden:{golden_dir.name}")
+        self.samples.append({"stub": True})
+
+    monkeypatch.setattr(trainer.GroundingDataset, "_ingest_lerobot_v3_root", fake_ingest_lerobot)
+    monkeypatch.setattr(trainer.GroundingDataset, "_ingest_golden_directory", fake_ingest_golden)
+
+    trainer.GroundingDataset(
+        dataset_paths=[str(corpus)],
+        dataset_source="mixed",
+        stream_hf=False,
+        allow_synthetic_fallback=False,
+    )
+    assert called == ["lerobot:golden_corpus_verified"]

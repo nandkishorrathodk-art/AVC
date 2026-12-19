@@ -1116,7 +1116,9 @@ class GroundingDataset(Dataset):
                         logger.debug(f"Golden trajectory directory {p_str} does not exist; cleanly skipping.")
                     continue
 
-                if p.is_dir() and "golden" in p_str:
+                if p.is_dir() and (p / "data").is_dir():
+                    self._ingest_lerobot_v3_root(p, max_samples)
+                elif p.is_dir() and "golden" in p_str:
                     self._ingest_golden_directory(p)
                 elif p.is_dir():
                     self._ingest_lerobot_v3_root(p, max_samples)
@@ -1150,7 +1152,9 @@ class GroundingDataset(Dataset):
                         p = Path(repo_root) / p
                     if not p.exists():
                         continue
-                    if p.is_dir() and "golden" in p_str:
+                    if p.is_dir() and (p / "data").is_dir():
+                        self._ingest_lerobot_v3_root(p, max_samples)
+                    elif p.is_dir() and "golden" in p_str:
                         self._ingest_golden_directory(p)
                     elif p.is_dir():
                         self._ingest_lerobot_v3_root(p, max_samples)

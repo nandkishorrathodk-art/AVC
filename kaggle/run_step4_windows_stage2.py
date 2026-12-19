@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,43 @@ def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
     from avcs.data.lerobot_v3 import discover_verified_demo_dirs
 
     return discover_verified_demo_dirs(input_root=input_root)
+
+
+def find_verified_corpus_dirs(
+    input_root: str = "/kaggle/input",
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Find verified Windows demos (`demo_10..99`) or a multi-episode LeRobot v3 corpus dir."""
+    source = os.environ if env is None else env
+    explicit = (source.get("AVCS_STEP4_CORPUS_DIR") or "").strip()
+    if explicit:
+        if not os.path.isdir(os.path.join(explicit, "data")):
+            raise RuntimeError(f"AVCS_STEP4_CORPUS_DIR has no data/ directory: {explicit}")
+        return [explicit]
+
+    demo_dirs = find_verified_demo_dirs(input_root=input_root)
+    if demo_dirs:
+        return demo_dirs
+
+    if not os.path.isdir(input_root):
+        return []
+
+    corpus_dirs: list[str] = []
+    for cur_root, dirnames, filenames in os.walk(input_root):
+        dirnames.sort()
+        if "data" in dirnames and "manifest.json" in filenames:
+            manifest_path = os.path.join(cur_root, "manifest.json")
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+            except (OSError, json.JSONDecodeError):
+                manifest = {}
+            if isinstance(manifest.get("episodes"), list) and len(manifest["episodes"]) > 0:
+                corpus_dirs.append(cur_root)
+                dirnames[:] = []
+                continue
+        dirnames[:] = [d for d in dirnames if d not in ("data", "videos", "meta")]
+    return sorted(corpus_dirs)
 
 
 def prepare_teacher_demo_dirs(
@@ -121,19 +159,18 @@ def prepare_teacher_demo_dirs(
     return ep_dirs
 
 
-def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict) -> list[str]:
-    """Fail closed unless checkpoint metadata identifies disjoint Windows validation episodes."""
+def _extract_validated_split_ids(checkpoint_metadata: dict) -> tuple[set[str], set[str]]:
     raw_train_ids = checkpoint_metadata.get("windows_train_episode_ids", [])
     raw_val_ids = checkpoint_metadata.get("windows_val_episode_ids", [])
     if not isinstance(raw_train_ids, (list, tuple)) or not isinstance(raw_val_ids, (list, tuple)):
         raise RuntimeError("Fail-closed evaluation: checkpoint Windows episode IDs must be explicit lists")
-    train_ids = [str(value).strip() for value in raw_train_ids]
+    train_id_list = [str(value).strip() for value in raw_train_ids]
     val_id_list = [str(value).strip() for value in raw_val_ids]
-    if any(not value or value == "None" for value in train_ids + val_id_list):
+    if any(not value or value == "None" for value in train_id_list + val_id_list):
         raise RuntimeError("Fail-closed evaluation: checkpoint contains an empty Windows episode ID")
-    if len(train_ids) != len(set(train_ids)) or len(val_id_list) != len(set(val_id_list)):
+    if len(train_id_list) != len(set(train_id_list)) or len(val_id_list) != len(set(val_id_list)):
         raise RuntimeError("Fail-closed evaluation: checkpoint contains duplicate Windows episode IDs")
-    train_ids = set(train_ids)
+    train_ids = set(train_id_list)
     val_ids = set(val_id_list)
     if not train_ids:
         raise RuntimeError("Fail-closed evaluation: checkpoint has no recorded Windows training episode IDs")
@@ -141,6 +178,22 @@ def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict)
         raise RuntimeError("Fail-closed evaluation: checkpoint has no held-out Windows episode IDs")
     if not checkpoint_metadata.get("windows_episode_split_disjoint", False) or train_ids & val_ids:
         raise RuntimeError("Fail-closed evaluation: checkpoint Windows train/validation episode IDs overlap")
+    return train_ids, val_ids
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst):
+        os.remove(dst)
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict) -> list[str]:
+    """Fail closed unless checkpoint metadata identifies disjoint Windows validation episodes."""
+    _, val_ids = _extract_validated_split_ids(checkpoint_metadata)
 
     id_to_dir: dict[str, str] = {}
     for demo_dir in demo_dirs:
@@ -163,6 +216,91 @@ def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict)
     if missing_ids:
         raise RuntimeError(f"Fail-closed evaluation: held-out episodes missing from mounted demos: {missing_ids}")
     return [id_to_dir[episode_id] for episode_id in sorted(val_ids)]
+
+
+def materialize_validation_demo_dirs(
+    demo_dirs: list[str],
+    checkpoint_metadata: dict,
+    out_root: str = "/tmp/avcs_val_episodes",
+) -> list[str]:
+    """Select held-out validation shard dirs for both per-episode and multi-episode corpora."""
+    if demo_dirs and all(os.path.isfile(os.path.join(d, "meta", "recording_manifest.json")) for d in demo_dirs):
+        return select_validation_demo_dirs(demo_dirs, checkpoint_metadata)
+
+    _, val_ids = _extract_validated_split_ids(checkpoint_metadata)
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    if os.path.exists(out_root):
+        shutil.rmtree(out_root, ignore_errors=True)
+    os.makedirs(out_root, exist_ok=True)
+
+    seen_ep_sources: dict[str, str] = {}
+    ep_tables: dict[str, tuple[str, list[pa.Table]]] = {}
+    val_id_array = pa.array(sorted(val_ids))
+
+    for corpus_dir in demo_dirs:
+        data_dir = os.path.join(corpus_dir, "data")
+        if not os.path.isdir(data_dir):
+            raise RuntimeError(f"Fail-closed evaluation: missing data/ directory in {corpus_dir}")
+        pq_files: list[str] = []
+        for cur_root, _, files in os.walk(data_dir):
+            for fn in sorted(files):
+                if fn.endswith(".parquet"):
+                    pq_files.append(os.path.join(cur_root, fn))
+        if not pq_files:
+            raise RuntimeError(f"Fail-closed evaluation: no parquet shards found in {data_dir}")
+
+        for pf in sorted(pq_files):
+            table = pq.read_table(pf)
+            if "episode_id" not in table.column_names:
+                raise RuntimeError(f"Fail-closed evaluation: parquet shard missing episode_id column: {pf}")
+            matched = table.filter(pc.is_in(table["episode_id"], value_set=val_id_array))
+            if matched.num_rows == 0:
+                continue
+            unique_eps = matched["episode_id"].unique().to_pylist()
+            for ep_raw in unique_eps:
+                ep_id = str(ep_raw)
+                sub = matched.filter(pc.equal(matched["episode_id"], ep_raw))
+                prev_src = seen_ep_sources.get(ep_id)
+                if prev_src is not None and prev_src != corpus_dir:
+                    raise RuntimeError(
+                        f"Fail-closed evaluation: duplicate episode_id {ep_id!r} across {prev_src} and {corpus_dir}"
+                    )
+                seen_ep_sources[ep_id] = corpus_dir
+                ep_tables.setdefault(ep_id, (corpus_dir, []))[1].append(sub)
+
+    missing_ids = sorted(val_ids - set(ep_tables))
+    if missing_ids:
+        raise RuntimeError(f"Fail-closed evaluation: held-out episodes missing from mounted corpus: {missing_ids}")
+
+    val_dirs: list[str] = []
+    for ep_id in sorted(val_ids):
+        corpus_dir, parts = ep_tables[ep_id]
+        ep_table = pa.concat_tables(parts, promote_options="default") if len(parts) > 1 else parts[0]
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", ep_id)
+        ep_dir = os.path.join(out_root, f"val_{safe_id}")
+        shard_dir = os.path.join(ep_dir, "data", "chunk-000")
+        meta_dir = os.path.join(ep_dir, "meta")
+        os.makedirs(shard_dir, exist_ok=True)
+        os.makedirs(meta_dir, exist_ok=True)
+        pq.write_table(ep_table, os.path.join(shard_dir, "file-000.parquet"))
+
+        if "video_relpath" in ep_table.column_names:
+            for rel_raw in ep_table["video_relpath"].unique().to_pylist():
+                rel = str(rel_raw or "").strip()
+                if not rel:
+                    continue
+                src_vid = os.path.join(corpus_dir, rel)
+                if os.path.isfile(src_vid):
+                    _link_or_copy(src_vid, os.path.join(ep_dir, rel))
+
+        with open(os.path.join(meta_dir, "recording_manifest.json"), "w", encoding="utf-8") as mf:
+            json.dump({"episode_id": ep_id, "source_corpus": corpus_dir}, mf, indent=2)
+        val_dirs.append(ep_dir)
+
+    return val_dirs
 
 
 def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dict, list[str]]:
@@ -304,7 +442,7 @@ def main() -> None:
     teacher_backend = os.environ.get("AVCS_STEP4_TEACHER_BACKEND", "desktop_sandbox")
     demo_dirs: list[str] = []
     if not use_teacher_factory:
-        demo_dirs = find_verified_demo_dirs()
+        demo_dirs = find_verified_corpus_dirs()
     if use_teacher_factory or len(demo_dirs) == 0:
         allow_fallback = use_teacher_factory or os.environ.get("AVCS_STEP4_ALLOW_TEACHER_FALLBACK", "1").strip().lower() in {
             "1", "true", "yes", "on"
@@ -399,7 +537,7 @@ def main() -> None:
         best_ckpt = os.path.join(save_dir, f"gui_actor_step6_2_epoch_{epochs}.pt")
     print(f"\nStep 4-Eval: Evaluating Best Checkpoint -> {best_ckpt}", flush=True)
     checkpoint_metadata = torch.load(best_ckpt, map_location="cpu", weights_only=False)
-    val_demo_dirs = select_validation_demo_dirs(demo_dirs, checkpoint_metadata)
+    val_demo_dirs = materialize_validation_demo_dirs(demo_dirs, checkpoint_metadata)
     print(
         "Held-out Windows validation episode IDs: "
         f"{sorted(checkpoint_metadata['windows_val_episode_ids'])}",
