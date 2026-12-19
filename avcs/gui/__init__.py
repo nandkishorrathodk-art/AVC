@@ -7,7 +7,6 @@ import sys
 from typing import Any
 
 from avcs.gui.demo_source import CATEGORIES, DemoSceneSource
-from avcs.gui.server import GuiApp, ScreenModel, build_app
 
 _desktop_mod = None
 
@@ -53,6 +52,12 @@ def __getattr__(name: str) -> Any:
     if name == "AVCSDesktopApp":
         mod = _load_desktop_gui()
         val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    if name in ("GuiApp", "ScreenModel", "build_app"):
+        from avcs.gui import server as _server
+
+        val = getattr(_server, name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -412,13 +412,13 @@ def train_ui_grounder(
     return results_dict
 
 
-if __name__ == "__main__":
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Train AVCS Neural UI Grounder on CPU")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--output-dir", type=str, default="runs/synthetic_ui_grounder")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     train_ui_grounder(
         epochs=args.epochs,
@@ -426,3 +426,8 @@ if __name__ == "__main__":
         learning_rate=args.lr,
         output_dir=args.output_dir,
     )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
