@@ -115,6 +115,29 @@ def test_lerobot_action_normalization_matches_vla_class_order():
         assert normalize_open_source_action(class_name) == class_id
 
 
+def test_jsonl_ingestion_rejects_explicit_unknown_action_instead_of_relabeling_click(tmp_path):
+    dataset = GroundingDataset.__new__(GroundingDataset)
+    dataset.samples = []
+    dataset.leakage_filtered_count = 0
+    dataset.unknown_action_label_count = 0
+    path = tmp_path / "actions.jsonl"
+    path.write_text(
+        "\n".join([
+            json.dumps({"instruction": "scroll page", "conversations": [
+                {"from": "assistant", "value": '{"action":"scrolling","coordinate":[40,50]}'}
+            ]}),
+            json.dumps({"instruction": "click button", "conversations": [
+                {"from": "assistant", "value": '{"action":"click","coordinate":[40,50]}'}
+            ]}),
+        ]),
+        encoding="utf-8",
+    )
+    dataset._ingest_jsonl(path, max_samples=10)
+    assert dataset.unknown_action_label_count == 1
+    assert len(dataset.samples) == 1
+    assert dataset.samples[0]["action_idx"] == 0
+
+
 # --------------------------------------------------------------------------- #
 # 1. Auto-Torchrun Launcher Tests
 # --------------------------------------------------------------------------- #

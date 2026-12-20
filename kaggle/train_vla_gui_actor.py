@@ -1095,6 +1095,7 @@ class GroundingDataset(Dataset):
         self._prompt_rng = random.Random(42)
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
+        self.unknown_action_label_count = 0
         self.sync_filtered_episode_count = 0
         self.source_counts: Counter[str] = Counter()
 
@@ -1249,6 +1250,7 @@ class GroundingDataset(Dataset):
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
             f"[METADATA FILTER] {self.leakage_filtered_count} held-out marker records filtered; "
+            f"[ACTION LABEL QA] {self.unknown_action_label_count} explicit unknown labels rejected; "
             f"[ACTION SUFFIX] include_action_suffix={self.include_action_suffix}; "
             f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the strict <5ms Gate 2 sync/validity gate."
         )
@@ -1312,6 +1314,7 @@ class GroundingDataset(Dataset):
                     instruction = data.get("instruction") or data.get("query") or data.get("task") or "Click target"
                     conversations = data.get("conversations", [])
                     action_idx = 0  # default left_click
+                    invalid_action_label = False
                     target_xy = [0.5, 0.5]
                     img_w = float(data.get("width", 0.0) or data.get("img_w", 0.0) or 0.0)
                     img_h = float(data.get("height", 0.0) or data.get("img_h", 0.0) or 0.0)
@@ -1348,11 +1351,15 @@ class GroundingDataset(Dataset):
                                     except Exception:
                                         pass
 
-                            action_name = parsed.get("action") or parsed.get("act") or "left_click"
-                            if action_name == "click":
-                                action_name = "left_click"
-                            if action_name in ACTION_VOCAB_10:
-                                action_idx = ACTION_VOCAB_10.index(action_name)
+                            raw_action_name = parsed.get("action") or parsed.get("act")
+                            if raw_action_name is not None:
+                                action_name = str(raw_action_name).strip().lower().replace("-", "_").replace(" ", "_")
+                                if action_name == "click":
+                                    action_name = "left_click"
+                                if action_name not in ACTION_VOCAB_10:
+                                    invalid_action_label = True
+                                else:
+                                    action_idx = ACTION_VOCAB_10.index(action_name)
 
                             coord = parsed.get("coordinate") or parsed.get("point") or parsed.get("target_coord")
                             if not coord:
@@ -1369,6 +1376,10 @@ class GroundingDataset(Dataset):
                                 ref_h = img_h if img_h > 0 else 800.0
                                 cx, cy = _norm_point_pair(coord, ref_w, ref_h)
                                 target_xy = [round(min(1.0, max(0.0, cx)), 6), round(min(1.0, max(0.0, cy)), 6)]
+
+                    if invalid_action_label:
+                        self.unknown_action_label_count += 1
+                        continue
 
                     # Fallback to root-level coordinates if conversation turns didn't contain coordinates
                     if target_xy == [0.5, 0.5] and (root_coord or root_bbox):
@@ -4439,6 +4450,7 @@ def run_ddp_training(
                     "total_ingested_samples": len(full_dataset.samples),
                     "synthetic_sample_count": int(full_dataset.source_counts.get("synthetic", 0)),
                     "metadata_marker_filtered_count": int(full_dataset.leakage_filtered_count),
+                    "unknown_action_label_count": int(full_dataset.unknown_action_label_count),
                     "heldout_image_fingerprint_check": overlap_report,
                 },
             }
