@@ -116,6 +116,13 @@ the roadmap's sub-350 ms end-to-end 3B latency target.
 
 ## Remaining Gate 1 work
 
+- After retrieving the latest real-Windows Stage 2 checkpoint, run
+  `kaggle/eval_step4_checkpoint_full557.py` with its observed SHA-256. The
+  runner fails closed on a hash mismatch or incomplete coverage and labels
+  Showdown-Clicks-Dev as development-only; it records the model-call latency
+  scope separately from end-to-end serving latency. Local contract tests:
+  `tests/test_step4_full557_eval.py` (**7 passed**). The script has not yet
+  been run on a Kaggle checkpoint.
 - Integrate the completed 557-sample Showdown report into the canonical Gate 1
   leaderboard while preserving checkpoint SHA-256, backend/device, and latency.
 - Supply the official ScreenSpot-Pro annotations plus RGB images and the
