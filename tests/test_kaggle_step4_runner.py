@@ -164,7 +164,8 @@ def test_kaggle_step4_kernel_uses_verified_corpus_and_disables_teacher_fallback(
     ]
     assert '"AVCS_STEP4_USE_TEACHER_FACTORY": "0"' in launcher
     assert '"AVCS_STEP4_ALLOW_TEACHER_FALLBACK": "0"' in launcher
-    assert '"AVCS_SOURCE_BUNDLE_DIR": "/kaggle/input/avcs-step4-v9-source/avcs_source"' in launcher
+    assert '"AVCS_SOURCE_BUNDLE_DIR": str(source_root)' in launcher
+    assert 'Path("/kaggle/input/avcs-step4-v9-source")' in launcher
 
 
 def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():
