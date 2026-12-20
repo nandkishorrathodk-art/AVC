@@ -1,6 +1,6 @@
 {
-  "id": "nandkishorrathod/avcs-step4-windows-stage2-train",
-  "title": "AVCS Step 4 Windows Stage 2 Real Corpus v9",
+  "id": "nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9",
+  "title": "AVCS Step 4 Windows Stage 2 Real Corpus V9",
   "code_file": "run_kernel.py",
   "language": "python",
   "kernel_type": "script",
