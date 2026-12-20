@@ -1050,6 +1050,21 @@ class QwenGUIActorModel(nn.Module):
 # 3. Fail-Closed Grounding Dataset Ingestion (Metadata-Marker Filter)
 # --------------------------------------------------------------------------- #
 
+def _manifest_excluded_episode_ids(root_dir: Path) -> set[str]:
+    """Read explicit corpus-level episode exclusions, failing closed on malformed declarations."""
+    manifest_path = root_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read LeRobot corpus manifest {manifest_path}: {exc}") from exc
+    excluded = manifest.get("excluded_uipi_wait_only", [])
+    if not isinstance(excluded, list) or any(not isinstance(item, str) or not item for item in excluded):
+        raise RuntimeError(f"Invalid excluded_uipi_wait_only declaration in {manifest_path}")
+    return set(excluded)
+
+
 class GroundingDataset(Dataset):
     """Large-scale desktop grounding dataset supporting OS-Atlas, ShowUI-desktop, and Golden trajectories.
 
@@ -1097,6 +1112,7 @@ class GroundingDataset(Dataset):
         self.leakage_filtered_count = 0
         self.unknown_action_label_count = 0
         self.sync_filtered_episode_count = 0
+        self.manifest_excluded_episode_count = 0
         self.source_counts: Counter[str] = Counter()
 
         default_local_paths = [
@@ -1251,6 +1267,7 @@ class GroundingDataset(Dataset):
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
             f"[METADATA FILTER] {self.leakage_filtered_count} held-out marker records filtered; "
             f"[ACTION LABEL QA] {self.unknown_action_label_count} explicit unknown labels rejected; "
+            f"[CORPUS MANIFEST] {self.manifest_excluded_episode_count} explicitly excluded episodes skipped; "
             f"[ACTION SUFFIX] include_action_suffix={self.include_action_suffix}; "
             f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the strict <5ms Gate 2 sync/validity gate."
         )
@@ -1408,6 +1425,7 @@ class GroundingDataset(Dataset):
 
         if not root_dir.exists() or not root_dir.is_dir():
             return
+        manifest_excluded_ids = _manifest_excluded_episode_ids(root_dir)
 
         # Discover either `root_dir` itself (if it has `data/`) or subdirectories containing `data/`
         candidate_roots: List[Path] = []
@@ -1440,6 +1458,9 @@ class GroundingDataset(Dataset):
                 if not ep:
                     continue
                 ep_id = str(ep[0].episode_id)
+                if ep_id in manifest_excluded_ids:
+                    self.manifest_excluded_episode_count += 1
+                    continue
                 if ep_id in seen_episode_ids:
                     raise ValueError(
                         f"Fail-closed LeRobot v3 ingestion: duplicate episode_id={ep_id!r} detected in {shard_root}"

@@ -138,6 +138,39 @@ def test_jsonl_ingestion_rejects_explicit_unknown_action_instead_of_relabeling_c
     assert dataset.samples[0]["action_idx"] == 0
 
 
+def test_lerobot_ingestion_skips_manifest_excluded_episodes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import avcs.data.lerobot_v3 as lerobot
+
+    root = tmp_path / "corpus"
+    (root / "data").mkdir(parents=True)
+    (root / "manifest.json").write_text(
+        json.dumps({"excluded_uipi_wait_only": ["excluded_ep"]}), encoding="utf-8"
+    )
+
+    def step(episode_id: str):
+        return SimpleNamespace(
+            episode_id=episode_id, action_kind=8, task_instruction="wait", subgoal_instruction="",
+            typed_text="", target_xy=(0.5, 0.5), cursor_pre_xy=(0.5, 0.5), scroll_delta=(0, 0),
+            drag_trajectory_xy=(), hotkey_ids=(), image_bytes=b"", step_index=0,
+        )
+
+    monkeypatch.setattr(lerobot, "load_lerobot_v3_shards", lambda *_args, **_kwargs: [[step("included_ep")], [step("excluded_ep")]])
+    monkeypatch.setattr(lerobot.QADoctor, "validate_episode", lambda *_args, **_kwargs: {"valid": True, "sync_within_5ms": True})
+
+    dataset = GroundingDataset.__new__(GroundingDataset)
+    dataset.samples = []
+    dataset.manifest_excluded_episode_count = 0
+    dataset.sync_filtered_episode_count = 0
+    dataset.mouse_move_cap_per_ep = 3
+    dataset.include_action_suffix = False
+    dataset.leakage_filtered_count = 0
+    dataset._ingest_lerobot_v3_root(root, max_samples=10)
+
+    assert [row["episode_id"] for row in dataset.samples] == ["included_ep"]
+    assert dataset.manifest_excluded_episode_count == 1
+
+
 # --------------------------------------------------------------------------- #
 # 1. Auto-Torchrun Launcher Tests
 # --------------------------------------------------------------------------- #
