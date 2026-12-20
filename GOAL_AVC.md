@@ -48,6 +48,30 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 
 ---
 
+## Current verified status (2026-12-20)
+
+- **Active phase:** Phase 1, real Windows 11 execution and Stage 2 validation.
+  The strict Golden corpus is `95 / 500`; `405` qualifying episodes remain.
+- **Latest completed real-Windows checkpoint:** the Epoch 5 `best.pt` scored
+  `68.00%` strict / `77.00% @15px` on the `Showdown-100` development slice,
+  while its held-out 13-episode Windows report had `33.50%` action accuracy
+  and `49.12%` sharp bbox accuracy. It is not launch-ready; full-557 Showdown,
+  ScreenSpot-Pro recovery, and live OSWorld evaluation are not passed.
+- **Current retry:** Kaggle kernel
+  `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v10 failed
+  before training because the source bundle lacked `DATA_PROVENANCE.yaml`.
+  v11 was last observed `RUNNING`, with no output artifacts available. Do not
+  count it as training success until logs, checkpoint SHA-256, and evaluations
+  are retrieved.
+- **Gate 3:** `<350 ms` was measured for untouched base weights on RTX 4090;
+  this does not establish latency for a fine-tuned Stage 2 checkpoint. The
+  fine-tuned v8 L4 P95 was `880.26 ms`; the v11 model latency is unknown.
+- **Phase 2 and Phase 3:** corpus scaling, outcome-verified DAgger/GRPO, and
+  the unified audio/video backbone transition remain future work. The current
+  3B policy has no native audio input or open-ended reasoning path.
+
+---
+
 ## 3. Concrete Stage-Gated Roadmap (Zero Wasted Effort)
 
 > Every Windows 11 trajectory recorded today (`LeRobot v3` MP4 + `<5 ms`-synced Parquet actions) is **backbone-agnostic**. Recording clean Windows 11 data now directly trains both today's `3B` policy and tomorrow's unified Omni backbone without re-recording.
@@ -58,7 +82,7 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 - **Immediate gap:** Scale rare actions (`right_click`, `double_click`, `drag_start`, `scroll`, `stop`) + mix commercial-safe **`AgentNet`** trajectories, run full-557 dev eval, and verify live actuation on real Windows 11 apps (`Notepad`, `File Explorer`, `Browser`, `Calculator`).
 
 ### Phase 2 — Scale Verified Windows Corpus & Serving Speed (Gate 2 + Latency)
-- Scale verified `<5 ms`-synced / `<2%`-CPU Windows 11 demos from `22 -> 500` (including `10-15%` human recovery clips where misclicks/wrong windows are corrected).
+- Scale verified `<5 ms`-synced / `<2%`-CPU Windows 11 demos from `95 -> 500` (`405` qualifying episodes remain; include `10-15%` human recovery clips where misclicks/wrong windows are corrected).
 - Run **Stage 3 outcome-verified RL (`GRPO`) + `DAgger`** on live failure traces so multi-step loops do not stall.
 - Enable `flash-attn`, `torch.compile`, rolling visual KV cache, and TensorRT-LLM `FP8` on serving GPU (`RTX 4090` / `L40S` / `H100`) to hold server P95 `<= 210-250 ms`.
 
@@ -71,6 +95,6 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 ## 4. Non-Negotiable Engineering Rules
 
 1. **No Fake Shortcuts (`No OCR / DOM / External Cloud API`):** Policy perception stays strictly pixel-only from live desktop frames.
-2. **Evidence Before Scaling:** Prove `v9` on `~22-50` real Windows 11 clips before recording `500`, and pass `500` (`Gate 2`) before scaling toward `1,000-5,000+` episodes.
+2. **Evidence Before Scaling:** The first 95 strict Golden episodes and a real-Windows checkpoint exist, but the checkpoint has not passed held-out multi-step accuracy. Continue evaluation and collect the remaining 405 strict episodes; pass the 500-episode Gate 2 before scaling toward `1,000-5,000+` episodes.
 3. **Fail-Closed Control (`CapabilityKernel`):** Unverified, low-confidence, or ungranted actions must always fail safe to `WAIT`/`STOP`.
 4. **Canonical Status Docs:** Keep measured metrics and active limitations tracked in [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md), [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md), [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md), and [`docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md`](docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md).

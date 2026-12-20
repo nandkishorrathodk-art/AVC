@@ -1171,13 +1171,17 @@ ACTION_NAME_TO_INDEX: Dict[str, int] = {
 
 
 def normalize_open_source_action(raw_action: Any) -> int:
-    """Normalizes heterogeneous action representations into discrete class index [0, 9]."""
-    if isinstance(raw_action, int):
-        return max(0, min(9, raw_action))
+    """Normalize a known action; reject malformed labels instead of inventing clicks."""
+    if isinstance(raw_action, int) and not isinstance(raw_action, bool):
+        if 0 <= raw_action < 10:
+            return raw_action
+        raise ValueError(f"Action class index out of range [0, 9]: {raw_action}")
     if isinstance(raw_action, str):
         cleaned = raw_action.strip().lower().replace("-", "_").replace(" ", "_")
-        return ACTION_NAME_TO_INDEX.get(cleaned, 0)
-    return 0
+        if cleaned in ACTION_NAME_TO_INDEX:
+            return ACTION_NAME_TO_INDEX[cleaned]
+        raise ValueError(f"Unknown action label: {raw_action!r}")
+    raise ValueError(f"Invalid action label type: {type(raw_action).__name__}")
 
 
 def normalize_open_source_point(

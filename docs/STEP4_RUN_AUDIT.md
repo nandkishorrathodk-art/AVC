@@ -798,3 +798,26 @@ summary module averages retained summaries, the temporal residual averages its
 recent summaries, and `action_history` is currently unused. Previous action
 embeddings are handled separately. True transformer KV-cache reuse remains a
 roadmap gap; no latency or quality claim is made for it.
+
+## Real-corpus Step 4 retry (Kaggle kernel v11)
+
+Kernel `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` version 10
+stopped before training because the mounted private source bundle did not
+contain root `DATA_PROVENANCE.yaml`; no epoch or checkpoint was produced. The
+private source dataset was versioned with the missing file and kernel version
+11 was pushed against the same dataset slug. At the latest status check, v11
+was `KernelWorkerStatus.RUNNING`; `kaggle kernels output` had not returned any
+artifacts yet. This is launch/preflight status only, not evidence that training
+started or completed.
+
+Local source bundle audit: `runs/avcs-step4-v9-source/avcs_source.zip`, 454
+members, 1,997,339 bytes, SHA-256
+`d46f756dcfe6407f9eed5c87538f52b0d63f526cee53a8eff7d736bf25a6d144`,
+`ZipFile.testzip() == None`, and includes
+`avcs_source/DATA_PROVENANCE.yaml`. Its `SOURCE_REVISION` is
+`f05f2b90aef2727492168afe06066b535c07ca48`; SHA-256 checks for
+`kaggle/run_step4_windows_stage2.py`, `kaggle/train_vla_gui_actor.py`, and
+`avcs/models/gui_actor_singlepass.py` matched the current local checkout.
+The Kaggle dataset file listing also showed `avcs_source/DATA_PROVENANCE.yaml`
+(1,424 bytes). Record training configuration, checkpoint hash, evaluation
+coverage, and latency only after v11 output is retrieved and audited.

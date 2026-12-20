@@ -2843,6 +2843,21 @@ def load_checkpoint_into_model(
         cleaned_state[clean_k] = v
 
     missing, unexpected = model.load_state_dict(cleaned_state, strict=False)
+    trainable_names = {name for name, param in model.named_parameters() if param.requires_grad}
+    optional_legacy_keys = ("subpixel_offset_head.",)
+    head_missing = [
+        k for k in missing
+        if k in trainable_names and not k.startswith(optional_legacy_keys)
+    ]
+    if head_missing or unexpected:
+        problems = []
+        if head_missing:
+            problems.append(f"missing trainable/head tensors: {head_missing[:12]}")
+        if unexpected:
+            problems.append(f"unexpected tensors: {unexpected[:12]}")
+        raise ValueError(
+            f"Checkpoint {ckpt_file} is incompatible; " + "; ".join(problems)
+        )
     if hasattr(model, "subpixel_offset_weights_loaded"):
         expected_offset_keys = {
             key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
@@ -2852,7 +2867,6 @@ def load_checkpoint_into_model(
         )
     if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
         model.backbone.multi_patch_pointer_head.float()
-    head_missing = [k for k in missing if not k.startswith("backbone.")]
     pruner_loaded = (
         any(k.startswith("token_pruner.") for k in cleaned_state)
         and not any(k.startswith("token_pruner.") for k in head_missing)

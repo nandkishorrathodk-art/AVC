@@ -24,6 +24,38 @@ from avcs.eval import (
 from avcs.models import LocalVAMClient
 from avcs.runtime.agent import AceAgent
 from avcs.eval.phase1_gate import _FastVLAClientAdapter, integrate_showdown_report, main as phase1_gate_main
+import importlib.util
+
+_showdown_eval_spec = importlib.util.spec_from_file_location(
+    "avcs_showdown_eval", Path("kaggle/eval_gui_actor_showdown.py")
+)
+assert _showdown_eval_spec and _showdown_eval_spec.loader
+_showdown_eval_module = importlib.util.module_from_spec(_showdown_eval_spec)
+_showdown_eval_spec.loader.exec_module(_showdown_eval_module)
+_nearest_rank_percentile = _showdown_eval_module._nearest_rank_percentile
+
+
+def test_showdown_strategy_selection_remains_diagnostic_not_primary():
+    # Even if another decode strategy wins on the evaluated rows, the declared
+    # primary metric stays fixed and a development run cannot satisfy the gate.
+    selected, score = _showdown_eval_module._primary_pointer_metric(
+        "subpixel_argmax", subpixel=41.0, sharpened=89.0, soft=55.0
+    )
+    assert selected == "subpixel_argmax"
+    assert score == 41.0
+    assert _showdown_eval_module._gate_eligible("development", True) is False
+    assert _showdown_eval_module._gate_eligible("locked_test", False) is False
+    assert _showdown_eval_module._gate_eligible("locked_test", True) is True
+
+
+def test_showdown_latency_percentiles_use_nearest_rank_and_validate_values():
+    assert _nearest_rank_percentile([9, 1, 5, 3, 7], 0.50) == 5.0
+    assert _nearest_rank_percentile([9, 1, 5, 3, 7], 0.95) == 9.0
+    assert _nearest_rank_percentile([], 0.95) == 0.0
+    with pytest.raises(ValueError, match="percentile"):
+        _nearest_rank_percentile([1.0], 0.0)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        _nearest_rank_percentile([1.0, float("nan")], 0.95)
 
 
 def test_fast_vla_checkpoint_adapter_forwards_rgb_and_canvas_contract():

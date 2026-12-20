@@ -779,17 +779,19 @@ class FastVLAInferenceEngine:
                     forward_kwargs["queries"] = [instruction]
                 elif "instruction" in params:
                     forward_kwargs["instruction"] = instruction
+                if not has_var_kw:
+                    forward_kwargs = {
+                        name: value for name, value in forward_kwargs.items() if name in params
+                    }
             except (TypeError, ValueError):
                 pass
 
             with torch.no_grad():
-                try:
-                    out = self.model(tensor, **forward_kwargs)
-                except TypeError:
-                    try:
-                        out = self.model(tensor, [instruction])
-                    except TypeError:
-                        out = self.model(tensor)
+                # Resolve supported arguments before invocation (above). A TypeError
+                # raised inside forward is a model failure, not evidence that its
+                # signature differs. Retrying can mutate rolling memory multiple
+                # times for one captured frame and can hide the original defect.
+                out = self.model(tensor, **forward_kwargs)
 
         # 5. Extract predicted discrete action, calibrated peak_probability, and coordinates
         if isinstance(out, dict):

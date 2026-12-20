@@ -5890,9 +5890,12 @@ class TestPhase4BehavioralCloningAndDAgger(unittest.TestCase):
         self.assertEqual(normalize_open_source_point([-50.0, -10.0]), (0.0, 0.0))
 
         # None / unknown actions
-        self.assertEqual(normalize_open_source_action(None), 0)
-        self.assertEqual(normalize_open_source_action("unknown_gibberish_action"), 0)
-        self.assertEqual(normalize_open_source_action(999), 9)
+        with self.assertRaises(ValueError):
+            normalize_open_source_action(None)
+        with self.assertRaises(ValueError):
+            normalize_open_source_action("unknown_gibberish_action")
+        with self.assertRaises(ValueError):
+            normalize_open_source_action(999)
 
         # Empty mixture dataset
         empty_ds = Phase4DataMixtureDataset(open_source_records=[])

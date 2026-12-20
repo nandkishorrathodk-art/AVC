@@ -114,6 +114,11 @@ def test_lerobot_action_normalization_matches_vla_class_order():
         assert ACTION_NAME_TO_INDEX[class_name] == class_id
         assert normalize_open_source_action(class_name) == class_id
 
+    import pytest
+    for invalid in (None, "unknown_gibberish_action", 999, -1, True, 2.5):
+        with pytest.raises(ValueError):
+            normalize_open_source_action(invalid)
+
 
 def test_jsonl_ingestion_rejects_explicit_unknown_action_instead_of_relabeling_click(tmp_path):
     dataset = GroundingDataset.__new__(GroundingDataset)
@@ -1424,6 +1429,40 @@ def test_resume_checkpoint_restores_head_tensors(tmp_path):
     assert meta["epoch"] == 3
     assert len(meta["head_missing"]) == 0
     assert torch.allclose(dst_model.patch_proj[0].bias, torch.full_like(dst_model.patch_proj[0].bias, 0.42))
+
+    state = src_model.state_dict()
+    trainable_names = {name for name, param in src_model.named_parameters() if param.requires_grad}
+    pointer_keys = [name for name in trainable_names if name.startswith("pointer.")]
+    assert pointer_keys, "dry-run fixture must expose a trainable spatial pointer"
+    missing_pointer_path = tmp_path / "missing_pointer.pt"
+    missing_pointer_state = dict(state)
+    missing_pointer_state.pop(pointer_keys[0])
+    torch.save({"model_state_dict": missing_pointer_state}, missing_pointer_path)
+    with pytest.raises(ValueError, match="missing trainable/head tensors"):
+        load_ckpt(
+            QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64),
+            missing_pointer_path,
+        )
+
+    frozen_base_keys = [name for name in state if name.startswith("backbone.") and name not in trainable_names]
+    if frozen_base_keys:
+        base_path = tmp_path / "missing_frozen_base.pt"
+        base_state = dict(state)
+        base_state.pop(frozen_base_keys[0])
+        torch.save({"model_state_dict": base_state}, base_path)
+        assert load_ckpt(QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64), base_path)["head_missing"] == []
+
+    incomplete_path = tmp_path / "incomplete.pt"
+    torch.save({"model_state_dict": {}}, incomplete_path)
+    with pytest.raises(ValueError, match="Empty model_state_dict"):
+        load_ckpt(QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64), incomplete_path)
+
+    malformed_path = tmp_path / "malformed.pt"
+    malformed_state = {k: v for k, v in src_model.state_dict().items() if not k.startswith("backbone.")}
+    malformed_state["not_a_model_tensor"] = torch.zeros(1)
+    torch.save({"model_state_dict": malformed_state}, malformed_path)
+    with pytest.raises(ValueError, match="unexpected tensors"):
+        load_ckpt(QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64), malformed_path)
 
 
 def test_discover_verified_demo_dirs_fast_walk_and_safety_filter(tmp_path: Path):

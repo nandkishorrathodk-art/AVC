@@ -158,22 +158,39 @@ weights.
 
 ## Training and measured checkpoint status
 
-The latest documented Stage 2 Windows run used a pretrained 3.79B-parameter
-model, top-8 LoRA with rank 16, an unfrozen GUI-Actor pointer, and trainable
-action heads. About 38.36M parameters were trainable; the pretrained base
-weights remained frozen. The run used 1,644 training samples and 93 validation
-samples from 40 Windows demo directories, with seven whole episodes held out.
-Training lasted three epochs and ShowUI token pruning remained off. Full details
-and checkpoint identity are in [`STEP4_RUN_AUDIT.md`](STEP4_RUN_AUDIT.md).
+The latest **completed real-Windows** Stage 2 run used the pretrained 3.79B
+GUI-Actor backbone and the private `avcs-win11-100-verified` corpus. It trained
+on 95 strict-sync real Windows 11 episodes (5,847 steps), with no synthetic
+fallback. Epoch 5 `best.pt` scored 68/100 strict (68.00%) and 77/100 within
+15 px on a **Showdown-100 development slice** at `1,003,520 px` on Tesla T4
+(mean model-call latency 1,776.30 ms). This slice is not confirmatory and a
+full 557-row evaluation is still pending. On 13 held-out real Windows episodes,
+the report failed with 33.50% action accuracy, 49.12% sharp-box accuracy and
+49.12% subpixel-box accuracy; rare classes including right click, double click,
+drag, and scroll were weak or missed. The checkpoint is **not launch-ready**.
+Exact report and checkpoint SHA-256 are in
+[`PHASE1_EVAL_STATUS.md`](PHASE1_EVAL_STATUS.md).
 
-That checkpoint is **not launch-ready**. Its independent held-out Windows
-evaluation reported 13.50% action accuracy, 24.50% sharp-box accuracy, and
-25.83% subpixel-box accuracy. On Showdown-Clicks Dev it scored 110/557 (19.75%)
-strict; on ScreenSpot-Pro it scored 4/250 (1.6%) strict. These are different
-benchmarks/slices and must not be averaged. The production 3B path also misses
-the `<350 ms` target by a wide margin; the latency audit reports roughly
-13.35 seconds warm P50 on Intel GPU for its measured full-resolution setup.
-See the gate reports for measurement scope and checkpoint-specific details.
+The earlier 3-epoch Stage 2 checkpoint from 40 Windows demo directories is a
+separate model/run: 1,644 training samples, 93 validation samples, seven held
+out episodes, top-8 LoRA with rank 16, unfrozen pointer and trainable action
+heads, with ShowUI pruning off. Its independent held-out Windows report was
+13.50% action accuracy, 24.50% sharp-box accuracy and 25.83% subpixel-box
+accuracy; it scored 110/557 (19.75%) strict on Showdown-Clicks Dev and 4/250
+(1.6%) strict on ScreenSpot-Pro. Do not merge those numbers with the later
+95-episode checkpoint. Full details are in
+[`STEP4_RUN_AUDIT.md`](STEP4_RUN_AUDIT.md).
+
+The current follow-up Kaggle kernel
+`nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v11 was last
+observed `RUNNING`; no logs or checkpoint artifacts were available. v10 failed
+before training because its source bundle omitted `DATA_PROVENANCE.yaml`. The
+model's current status is therefore the completed 95-episode checkpoint above,
+not a claimed v11 result. The strict Golden corpus is `95/500` episodes; Gate 1
+and full Gate 3 remain open. The 3B production path still misses `<350 ms` on
+local Intel GPU. A separate RTX 4090 result meets the latency bar only for
+untouched base weights, not this fine-tuned checkpoint. See the gate reports
+for exact hardware and measurement scopes.
 
 These numbers do not show human-level or broad app-general behavior. They show
 that the current policy has useful architecture components but still needs
