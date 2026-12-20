@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import json
+import base64
 import re
 import shutil
 import subprocess
@@ -36,6 +37,33 @@ def run_live(cmd: list[str], log_path: str, env: dict[str, str]) -> int:
             print(line, end="", flush=True)
             lf.write(line)
         return proc.wait()
+
+
+def _resolve_github_token() -> str | None:
+    """Resolve private-repository read access from Kaggle Secrets or the environment."""
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+        value = UserSecretsClient().get_secret("GITHUB_TOKEN")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except Exception:
+        pass
+    value = os.environ.get("GITHUB_TOKEN", "").strip()
+    return value or None
+
+
+def _git_env(repo_url: str, base_env: dict[str, str]) -> dict[str, str]:
+    """Pass GitHub auth through git config environment without printing or persisting it."""
+    env = base_env.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    token = _resolve_github_token() if "github.com" in repo_url else None
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+    return env
 
 
 def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
@@ -420,7 +448,10 @@ def main() -> None:
     repo = "/tmp/AVC"
     git_repo = os.environ.get("AVCS_GIT_REPO", "https://github.com/nandkishorrathodk-art/AVC.git")
     git_branch = os.environ.get("AVCS_GIT_BRANCH", "option-a-p0-fixes")
+    git_env = _git_env(git_repo, os.environ.copy())
     if not os.path.exists(repo):
+        if "github.com" in git_repo and not git_env.get("GIT_CONFIG_VALUE_0"):
+            raise RuntimeError("Private AVCS checkout requires Kaggle Secret GITHUB_TOKEN (Contents: read).")
         subprocess.run(
             [
                 "git",
@@ -431,11 +462,12 @@ def main() -> None:
                 repo,
             ],
             check=True,
+            env=git_env,
         )
     os.chdir(repo)
-    subprocess.run(["git", "fetch", "origin", git_branch], check=True)
-    subprocess.run(["git", "checkout", git_branch], check=True)
-    subprocess.run(["git", "pull", "origin", git_branch], check=True)
+    subprocess.run(["git", "fetch", "origin", git_branch], check=True, env=git_env)
+    subprocess.run(["git", "checkout", git_branch], check=True, env=git_env)
+    subprocess.run(["git", "pull", "origin", git_branch], check=True, env=git_env)
     subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
 
     ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"

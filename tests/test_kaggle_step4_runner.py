@@ -133,6 +133,27 @@ def test_step4_hides_action_payload_suffix_for_training_and_heldout_eval():
     assert _load_runner().build_step4_action_prompt_options() == ["--no-action-suffix"]
 
 
+def test_step4_private_git_auth_is_configured_without_token_in_git_arguments(monkeypatch):
+    import base64
+
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_resolve_github_token", lambda: "dummy-read-token")
+    env = runner._git_env("https://github.com/org/private.git", {"KEEP": "yes"})
+    expected = base64.b64encode(b"x-access-token:dummy-read-token").decode("ascii")
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected}"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["KEEP"] == "yes"
+
+
+def test_step4_private_git_auth_fails_closed_without_token(monkeypatch):
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_resolve_github_token", lambda: None)
+    env = runner._git_env("https://github.com/org/private.git", {})
+    assert "GIT_CONFIG_VALUE_0" not in env
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
 def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():
     runner = _load_runner()
     config, options = runner.build_step4_data_options({})
