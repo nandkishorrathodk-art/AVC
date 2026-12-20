@@ -1,5 +1,29 @@
 # Step 4 Windows Stage 2 run audit
 
+## Latest real-corpus and launcher verification
+
+The private Kaggle dataset `nandkishorrathod/avcs-win11-100-verified` was
+downloaded locally as
+`runs/kaggle_verified_corpus_audit/avcs-win11-100-verified.zip` (139,674,807
+bytes, SHA-256
+`b7e0eeafb885ff5eceb85205d7b9575837d4b0914f3888e5642be9f4eead1859`). ZIP
+CRC validation passed (`ZipFile.testzip() == None`, 113 members). The three
+Parquet shards contain 109 episodes and 6,710 steps. `load_lerobot_v3_shards`
+and `QADoctor.validate_episode(max_p95_sync_error_ms=5.0)` loaded all 109
+episodes with 109 valid, 0 invalid, and 0 sync failures. Action counts were:
+left click 405, right click 25, double click 28, mouse move 4,460, drag 35,
+scroll 184, hotkey 363, type text 405, wait 790, stop 15. The manifest lists
+two `excluded_uipi_wait_only` IDs, but neither ID occurs in the Parquet shards;
+therefore all 109 loaded episodes are present in the corpus data. The loader
+now skips and counts manifest-excluded episode IDs if they occur in a shard.
+
+Kaggle kernel `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9`
+was submitted from the real-corpus-only launcher in `kaggle/kernels/step4_windows_stage2/`.
+It failed before repo clone or training because the Kaggle notebook had no
+attached `GITHUB_TOKEN` secret. No training ran and no checkpoint was produced
+by v9. Attach the read-only token secret before retrying. The launcher has
+teacher factory and teacher fallback disabled and attaches the verified corpus.
+
 ## Provenance correction (2026-12-03)
 
 This file's older 8-epoch results below describe the extracted checkpoint with
