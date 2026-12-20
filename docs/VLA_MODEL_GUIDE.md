@@ -194,8 +194,9 @@ The current follow-up Kaggle kernel
 `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v11 failed before
 the first optimizer step: rank 1 timed out waiting for a dataset cache sentinel
 under the read-only `/kaggle/input` source mount. The runner fix directs cache
-files to `/kaggle/working/avcs_step4_cache`; a corrected bundle and retry are
-pending. v10 failed before training because its source bundle omitted
+files to `/kaggle/working/avcs_step4_cache`. The private source dataset was
+versioned with the fix, and kernel v12 has been pushed; it is currently
+`QUEUED`. v10 failed before training because its source bundle omitted
 `DATA_PROVENANCE.yaml`. The model's current status is therefore the completed
 95-episode checkpoint above, not a claimed v11 result. The strict Golden corpus
 is `95/500` episodes; Gate 1

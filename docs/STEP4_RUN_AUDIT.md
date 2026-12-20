@@ -30,9 +30,11 @@ The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel later
 failed before an optimizer step. Its training log reports that rank 1 timed out
 waiting for the HF cache completion sentinel under the read-only source mount;
 rank 0 had already warned that cache reads from that mount were not possible.
-No checkpoint or evaluation artifact was produced. The runner now explicitly
-passes `/kaggle/working/avcs_step4_cache`; the corrected source bundle must be
-versioned before retrying.
+No checkpoint or evaluation artifact was produced. Commit `36224a6` changes the
+runner to explicitly pass `/kaggle/working/avcs_step4_cache`; the private
+source dataset was versioned with that fix. Kernel v12 has been pushed and was
+`KernelWorkerStatus.QUEUED` at the latest check. This is retry launch status,
+not a training result.
 
 ## Latest real-corpus and launcher verification
 
