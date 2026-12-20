@@ -17,12 +17,19 @@ two `excluded_uipi_wait_only` IDs, but neither ID occurs in the Parquet shards;
 therefore all 109 loaded episodes are present in the corpus data. The loader
 now skips and counts manifest-excluded episode IDs if they occur in a shard.
 
-Kaggle kernel `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9`
-was submitted from the real-corpus-only launcher in `kaggle/kernels/step4_windows_stage2/`.
-It failed before repo clone or training because the Kaggle notebook had no
-attached `GITHUB_TOKEN` secret. No training ran and no checkpoint was produced
-by v9. Attach the read-only token secret before retrying. The launcher has
-teacher factory and teacher fallback disabled and attaches the verified corpus.
+Kaggle version 9 of
+`nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` failed before
+repo clone or training because no `GITHUB_TOKEN` Kaggle secret was attached.
+No training ran and no checkpoint was produced by v9. To remove that
+dependency, a private 1.69 MiB source archive was uploaded as
+`nandkishorrathod/avcs-step4-v9-source`; it contains 441 tracked Python/config
+files, has no credential-pattern hits, and includes source revision
+`f05f2b90aef2727492168afe06066b535c07ca48`. Kaggle expanded the uploaded ZIP to
+`avcs_source/`, and the launcher now accepts either the expanded tree or the
+original ZIP. Kernel version 10, using this source dataset and the verified
+Windows corpus with teacher fallback disabled, was submitted and reported
+`RUNNING` on the latest status check. Its training/evaluation output is not yet
+available; no v10 metric or checkpoint result is asserted here.
 
 ## Provenance correction (2026-12-03)
 
