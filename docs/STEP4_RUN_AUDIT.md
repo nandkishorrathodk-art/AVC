@@ -1,5 +1,25 @@
 # Step 4 Windows Stage 2 run audit
 
+## Retrieved completed real-Windows run artifact (2026-12-20)
+
+Downloaded `runs/kaggle_win11_95_output/avcs_step4_windows_stage2_results.zip`;
+`zipfile.testzip()` returned no CRC errors. The archive contains the Epoch 6
+`gui_actor_step6_2_best.pt` (153,500,928 bytes; SHA-256
+`0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`),
+`showdown_step4_parity_100.json`, and `windows_step4_stage2.json`. The Showdown
+report recorded 100/100 rows, `68/100` strict, `75/100 @15px`, and model-call
+P95 `1,935.90 ms`; it marks the evaluation development-only and
+`gate_eligible=false`. The Windows report recorded 200 samples across 16
+held-out episodes, `40.50%` action accuracy, `31.74%` macro recall, `57.76%`
+sharp bbox, `61.21%` subpixel bbox, and `gate3_passed=false`. Per-primitive
+recall includes `right_click 0/6`, `double_click 0/9`, `drag_start 0/11`,
+`scroll 0/11`, and `stop 0/5`. The associated log is
+`runs/kaggle_win11_95_output/step4_train.log`; it records six epochs. These
+artifacts supersede the older Epoch 5 summary; they do not close Gate 1 or 3.
+
+The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel was still
+reported `RUNNING` at this audit and had not returned output artifacts.
+
 ## Latest real-corpus and launcher verification
 
 The private Kaggle dataset `nandkishorrathod/avcs-win11-100-verified` was

@@ -1,5 +1,9 @@
 # Phase 1 evaluation status
 
+## Latest retrieved real-Windows artifact (2026-12-20)
+
+The completed Kaggle output ZIP at `runs/kaggle_win11_95_output/avcs_step4_windows_stage2_results.zip` passed CRC validation. Its `gui_actor_step6_2_best.pt` is Epoch 6, SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`. The paired Showdown-100 development report is complete (`100/100`), `68/100` strict, `75/100 @15px`, and model-call P95 `1,935.90 ms`; it is not confirmatory. The paired held-out Windows report covers 200 samples across 16 episodes and fails Gate 3: action accuracy `40.50%`, macro recall `31.74%`, sharp bbox `57.76%`, subpixel bbox `61.21%`. Its rare-action recalls remain poor (`right_click 0/6`, `double_click 0/9`, `drag_start 0/11`, `scroll 0/11`, `stop 0/5`). This retrieved artifact supersedes the earlier Epoch 5 / `77% @15px` summary below; those earlier values remain historical records of a different checkpoint.
+
 ## Evaluation integrity corrections (2026-12-04)
 
 `generalagents/showdown-clicks-dev` is a development benchmark. Stage 3 no

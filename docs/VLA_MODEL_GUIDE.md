@@ -158,6 +158,15 @@ weights.
 
 ## Training and measured checkpoint status
 
+**Latest retrieved artifact (2026-12-20):** The completed real-Windows Kaggle
+output ZIP contains an Epoch 6 `best.pt` with SHA-256
+`0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`. Its
+Showdown-100 Dev report is `68/100` strict and `75/100 @15px` (not confirmatory;
+model-call P95 `1,935.90 ms`). Its held-out Windows report is `40.50%` action
+accuracy and fails (`31.74%` macro recall; `57.76%` sharp bbox; `61.21%`
+subpixel bbox, 200 samples over 16 episodes). The earlier Epoch 5 values
+documented below refer to a different checkpoint and are historical.
+
 The latest **completed real-Windows** Stage 2 run used the pretrained 3.79B
 GUI-Actor backbone and the private `avcs-win11-100-verified` corpus. It trained
 on 95 strict-sync real Windows 11 episodes (5,847 steps), with no synthetic

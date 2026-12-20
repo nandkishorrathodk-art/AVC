@@ -42,8 +42,8 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 |---|---|---|
 | **Backbone** | `GUI-Actor-3B-Qwen2.5-VL` (`3.75B` open base + `38.36M` LoRA/action heads) | Unified Audio + Video + Thinking + Action Omni backbone |
 | **Input / Reasoning** | Single desktop frame + text instruction (`0` native audio, `0` CoT thinking) | Continuous live video + native audio + interleaved fast thinking |
-| **Windows 11 Control** | Real-Windows Kaggle T4 run (`avcs-win11-100-stage2-train`, Epoch 5 `best.pt`, `95` real Win11 episodes, `0` synthetic fallback): held-out `13` episodes hit `hotkey 12/12`, `type_text 8/8`, `stop 1/2`, `left_click 17/42`, `wait 29/54` (`action_acc=33.50%`, `sharp_bbox=49.12%` on `overfit_check --max-samples 200`; `right_click`/`double_click`/`drag_start`/`scroll` `0%` due to low counts). **`95 / 500`** clean `<5 ms` episodes collected (`5,847` steps, `10/10` actions). | Reliable execution across daily Windows apps + error recovery |
-| **Grounding (`Showdown`)** | Untouched base `63.55%` strict (`557`, RTX 4090); `v8` `55.66%` strict / `64.81% @15px` (`557`, L4, [`benchmarks/results/l4_v8_557.json`](benchmarks/results/l4_v8_557.json)); **Real-Windows `95`-ep Epoch 5 `best.pt`**: **`68.00%` strict / `77.00% @15px` on `Showdown-100` dev** (`1,003,520 px`, T4 `1,776.30 ms` mean; full-557 dev eval pending) | `>= 65-73%+` grounding + strong OSWorld / Windows task completion |
+| **Windows 11 Control** | Retrieved completed Kaggle output `avcs-win11-100-stage2-train`, Epoch 6 `best.pt`, checkpoint SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`: held-out `16` episodes / `200` evaluated samples, `action_acc=40.50%`, `macro_recall=31.74%`, sharp/subpixel bbox `57.76% / 61.21%`; rare classes remain mostly `0%`. **`95 / 500`** clean `<5 ms` episodes collected (`5,847` steps, `10/10` actions). | Reliable execution across daily Windows apps + error recovery |
+| **Grounding (`Showdown`)** | Untouched base `63.55%` strict (`557`, RTX 4090); `v8` `55.66%` strict / `64.81% @15px` (`557`, L4, [`benchmarks/results/l4_v8_557.json`](benchmarks/results/l4_v8_557.json)); **Retrieved Epoch 6 `best.pt`**: **`68.00%` strict / `75.00% @15px` on `Showdown-100` dev** (`1,003,520 px`, T4 mean `1,858.60 ms`, P95 `1,935.90 ms`; full-557 dev eval pending) | `>= 65-73%+` grounding + strong OSWorld / Windows task completion |
 | **Serving Latency** | RTX 4090 loopback: `342.15 ms` WS P95 (`1,003,520 px`); AWS L4 eager `bf16`: `880.26 ms` P95; laptop CPU: OOM / iGPU `~13.3 s` | **`< 350 ms` E2E** on private serving GPU (`<= 210-250 ms` server P95) |
 
 ---
@@ -52,10 +52,14 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 
 - **Active phase:** Phase 1, real Windows 11 execution and Stage 2 validation.
   The strict Golden corpus is `95 / 500`; `405` qualifying episodes remain.
-- **Latest completed real-Windows checkpoint:** the Epoch 5 `best.pt` scored
-  `68.00%` strict / `77.00% @15px` on the `Showdown-100` development slice,
-  while its held-out 13-episode Windows report had `33.50%` action accuracy
-  and `49.12%` sharp bbox accuracy. It is not launch-ready; full-557 Showdown,
+- **Latest retrieved completed real-Windows checkpoint:** Epoch 6 `best.pt`,
+  SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`.
+  It scored `68.00%` strict / `75.00% @15px` on the `Showdown-100`
+  development slice (100/100 rows; not confirmatory; model-call P95
+  `1,935.90 ms`). The held-out Windows report evaluated 200 samples across 16
+  episodes: action accuracy `40.50%`, macro recall `31.74%`, sharp bbox
+  `57.76%`, subpixel bbox `61.21%`; Gate 3 failed. It is not launch-ready;
+  full-557 Showdown,
   ScreenSpot-Pro recovery, and live OSWorld evaluation are not passed.
 - **Current retry:** Kaggle kernel
   `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v10 failed
@@ -78,7 +82,7 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 
 ### Phase 1 — Real Windows 11 Execution (In Progress — `95 / 500` Verified)
 - **`95` real `<5 ms`-synced Windows 11 episodes** (`5,847` steps, `10/10` actions, 2 UIPI wait-only Task Manager clips excluded) uploaded privately to `nandkishorrathod/avcs-win11-100-verified` and trained on free Kaggle T4 (`avcs-win11-100-stage2-train`, `COMPLETE`).
-- Epoch 5 `best.pt` preserved `Showdown-100` dev grounding at **`68.00%` strict / `77.00% @15px`** and learned `hotkey (12/12)`, `type_text (8/8)`, `stop (1/2)`, and `left_click (17/42)` on `13` unseen Windows 11 episodes.
+- The retrieved Epoch 6 `best.pt` scored **`68.00%` strict / `75.00% @15px`** on Showdown-100 Dev and **failed** held-out Windows evaluation (`40.50%` action accuracy, `31.74%` macro recall, `57.76%` sharp bbox, `61.21%` subpixel bbox; 200 samples across 16 episodes). `right_click`, `double_click`, `drag_start`, `scroll`, and `stop` remain weak or missed.
 - **Immediate gap:** Scale rare actions (`right_click`, `double_click`, `drag_start`, `scroll`, `stop`) + mix commercial-safe **`AgentNet`** trajectories, run full-557 dev eval, and verify live actuation on real Windows 11 apps (`Notepad`, `File Explorer`, `Browser`, `Calculator`).
 
 ### Phase 2 — Scale Verified Windows Corpus & Serving Speed (Gate 2 + Latency)
