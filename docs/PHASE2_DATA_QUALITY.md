@@ -1,5 +1,14 @@
 # Phase 2 recorder and dataset quality
 
+## Duplicate episode ID quarantine (2026-12-20)
+
+The recorder corpus audit now removes every copy of a duplicate `episode_id`
+from authoritative passing-episode, passing-step, shard-status, and primitive
+counts. Duplicate IDs make provenance ambiguous, so all copies are marked
+failed and cannot inflate the Golden export count. The current verified corpus
+remains `95 / 500`; this fix does not add episodes. `tests/test_phase2_native_recorder.py`
+passed **34 tests** after the change.
+
 ## Roadmap Gate 2: strict synchronization for Golden episodes
 
 Real Windows 60 Hz display capture (`Windows.Graphics.Capture`) delivers compositor frames at `16.67 ms` intervals when animating and suppresses redundant callbacks (`on_frame_arrived`) when the screen is static. Earlier capture-path measurements exceeded the strict 5 ms target (`17.86 ms` active P95 at 56 FPS; `418.77 ms` on static screens); these are evidence those tested paths failed the target, not grounds to waive it.

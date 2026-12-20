@@ -311,6 +311,20 @@ def test_production_step3_launcher_fails_closed_and_checkpoint_marks_image_check
     assert '"ingested_source_counts": dict(full_dataset.source_counts)' in trainer
 
 
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [
+        ({"source": "showlab/ShowUI-desktop", "img_key": "opaque"}, "showlab/ShowUI-desktop"),
+        ({"img_key": "showlab/ShowUI-desktop:screen-1"}, "showlab/ShowUI-desktop"),
+        ({"img_key": "OS-Copilot/OS-Atlas-data:macos:screen-2"}, "OS-Copilot/OS-Atlas-data"),
+        ({"is_windows": True}, "windows_lerobot"),
+        ({"img_key": "unattributed-local-record"}, "unknown_local"),
+    ],
+)
+def test_source_name_preserves_hf_origin_and_does_not_guess_arbitrary_local_data(sample, expected):
+    assert GroundingDataset._source_name(sample) == expected
+
+
 def test_metadata_marker_filter_blocks_known_heldout_names(tmp_path: Path):
     """Verifies metadata-marker filtering; this does not claim image-level deduplication."""
     sample_jsonl = tmp_path / "leakage_test.jsonl"
@@ -1399,6 +1413,8 @@ def test_clean_provenance_and_os_atlas_archive_ingestion(tmp_path):
     )
     assert len(added) == 1
     assert added[0]["instruction"] == "Click Save button"
+    assert added[0]["source"] == "OS-Copilot/OS-Atlas-data"
+    assert added[0]["source_split"] == "macos"
     assert abs(added[0]["target_xy"][0] - 0.2) < 1e-6
     assert abs(added[0]["target_xy"][1] - 0.3) < 1e-6
     assert added[0]["target_bbox"] == [0.1, 0.2, 0.3, 0.4]

@@ -64,12 +64,19 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 - **Current retry:** Kaggle kernel
   `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v10 failed
   before training because the source bundle lacked `DATA_PROVENANCE.yaml`.
-  v11 was last observed `RUNNING`, with no output artifacts available. Do not
-  count it as training success until logs, checkpoint SHA-256, and evaluations
-  are retrieved.
+  v11 failed before the first optimizer step. Rank 1 timed out waiting for a
+  cache sentinel under the read-only source mount after rank 0 attempted cache
+  creation there. A local fix now passes `/kaggle/working/avcs_step4_cache` to
+  both DDP ranks; the corrected source bundle and retry are pending.
 - **Gate 3:** `<350 ms` was measured for untouched base weights on RTX 4090;
   this does not establish latency for a fine-tuned Stage 2 checkpoint. The
   fine-tuned v8 L4 P95 was `880.26 ms`; the v11 model latency is unknown.
+- **Gate 4 provenance:** the retrieved Epoch 6 checkpoint records zero
+  synthetic samples, but its 1,600 HF grounding samples are summarized as
+  `unknown_local`, and held-out image fingerprint checking was not performed.
+  The paired training log names ShowUI (`1,204`) and OS-Atlas (`396`). A source
+  attribution fix is now in the local trainer; it does not change this old
+  checkpoint or failed v11 bundle.
 - **Phase 2 and Phase 3:** corpus scaling, outcome-verified DAgger/GRPO, and
   the unified audio/video backbone transition remain future work. The current
   3B policy has no native audio input or open-ended reasoning path.

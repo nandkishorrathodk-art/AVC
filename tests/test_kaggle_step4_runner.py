@@ -176,8 +176,10 @@ def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out
         "grounding_replay_samples": 1200,
         "windows_mix_ratio": 0.4,
         "min_grounding_replay_samples": 600,
+        "cache_dir": "/kaggle/working/avcs_step4_cache",
     }
     assert options == [
+        "--cache-dir", "/kaggle/working/avcs_step4_cache",
         "--hf-samples", "1200", "--windows-mix-ratio", "0.4",
         "--min-grounding-replay-samples", "600",
     ]
@@ -187,7 +189,19 @@ def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out
     })
     assert no_replay["dataset_source"] == "lerobot_v3"
     assert no_replay["min_grounding_replay_samples"] == 0
-    assert no_replay_options == []
+    assert no_replay["cache_dir"] == "/kaggle/working/avcs_step4_cache"
+    assert no_replay_options == ["--cache-dir", "/kaggle/working/avcs_step4_cache"]
+
+    custom_cache, custom_cache_options = runner.build_step4_data_options({
+        "AVCS_STEP4_CACHE_DIR": "/tmp/avcs-cache",
+    })
+    assert custom_cache["cache_dir"] == "/tmp/avcs-cache"
+    assert custom_cache_options[:2] == ["--cache-dir", "/tmp/avcs-cache"]
+
+
+def test_step4_data_options_reject_empty_cache_directory():
+    with pytest.raises(ValueError, match="cache directory"):
+        _load_runner().build_step4_data_options({"AVCS_STEP4_CACHE_DIR": "  "})
 
 
 def test_step4_prepare_teacher_demo_dirs_and_val_selection(tmp_path):

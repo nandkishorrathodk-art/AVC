@@ -1258,10 +1258,26 @@ class GroundingDataset(Dataset):
                     f"paths={dataset_paths}). Production training aborted to prevent zero-sample training."
                 )
 
-        self.source_counts = Counter(
-            str(sample.get("source") or ("windows_lerobot" if sample.get("is_windows") else "unknown_local"))
-            for sample in self.samples
-        )
+        self.source_counts = Counter(self._source_name(sample) for sample in self.samples)
+
+    @staticmethod
+    def _source_name(sample: Dict[str, Any]) -> str:
+        """Resolve explicit source metadata, including older HF cache records.
+
+        Older `hf_desktop_clean` caches predate the `source` field, but their
+        `img_key` embeds the canonical Hugging Face dataset ID. Use only those
+        exact prefixes; do not infer a source from arbitrary local paths.
+        """
+        explicit = str(sample.get("source") or "").strip()
+        if explicit:
+            return explicit
+        img_key = str(sample.get("img_key") or "")
+        for source in ("showlab/ShowUI-desktop", "OS-Copilot/OS-Atlas-data"):
+            if img_key.startswith(f"{source}:"):
+                return source
+        if sample.get("is_windows"):
+            return "windows_lerobot"
+        return "unknown_local"
 
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
@@ -2029,6 +2045,8 @@ class GroundingDataset(Dataset):
                     if packed is None:
                         continue
                     elements_per_img[img_key] += 1
+                    packed["source"] = "OS-Copilot/OS-Atlas-data"
+                    packed["source_split"] = split_name
                     out_samples.append(packed)
 
         return out_samples
@@ -2098,6 +2116,7 @@ class GroundingDataset(Dataset):
                     raw_pt=item.get("point") or item.get("target_coord"),
                 )
                 if packed is not None:
+                    packed["source"] = "showlab/ShowUI-desktop"
                     elements_per_img[img_key] += 1
                     ingested.append(packed)
             print(f"[HF-CLEAN] Finished showlab/ShowUI-desktop: +{len(ingested)} samples", flush=True)
@@ -2906,7 +2925,10 @@ def _sample_image_fingerprints(sample: Dict[str, Any]) -> Optional[Tuple[str, in
     try:
         with Image.open(io.BytesIO(raw_bytes)) as im:
             gray = im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
-            px = list(gray.getdata())
+            # Pillow 12 added get_flattened_data; keep the fallback for older
+            # supported versions without emitting the Pillow 14 deprecation.
+            flattened = getattr(gray, "get_flattened_data", None)
+            px = list(flattened() if flattened is not None else gray.getdata())
         bits = 0
         for row in range(8):
             base = row * 9
@@ -2927,19 +2949,32 @@ def check_image_level_overlap(
     prove that two captures show the same UI state. This check does not compare
     against an external locked benchmark manifest.
     """
-    def fingerprints(samples: Sequence[Dict[str, Any]]) -> tuple[dict[str, int], int]:
+    def fingerprints(
+        samples: Sequence[Dict[str, Any]], label: str
+    ) -> tuple[dict[str, int], int]:
         found: dict[str, int] = {}
         missing = 0
-        for sample in samples:
+        total = len(samples)
+        for index, sample in enumerate(samples, start=1):
             fp = _sample_image_fingerprints(sample)
             if fp is None:
                 missing += 1
             else:
                 found[fp[0]] = fp[1]
+            if index % 500 == 0 or index == total:
+                logger.info(
+                    "[IMAGE-OVERLAP] Fingerprinted %s %d/%d samples "
+                    "(unique_images=%d, missing=%d)",
+                    label,
+                    index,
+                    total,
+                    len(found),
+                    missing,
+                )
         return found, missing
 
-    train, train_missing = fingerprints(train_samples)
-    val, val_missing = fingerprints(val_samples)
+    train, train_missing = fingerprints(train_samples, "train")
+    val, val_missing = fingerprints(val_samples, "validation")
     if not train and not val:
         status = "SKIPPED_NO_IMAGES"
     elif train_missing or val_missing:

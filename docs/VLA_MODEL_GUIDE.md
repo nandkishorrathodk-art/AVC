@@ -191,11 +191,14 @@ accuracy; it scored 110/557 (19.75%) strict on Showdown-Clicks Dev and 4/250
 [`STEP4_RUN_AUDIT.md`](STEP4_RUN_AUDIT.md).
 
 The current follow-up Kaggle kernel
-`nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v11 was last
-observed `RUNNING`; no logs or checkpoint artifacts were available. v10 failed
-before training because its source bundle omitted `DATA_PROVENANCE.yaml`. The
-model's current status is therefore the completed 95-episode checkpoint above,
-not a claimed v11 result. The strict Golden corpus is `95/500` episodes; Gate 1
+`nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v11 failed before
+the first optimizer step: rank 1 timed out waiting for a dataset cache sentinel
+under the read-only `/kaggle/input` source mount. The runner fix directs cache
+files to `/kaggle/working/avcs_step4_cache`; a corrected bundle and retry are
+pending. v10 failed before training because its source bundle omitted
+`DATA_PROVENANCE.yaml`. The model's current status is therefore the completed
+95-episode checkpoint above, not a claimed v11 result. The strict Golden corpus
+is `95/500` episodes; Gate 1
 and full Gate 3 remain open. The 3B production path still misses `<350 ms` on
 local Intel GPU. A separate RTX 4090 result meets the latency bar only for
 untouched base weights, not this fine-tuned checkpoint. See the gate reports

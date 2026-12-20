@@ -386,12 +386,17 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
     source = os.environ if env is None else env
     replay_samples = int(source.get("AVCS_STEP4_GROUNDING_REPLAY_SAMPLES", "1200"))
     windows_mix_ratio = float(source.get("AVCS_STEP4_WINDOWS_MIX_RATIO", "0.40"))
+    cache_dir = source.get(
+        "AVCS_STEP4_CACHE_DIR", "/kaggle/working/avcs_step4_cache"
+    ).strip()
     if replay_samples < 0:
         raise ValueError("Grounding replay sample count must be nonnegative")
     if not 0.05 <= windows_mix_ratio <= 0.45:
         raise ValueError("Windows mix ratio must be between 0.05 and 0.45")
+    if not cache_dir:
+        raise ValueError("Step 4 cache directory must be a non-empty writable path")
     dataset_source = "mixed" if replay_samples else "lerobot_v3"
-    options = []
+    options = ["--cache-dir", cache_dir]
     min_replay_samples = min(600, replay_samples)
     if replay_samples:
         options.extend([
@@ -404,6 +409,7 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
         "grounding_replay_samples": replay_samples,
         "windows_mix_ratio": windows_mix_ratio,
         "min_grounding_replay_samples": min_replay_samples,
+        "cache_dir": cache_dir,
     }, options
 
 

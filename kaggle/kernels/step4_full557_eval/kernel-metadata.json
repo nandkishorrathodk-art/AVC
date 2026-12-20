@@ -1,0 +1,19 @@
+{
+  "id": "nandkishorrathod/avcs-step-4-full-557-development-evaluation",
+  "title": "AVCS Step 4 Full 557 Development Evaluation",
+  "code_file": "run_kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "nandkishorrathod/avcs-step4-v9-source",
+    "nandkishorrathod/avcs-step4-windows-stage2-checkpoint"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}

@@ -1423,8 +1423,13 @@ def test_audit_recording_corpus_corrupt_parquet_nested_shards_duplicates_and_sch
 
     report = audit_recording_corpus(root)
     assert report["shard_directories_scanned"] == 5
-    assert report["passing_episodes"] == 4
+    # Both ambiguous copies are quarantined from the authoritative pass count.
+    assert report["passing_episodes"] == 2
+    assert report["failing_episodes"] == 2
     assert report["duplicate_episode_ids"] == ["ep_shared"]
+    assert report["primitive_counts"]["left_click"] == 0
+    assert report["primitive_counts"]["type_text"] == 0
+    assert all(not ep["passed"] for ep in report["episodes"] if ep["episode_id"] == "ep_shared")
     assert len(report["corrupted_or_unreadable_shards"]) == 1
     assert report["corrupted_or_unreadable_shards"][0]["shard_dir"] == str(corrupt_dir)
     shard_by_name = {s["name"]: s for s in report["shard_directories"]}
@@ -1512,6 +1517,8 @@ def test_export_quarantines_every_copy_of_duplicate_episode_ids(tmp_path):
     assert result["exported_episodes"] == 0
     assert result["remaining_episodes_needed"] == 500
     assert result["source_audit"]["duplicate_episode_ids"] == ["ep_duplicate"]
+    assert result["source_audit"]["passing_episodes"] == 0
+    assert result["source_audit"]["failing_episodes"] == 2
     assert result["dest_audit"] is None
 
 

@@ -17,8 +17,22 @@ recall includes `right_click 0/6`, `double_click 0/9`, `drag_start 0/11`,
 `runs/kaggle_win11_95_output/step4_train.log`; it records six epochs. These
 artifacts supersede the older Epoch 5 summary; they do not close Gate 1 or 3.
 
-The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel was still
-reported `RUNNING` at this audit and had not returned output artifacts.
+The checkpoint's `dataset_provenance` records `windows_lerobot: 2447`,
+`unknown_local: 1600`, `synthetic_sample_count: 0`, and
+`heldout_image_fingerprint_check: "not_performed"`. The paired training log
+attributes the 1,600 HF grounding items to `showlab/ShowUI-desktop` (1,204)
+and `OS-Copilot/OS-Atlas-data` (396). A local trainer fix now preserves these
+source IDs in new ingestion records and infers them from the exact `img_key`
+prefix for older source-tag-free caches. This changes future provenance only;
+it does not rewrite the retrieved checkpoint or failed v11 bundle.
+
+The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel later
+failed before an optimizer step. Its training log reports that rank 1 timed out
+waiting for the HF cache completion sentinel under the read-only source mount;
+rank 0 had already warned that cache reads from that mount were not possible.
+No checkpoint or evaluation artifact was produced. The runner now explicitly
+passes `/kaggle/working/avcs_step4_cache`; the corrected source bundle must be
+versioned before retrying.
 
 ## Latest real-corpus and launcher verification
 
@@ -825,10 +839,17 @@ Kernel `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` version 10
 stopped before training because the mounted private source bundle did not
 contain root `DATA_PROVENANCE.yaml`; no epoch or checkpoint was produced. The
 private source dataset was versioned with the missing file and kernel version
-11 was pushed against the same dataset slug. At the latest status check, v11
-was `KernelWorkerStatus.RUNNING`; `kaggle kernels output` had not returned any
-artifacts yet. This is launch/preflight status only, not evidence that training
-started or completed.
+11 was pushed against the same dataset slug. The latest status check shows
+`KernelWorkerStatus.ERROR`. The downloaded `step4_train.log` confirms no
+optimizer step or checkpoint was produced. Rank 0 attempted to use the default
+cache under the read-only source mount; rank 1 timed out after 7,200 s waiting
+for `/kaggle/input/avcs-step4-v9-source/avcs_source/data/cache/`
+`cache_desktop_clean_v1_aspect_1200_max12.pt.done`. The runner now passes the
+cache explicitly as `/kaggle/working/avcs_step4_cache` (configurable through
+`AVCS_STEP4_CACHE_DIR`) so both DDP workers use writable shared storage. The
+trainer also emits periodic fingerprint progress and uses Pillow's
+`get_flattened_data()` where available. Tests and kernel relaunch are pending;
+the failed v11 run is not a training result.
 
 Local source bundle audit: `runs/avcs-step4-v9-source/avcs_source.zip`, 454
 members, 1,997,339 bytes, SHA-256
