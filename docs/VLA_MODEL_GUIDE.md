@@ -195,8 +195,8 @@ The current follow-up Kaggle kernel
 the first optimizer step: rank 1 timed out waiting for a dataset cache sentinel
 under the read-only `/kaggle/input` source mount. The runner fix directs cache
 files to `/kaggle/working/avcs_step4_cache`. The private source dataset was
-versioned with the fix, and kernel v12 has been pushed; it is currently
-`QUEUED`. v10 failed before training because its source bundle omitted
+versioned with the fix. v12 was cancelled before output; v13 has been pushed
+and is currently `QUEUED`. v10 failed before training because its source bundle omitted
 `DATA_PROVENANCE.yaml`. The model's current status is therefore the completed
 95-episode checkpoint above, not a claimed v11 result. The strict Golden corpus
 is `95/500` episodes; Gate 1

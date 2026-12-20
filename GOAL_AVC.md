@@ -68,7 +68,8 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
   cache sentinel under the read-only source mount after rank 0 attempted cache
   creation there. Commit `36224a6` now passes `/kaggle/working/avcs_step4_cache`
   to both DDP ranks. The private source dataset was versioned with that fix,
-  and kernel v12 was pushed; current status is `QUEUED`.
+  and kernel v12 was pushed, then cancelled by the user before output. Kernel
+  v13 has now been pushed and its current status is `QUEUED`.
 - **Gate 3:** `<350 ms` was measured for untouched base weights on RTX 4090;
   this does not establish latency for a fine-tuned Stage 2 checkpoint. The
   fine-tuned v8 L4 P95 was `880.26 ms`; the v11 model latency is unknown.

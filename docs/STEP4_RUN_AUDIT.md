@@ -32,7 +32,8 @@ waiting for the HF cache completion sentinel under the read-only source mount;
 rank 0 had already warned that cache reads from that mount were not possible.
 No checkpoint or evaluation artifact was produced. Commit `36224a6` changes the
 runner to explicitly pass `/kaggle/working/avcs_step4_cache`; the private
-source dataset was versioned with that fix. Kernel v12 has been pushed and was
+source dataset was versioned with that fix. The user cancelled kernel v12
+before it produced output. Kernel v13 has been pushed and was
 `KernelWorkerStatus.QUEUED` at the latest check. This is retry launch status,
 not a training result.
 
