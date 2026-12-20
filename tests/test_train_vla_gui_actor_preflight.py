@@ -106,6 +106,15 @@ def test_image_overlap_report_detects_exact_and_near_duplicates_and_partial_cove
     assert report["train_unfingerprinted_samples"] == 1
 
 
+def test_lerobot_action_normalization_matches_vla_class_order():
+    from avcs.data.lerobot_v3 import ACTION_NAME_TO_INDEX, normalize_open_source_action
+    from avcs.models.vla_cortex import ACTION_VOCAB_10
+
+    for class_id, class_name in enumerate(ACTION_VOCAB_10):
+        assert ACTION_NAME_TO_INDEX[class_name] == class_id
+        assert normalize_open_source_action(class_name) == class_id
+
+
 # --------------------------------------------------------------------------- #
 # 1. Auto-Torchrun Launcher Tests
 # --------------------------------------------------------------------------- #
