@@ -9,7 +9,8 @@
   "enable_tpu": false,
   "enable_internet": true,
   "dataset_sources": [
-    "nandkishorrathod/avcs-win11-100-verified"
+    "nandkishorrathod/avcs-win11-100-verified",
+    "nandkishorrathod/avcs-step4-v9-source"
   ],
   "kernel_sources": [],
   "competition_sources": [],

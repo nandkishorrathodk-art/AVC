@@ -158,10 +158,13 @@ def test_kaggle_step4_kernel_uses_verified_corpus_and_disables_teacher_fallback(
     root = Path(__file__).resolve().parents[1] / "kaggle" / "kernels" / "step4_windows_stage2"
     metadata = json.loads((root / "kernel-metadata.json").read_text(encoding="utf-8"))
     launcher = (root / "run_kernel.py").read_text(encoding="utf-8")
-    assert metadata["dataset_sources"] == ["nandkishorrathod/avcs-win11-100-verified"]
+    assert metadata["dataset_sources"] == [
+        "nandkishorrathod/avcs-win11-100-verified",
+        "nandkishorrathod/avcs-step4-v9-source",
+    ]
     assert '"AVCS_STEP4_USE_TEACHER_FACTORY": "0"' in launcher
     assert '"AVCS_STEP4_ALLOW_TEACHER_FALLBACK": "0"' in launcher
-    assert "GITHUB_TOKEN" in launcher
+    assert '"AVCS_SOURCE_BUNDLE_DIR": "/kaggle/input/avcs-step4-v9-source/avcs_source"' in launcher
 
 
 def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():

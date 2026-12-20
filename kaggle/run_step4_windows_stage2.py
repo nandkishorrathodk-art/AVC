@@ -445,30 +445,37 @@ def main() -> None:
         check=True,
     )
 
-    repo = "/tmp/AVC"
+    source_bundle = os.environ.get("AVCS_SOURCE_BUNDLE_DIR", "").strip()
     git_repo = os.environ.get("AVCS_GIT_REPO", "https://github.com/nandkishorrathodk-art/AVC.git")
     git_branch = os.environ.get("AVCS_GIT_BRANCH", "option-a-p0-fixes")
-    git_env = _git_env(git_repo, os.environ.copy())
-    if not os.path.exists(repo):
-        if "github.com" in git_repo and not git_env.get("GIT_CONFIG_VALUE_0"):
-            raise RuntimeError("Private AVCS checkout requires Kaggle Secret GITHUB_TOKEN (Contents: read).")
-        subprocess.run(
-            [
-                "git",
-                "clone",
-                "-b",
-                git_branch,
-                git_repo,
-                repo,
-            ],
-            check=True,
-            env=git_env,
-        )
+    if source_bundle:
+        repo = os.path.abspath(source_bundle)
+        required = (os.path.join(repo, "avcs"), os.path.join(repo, "kaggle", "train_vla_gui_actor.py"))
+        if not all(os.path.exists(path) for path in required):
+            raise RuntimeError(f"AVCS_SOURCE_BUNDLE_DIR is incomplete: {repo}")
+        print(f"[SOURCE] Using private Kaggle source bundle at {repo}", flush=True)
+        revision_path = os.path.join(repo, "SOURCE_REVISION")
+        if os.path.isfile(revision_path):
+            print(f"[SOURCE] Bundle revision: {open(revision_path, encoding='utf-8').read().strip()}", flush=True)
+    else:
+        repo = "/tmp/AVC"
+        git_env = _git_env(git_repo, os.environ.copy())
+        if not os.path.exists(repo):
+            if "github.com" in git_repo and not git_env.get("GIT_CONFIG_VALUE_0"):
+                raise RuntimeError("Private AVCS checkout requires Kaggle Secret GITHUB_TOKEN (Contents: read).")
+            subprocess.run(
+                ["git", "clone", "-b", git_branch, git_repo, repo],
+                check=True,
+                env=git_env,
+            )
+        os.chdir(repo)
+        subprocess.run(["git", "fetch", "origin", git_branch], check=True, env=git_env)
+        subprocess.run(["git", "checkout", git_branch], check=True, env=git_env)
+        subprocess.run(["git", "pull", "origin", git_branch], check=True, env=git_env)
+        subprocess.run(["git", "log", "-1", "--format=%H%n%s"], check=True)
     os.chdir(repo)
-    subprocess.run(["git", "fetch", "origin", git_branch], check=True, env=git_env)
-    subprocess.run(["git", "checkout", git_branch], check=True, env=git_env)
-    subprocess.run(["git", "pull", "origin", git_branch], check=True, env=git_env)
-    subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
+    if not source_bundle:
+        subprocess.run(["git", "log", "-1", "--format=%H%n%s"], check=True)
 
     ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"
     if not os.path.isfile(ms_ref_ready):
