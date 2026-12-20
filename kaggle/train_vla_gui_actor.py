@@ -1050,6 +1050,21 @@ class QwenGUIActorModel(nn.Module):
 # 3. Fail-Closed Grounding Dataset Ingestion (Metadata-Marker Filter)
 # --------------------------------------------------------------------------- #
 
+def _manifest_excluded_episode_ids(root_dir: Path) -> set[str]:
+    """Read explicit corpus-level episode exclusions, failing closed on malformed declarations."""
+    manifest_path = root_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read LeRobot corpus manifest {manifest_path}: {exc}") from exc
+    excluded = manifest.get("excluded_uipi_wait_only", [])
+    if not isinstance(excluded, list) or any(not isinstance(item, str) or not item for item in excluded):
+        raise RuntimeError(f"Invalid excluded_uipi_wait_only declaration in {manifest_path}")
+    return set(excluded)
+
+
 class GroundingDataset(Dataset):
     """Large-scale desktop grounding dataset supporting OS-Atlas, ShowUI-desktop, and Golden trajectories.
 
@@ -1076,11 +1091,12 @@ class GroundingDataset(Dataset):
         stream_hf: bool = True,
         hf_samples: int = 20000,
         max_elements_per_image: int = 5,
-        dataset_source: str = "hf_showui",
+        dataset_source: str = "hf_desktop_clean",
         cache_dir: Optional[str] = None,
         preserve_aspect: bool = False,
         mouse_move_cap_per_ep: int = 12,
         subgoal_dropout: float = 0.5,
+        include_action_suffix: bool = True,
     ) -> None:
         self.target_size = target_size
         self.allow_synthetic_fallback = allow_synthetic_fallback
@@ -1090,10 +1106,13 @@ class GroundingDataset(Dataset):
         self.preserve_aspect = bool(preserve_aspect)
         self.mouse_move_cap_per_ep = max(1, int(mouse_move_cap_per_ep))
         self.subgoal_dropout = min(1.0, max(0.0, float(subgoal_dropout)))
+        self.include_action_suffix = bool(include_action_suffix)
         self._prompt_rng = random.Random(42)
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
+        self.unknown_action_label_count = 0
         self.sync_filtered_episode_count = 0
+        self.manifest_excluded_episode_count = 0
         self.source_counts: Counter[str] = Counter()
 
         default_local_paths = [
@@ -1239,15 +1258,33 @@ class GroundingDataset(Dataset):
                     f"paths={dataset_paths}). Production training aborted to prevent zero-sample training."
                 )
 
-        self.source_counts = Counter(
-            str(sample.get("source") or ("windows_lerobot" if sample.get("is_windows") else "unknown_local"))
-            for sample in self.samples
-        )
+        self.source_counts = Counter(self._source_name(sample) for sample in self.samples)
+
+    @staticmethod
+    def _source_name(sample: Dict[str, Any]) -> str:
+        """Resolve explicit source metadata, including older HF cache records.
+
+        Older `hf_desktop_clean` caches predate the `source` field, but their
+        `img_key` embeds the canonical Hugging Face dataset ID. Use only those
+        exact prefixes; do not infer a source from arbitrary local paths.
+        """
+        explicit = str(sample.get("source") or "").strip()
+        if explicit:
+            return explicit
+        img_key = str(sample.get("img_key") or "")
+        for source in ("showlab/ShowUI-desktop", "OS-Copilot/OS-Atlas-data"):
+            if img_key.startswith(f"{source}:"):
+                return source
+        if sample.get("is_windows"):
+            return "windows_lerobot"
+        return "unknown_local"
 
         logger.info(
             f"GroundingDataset initialized ({dataset_source}): {len(self.samples)} valid samples ingested. "
             f"[METADATA FILTER] {self.leakage_filtered_count} held-out marker records filtered; "
-            "image-level overlap check=NOT PERFORMED; "
+            f"[ACTION LABEL QA] {self.unknown_action_label_count} explicit unknown labels rejected; "
+            f"[CORPUS MANIFEST] {self.manifest_excluded_episode_count} explicitly excluded episodes skipped; "
+            f"[ACTION SUFFIX] include_action_suffix={self.include_action_suffix}; "
             f"[RECORDER QA] {self.sync_filtered_episode_count} LeRobot episodes failed the strict <5ms Gate 2 sync/validity gate."
         )
 
@@ -1310,6 +1347,7 @@ class GroundingDataset(Dataset):
                     instruction = data.get("instruction") or data.get("query") or data.get("task") or "Click target"
                     conversations = data.get("conversations", [])
                     action_idx = 0  # default left_click
+                    invalid_action_label = False
                     target_xy = [0.5, 0.5]
                     img_w = float(data.get("width", 0.0) or data.get("img_w", 0.0) or 0.0)
                     img_h = float(data.get("height", 0.0) or data.get("img_h", 0.0) or 0.0)
@@ -1346,11 +1384,15 @@ class GroundingDataset(Dataset):
                                     except Exception:
                                         pass
 
-                            action_name = parsed.get("action") or parsed.get("act") or "left_click"
-                            if action_name == "click":
-                                action_name = "left_click"
-                            if action_name in ACTION_VOCAB_10:
-                                action_idx = ACTION_VOCAB_10.index(action_name)
+                            raw_action_name = parsed.get("action") or parsed.get("act")
+                            if raw_action_name is not None:
+                                action_name = str(raw_action_name).strip().lower().replace("-", "_").replace(" ", "_")
+                                if action_name == "click":
+                                    action_name = "left_click"
+                                if action_name not in ACTION_VOCAB_10:
+                                    invalid_action_label = True
+                                else:
+                                    action_idx = ACTION_VOCAB_10.index(action_name)
 
                             coord = parsed.get("coordinate") or parsed.get("point") or parsed.get("target_coord")
                             if not coord:
@@ -1367,6 +1409,10 @@ class GroundingDataset(Dataset):
                                 ref_h = img_h if img_h > 0 else 800.0
                                 cx, cy = _norm_point_pair(coord, ref_w, ref_h)
                                 target_xy = [round(min(1.0, max(0.0, cx)), 6), round(min(1.0, max(0.0, cy)), 6)]
+
+                    if invalid_action_label:
+                        self.unknown_action_label_count += 1
+                        continue
 
                     # Fallback to root-level coordinates if conversation turns didn't contain coordinates
                     if target_xy == [0.5, 0.5] and (root_coord or root_bbox):
@@ -1395,6 +1441,7 @@ class GroundingDataset(Dataset):
 
         if not root_dir.exists() or not root_dir.is_dir():
             return
+        manifest_excluded_ids = _manifest_excluded_episode_ids(root_dir)
 
         # Discover either `root_dir` itself (if it has `data/`) or subdirectories containing `data/`
         candidate_roots: List[Path] = []
@@ -1404,6 +1451,11 @@ class GroundingDataset(Dataset):
             if child.is_dir() and (child / "data").is_dir():
                 candidate_roots.append(child)
 
+        seen_episode_ids: set[str] = {
+            str(item.get("episode_id"))
+            for item in self.samples
+            if item.get("is_windows") and item.get("episode_id")
+        }
         for shard_root in candidate_roots:
             if len(self.samples) >= max_samples:
                 break
@@ -1421,15 +1473,31 @@ class GroundingDataset(Dataset):
                     break
                 if not ep:
                     continue
+                ep_id = str(ep[0].episode_id)
+                if ep_id in manifest_excluded_ids:
+                    self.manifest_excluded_episode_count += 1
+                    continue
+                if ep_id in seen_episode_ids:
+                    raise ValueError(
+                        f"Fail-closed LeRobot v3 ingestion: duplicate episode_id={ep_id!r} detected in {shard_root}"
+                    )
                 sync_qa = QADoctor.validate_episode(ep, max_p95_sync_error_ms=5.0)
                 if not sync_qa["valid"] or not sync_qa.get("sync_within_5ms", False):
                     self.sync_filtered_episode_count += 1
                     logger.warning(
-                        f"[LEROBOT-V3][QA] Quarantined episode {ep[0].episode_id} before training: "
+                        f"[LEROBOT-V3][QA] Quarantined episode {ep_id} before training: "
                         f"P95 sync={sync_qa['p95_sync_error_ms']:.3f}ms (requires <5ms), "
                         f"issues={sync_qa['issues'][:2]}"
                     )
                     continue
+                # Compute true prev_action_idx across the FULL episode before subsampling
+                # so RollingKVMemory / action transitions never skip over dropped steps.
+                full_prev_act_by_id: Dict[int, int] = {}
+                running_prev_act = 10  # Sentinel index for episode step 0
+                for step_item in ep:
+                    full_prev_act_by_id[id(step_item)] = running_prev_act
+                    running_prev_act = int(step_item.action_kind) if 0 <= int(step_item.action_kind) < 10 else 10
+
                 # Keep all active OS actions (click, double/right click, drag, scroll, hotkey, type, stop)
                 # plus evenly sampled mouse_move (action 3) and wait (action 8) frames so all 10 primitives learn cleanly.
                 interactive = [s for s in ep if s.action_kind in (0, 1, 2, 4, 5, 6, 7, 9)]
@@ -1442,8 +1510,7 @@ class GroundingDataset(Dataset):
                     step = len(seq) / float(cap)
                     return [seq[min(len(seq) - 1, int(i * step))] for i in range(cap)]
 
-                # Preserve chronological step order across kept steps so sequential
-                # episodes keep exact `prev_action_idx` transitions for RollingKVMemory.
+                # Preserve chronological step order across kept steps.
                 kept_ids = {id(s) for s in interactive}
                 for seq_item in _evenly_cap(moves, self.mouse_move_cap_per_ep):
                     kept_ids.add(id(seq_item))
@@ -1453,10 +1520,12 @@ class GroundingDataset(Dataset):
                 if not chosen_steps:
                     chosen_steps = list(ep[:4])
 
-                prev_act_idx = 10  # Sentinel index for episode step 0
+                if len(self.samples) > 0 and (len(self.samples) + len(chosen_steps) > max_samples):
+                    break
+                seen_episode_ids.add(ep_id)
+
                 for s in chosen_steps:
-                    if len(self.samples) >= max_samples:
-                        break
+                    prev_act_idx = full_prev_act_by_id.get(id(s), 10)
                     base_instr = (s.task_instruction or "Execute desktop step").strip()
                     subgoal_instr = (getattr(s, "subgoal_instruction", None) or "").strip()
                     if (
@@ -1467,10 +1536,11 @@ class GroundingDataset(Dataset):
                         self.leakage_filtered_count += 1
                         continue
                     action_suffix = ""
-                    if s.action_kind == 7 and s.typed_text:
-                        action_suffix = f" [type: {s.typed_text}]"
-                    elif s.action_kind == 6 and s.typed_text:
-                        action_suffix = f" [hotkey: {s.typed_text}]"
+                    if self.include_action_suffix:
+                        if s.action_kind == 7 and s.typed_text:
+                            action_suffix = f" [type: {s.typed_text}]"
+                        elif s.action_kind == 6 and s.typed_text:
+                            action_suffix = f" [hotkey: {s.typed_text}]"
                     instr = f"{base_instr}{action_suffix}"
 
                     tx = min(1.0, max(0.0, float(s.target_xy[0])))
@@ -1519,7 +1589,6 @@ class GroundingDataset(Dataset):
                         "action_loss_mask": 1.0,
                         "spatial_loss_mask": 1.0 if is_spatial_action else 0.0,
                     })
-                    prev_act_idx = int(s.action_kind) if 0 <= int(s.action_kind) < 10 else 10
 
     def _ingest_golden_directory(self, golden_dir: Path) -> None:
         if not golden_dir.exists() or not golden_dir.is_dir():
@@ -1976,6 +2045,8 @@ class GroundingDataset(Dataset):
                     if packed is None:
                         continue
                     elements_per_img[img_key] += 1
+                    packed["source"] = "OS-Copilot/OS-Atlas-data"
+                    packed["source_split"] = split_name
                     out_samples.append(packed)
 
         return out_samples
@@ -1987,6 +2058,7 @@ class GroundingDataset(Dataset):
         cache_dir: Optional[str] = None,
     ) -> None:
         """Ingest verified Apache-2.0 desktop corpus: showlab/ShowUI-desktop + OS-Copilot/OS-Atlas-data."""
+        self._validate_clean_provenance(("showlab/ShowUI-desktop", "OS-Copilot/OS-Atlas-data"))
         cache_path = None
         if cache_dir:
             try:
@@ -2008,8 +2080,6 @@ class GroundingDataset(Dataset):
                         return
             except Exception as e:
                 logger.warning(f"[HF-CLEAN-CACHE] Failed to read cache {cache_path}: {e}")
-
-        self._validate_clean_provenance(("showlab/ShowUI-desktop", "OS-Copilot/OS-Atlas-data"))
 
         import random
         elements_per_img: Dict[str, int] = defaultdict(int)
@@ -2046,6 +2116,7 @@ class GroundingDataset(Dataset):
                     raw_pt=item.get("point") or item.get("target_coord"),
                 )
                 if packed is not None:
+                    packed["source"] = "showlab/ShowUI-desktop"
                     elements_per_img[img_key] += 1
                     ingested.append(packed)
             print(f"[HF-CLEAN] Finished showlab/ShowUI-desktop: +{len(ingested)} samples", flush=True)
@@ -2791,6 +2862,21 @@ def load_checkpoint_into_model(
         cleaned_state[clean_k] = v
 
     missing, unexpected = model.load_state_dict(cleaned_state, strict=False)
+    trainable_names = {name for name, param in model.named_parameters() if param.requires_grad}
+    optional_legacy_keys = ("subpixel_offset_head.",)
+    head_missing = [
+        k for k in missing
+        if k in trainable_names and not k.startswith(optional_legacy_keys)
+    ]
+    if head_missing or unexpected:
+        problems = []
+        if head_missing:
+            problems.append(f"missing trainable/head tensors: {head_missing[:12]}")
+        if unexpected:
+            problems.append(f"unexpected tensors: {unexpected[:12]}")
+        raise ValueError(
+            f"Checkpoint {ckpt_file} is incompatible; " + "; ".join(problems)
+        )
     if hasattr(model, "subpixel_offset_weights_loaded"):
         expected_offset_keys = {
             key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
@@ -2800,7 +2886,6 @@ def load_checkpoint_into_model(
         )
     if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
         model.backbone.multi_patch_pointer_head.float()
-    head_missing = [k for k in missing if not k.startswith("backbone.")]
     pruner_loaded = (
         any(k.startswith("token_pruner.") for k in cleaned_state)
         and not any(k.startswith("token_pruner.") for k in head_missing)
@@ -2820,28 +2905,152 @@ def load_checkpoint_into_model(
     }
 
 
+def _sample_image_fingerprints(sample: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    """Computes (sha256, dhash_64) for a sample with image bytes or a local path."""
+    raw_bytes: Optional[bytes] = None
+    img_b = sample.get("image_bytes")
+    if isinstance(img_b, (bytes, bytearray)) and len(img_b) > 0:
+        raw_bytes = bytes(img_b)
+    else:
+        img_p = sample.get("image_path")
+        if img_p and os.path.isfile(str(img_p)):
+            try:
+                with open(str(img_p), "rb") as f:
+                    raw_bytes = f.read()
+            except OSError:
+                return None
+    if not raw_bytes:
+        return None
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            gray = im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+            # Pillow 12 added get_flattened_data; keep the fallback for older
+            # supported versions without emitting the Pillow 14 deprecation.
+            flattened = getattr(gray, "get_flattened_data", None)
+            px = list(flattened() if flattened is not None else gray.getdata())
+        bits = 0
+        for row in range(8):
+            base = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if px[base + col] > px[base + col + 1] else 0)
+        return sha256_hex, bits
+    except Exception:
+        return None
+
+
+def check_image_level_overlap(
+    train_samples: Sequence[Dict[str, Any]],
+    val_samples: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Checks exact-byte and visual-hash overlap between internal train/val splits.
+
+    Near dHash matches are diagnostic only: they require human review and do not
+    prove that two captures show the same UI state. This check does not compare
+    against an external locked benchmark manifest.
+    """
+    def fingerprints(
+        samples: Sequence[Dict[str, Any]], label: str
+    ) -> tuple[dict[str, int], int]:
+        found: dict[str, int] = {}
+        missing = 0
+        total = len(samples)
+        for index, sample in enumerate(samples, start=1):
+            fp = _sample_image_fingerprints(sample)
+            if fp is None:
+                missing += 1
+            else:
+                found[fp[0]] = fp[1]
+            if index % 500 == 0 or index == total:
+                logger.info(
+                    "[IMAGE-OVERLAP] Fingerprinted %s %d/%d samples "
+                    "(unique_images=%d, missing=%d)",
+                    label,
+                    index,
+                    total,
+                    len(found),
+                    missing,
+                )
+        return found, missing
+
+    train, train_missing = fingerprints(train_samples, "train")
+    val, val_missing = fingerprints(val_samples, "validation")
+    if not train and not val:
+        status = "SKIPPED_NO_IMAGES"
+    elif train_missing or val_missing:
+        status = "PARTIAL"
+    else:
+        status = "PERFORMED"
+    train_dhash = set(train.values())
+    val_dhash = set(val.values())
+    exact_sha256_overlap = len(set(train) & set(val))
+    near_dhash_overlap = sum(
+        any((train_hash ^ val_hash).bit_count() <= 4 for train_hash in train_dhash)
+        for val_hash in val_dhash
+    )
+    return {
+        "status": status,
+        "scope": "internal_train_validation_only",
+        "exact_sha256_overlap": exact_sha256_overlap,
+        "dhash_exact_overlap": len(train_dhash & val_dhash),
+        "dhash_near_overlap_val_unique": near_dhash_overlap,
+        "dhash_near_hamming_max": 4,
+        "train_unique_images": len(train),
+        "val_unique_images": len(val),
+        "train_unfingerprinted_samples": train_missing,
+        "val_unfingerprinted_samples": val_missing,
+    }
+
+
 def compute_windows_class_weights(
     win_samples: Sequence[Dict[str, Any]],
     device: torch.device,
     *,
     sqrt_smoothed: bool = False,
+    mode: Optional[str] = None,
     min_weight: float = 1.0,
     max_weight: float = 5.0,
+    effective_beta: float = 0.99,
 ) -> Optional[torch.Tensor]:
-    """Computes stabilized inverse-frequency or sqrt-smoothed capped class weights across Windows OS primitives."""
+    """Computes stabilized class weights across Windows OS primitives.
+
+    Modes:
+    - 'sqrt': min(max_weight, max(min_weight, sqrt(max_n / count)))
+    - 'inverse': min(max_weight, max(min_weight, max_n / count))
+    - 'effective': class-balanced effective-number weighting ((1 - beta) / (1 - beta^count)),
+      rescaled to start at min_weight for the majority class and capped at max_weight.
+    - None (when sqrt_smoothed=False): legacy normalized inverse weights in [0.4, 4.0].
+    """
     if not win_samples:
         return None
     counts: Counter[int] = Counter(int(s.get("action_idx", 0)) for s in win_samples)
     if len(counts) <= 1:
         return None
+    eff_mode = (mode or "").strip().lower() if mode is not None else ("sqrt" if sqrt_smoothed else "legacy")
     weights = torch.ones(len(ACTION_VOCAB_10), dtype=torch.float32, device=device)
-    if sqrt_smoothed:
-        max_n = float(max(counts.values()))
+    max_n = float(max(counts.values()))
+    if eff_mode == "sqrt":
         for cls_idx, cnt in counts.items():
             if 0 <= cls_idx < len(ACTION_VOCAB_10):
                 raw_w = math.sqrt(max_n / float(max(1, cnt)))
                 weights[cls_idx] = min(float(max_weight), max(float(min_weight), raw_w))
         return weights
+    if eff_mode == "inverse":
+        for cls_idx, cnt in counts.items():
+            if 0 <= cls_idx < len(ACTION_VOCAB_10):
+                raw_w = max_n / float(max(1, cnt))
+                weights[cls_idx] = min(float(max_weight), max(float(min_weight), raw_w))
+        return weights
+    if eff_mode == "effective":
+        beta = min(0.9999, max(0.5, float(effective_beta)))
+        eff_num = {c: (1.0 - beta) / (1.0 - (beta ** max(1, int(cnt)))) for c, cnt in counts.items() if 0 <= c < len(ACTION_VOCAB_10)}
+        min_eff = min(eff_num.values()) if eff_num else 1.0
+        for cls_idx, val in eff_num.items():
+            raw_w = (val / max(1e-8, min_eff)) * float(min_weight)
+            weights[cls_idx] = min(float(max_weight), max(float(min_weight), raw_w))
+        return weights
+    if eff_mode != "legacy":
+        raise ValueError(f"Unsupported class weight mode: {eff_mode!r} (expected 'sqrt', 'inverse', or 'effective')")
 
     total_n = float(len(win_samples))
     n_present = float(len(counts))
@@ -3321,7 +3530,7 @@ def run_ddp_training(
     max_elements_per_image: int = 5,
     no_early_abort: bool = False,
     dataset_paths: Optional[List[str]] = None,
-    dataset_source: str = "hf_showui",
+    dataset_source: str = "hf_desktop_clean",
     max_val_samples: int = 200,
     cache_dir: Optional[str] = None,
     log_interval: int = 10,
@@ -3350,6 +3559,9 @@ def run_ddp_training(
     min_grounding_replay_samples: int = 0,
     subgoal_dropout: float = 0.5,
     windows_class_max_weight: float = 12.0,
+    include_action_suffix: bool = True,
+    class_weight_mode: str = "sqrt",
+    weight_action: Optional[float] = None,
 ) -> None:
     use_preserve_aspect = (
         bool(preserve_aspect)
@@ -3375,6 +3587,7 @@ def run_ddp_training(
         preserve_aspect=use_preserve_aspect,
         mouse_move_cap_per_ep=(3 if sequential_mode else 12),
         subgoal_dropout=subgoal_dropout,
+        include_action_suffix=include_action_suffix,
     )
     if int(min_grounding_replay_samples) > 0:
         min_images = max(1, math.ceil(int(min_grounding_replay_samples) / max(1, max_elements_per_image)))
@@ -3406,6 +3619,21 @@ def run_ddp_training(
         raise RuntimeError(
             "Fail-closed checkpoint provenance: sequential Windows training and validation episode IDs overlap"
         )
+    overlap_report = check_image_level_overlap(train_dataset.samples, val_dataset.samples)
+    rank, world_size, local_rank, is_distributed = setup_distributed()
+    if rank == 0:
+        print(
+            f"[OVERLAP-CHECK] status={overlap_report['status']} | "
+            f"exact_sha256={overlap_report['exact_sha256_overlap']} | "
+            f"dhash_exact={overlap_report['dhash_exact_overlap']} | "
+            f"dhash_near_val={overlap_report['dhash_near_overlap_val_unique']} "
+            f"(hamming<={overlap_report['dhash_near_hamming_max']}) | "
+            f"train_imgs={overlap_report['train_unique_images']} | "
+            f"val_imgs={overlap_report['val_unique_images']} | "
+            f"unfingerprinted={overlap_report['train_unfingerprinted_samples']}/"
+            f"{overlap_report['val_unfingerprinted_samples']}",
+            flush=True,
+        )
     windows_train_action_counts = _windows_action_sample_counts(train_dataset.samples)
     windows_val_action_counts = _windows_action_sample_counts(val_dataset.samples)
     windows_train_action_episode_counts = _windows_action_episode_counts(train_dataset.samples)
@@ -3422,8 +3650,6 @@ def run_ddp_training(
     val_eval_dataset = copy.copy(val_dataset)
     if len(val_dataset) > max_val_samples:
         val_eval_dataset.samples = val_dataset.samples[:max_val_samples]
-
-    rank, world_size, local_rank, is_distributed = setup_distributed()
 
     if rank == 0:
         print("=" * 80)
@@ -3639,7 +3865,7 @@ def run_ddp_training(
         compute_windows_class_weights(
             [s for s in train_dataset.samples if bool(s.get("is_windows", False))],
             device,
-            sqrt_smoothed=True,
+            mode=class_weight_mode,
             min_weight=1.0,
             max_weight=float(windows_class_max_weight),
         )
@@ -3650,8 +3876,13 @@ def run_ddp_training(
     # stays trainable and must still receive spatial supervision (multi_patch_pointer_head
     # parameters stay frozen via requires_grad=False).
     supervise_pointer_path = (not freeze_pointer_head) or use_rolling_kv
+    eff_weight_action = (
+        float(weight_action)
+        if weight_action is not None
+        else (2.5 if has_windows_mix else 0.5)
+    )
     criterion = UnifiedMultiTaskLoss(
-        weight_action=(2.5 if has_windows_mix else 0.5),
+        weight_action=eff_weight_action,
         weight_coord_l1=(10.0 if supervise_pointer_path else 0.0),
         weight_coord_l2=(10.0 if supervise_pointer_path else 0.0),
         weight_patch_ce=(5.0 if supervise_pointer_path else 0.0),
@@ -4289,7 +4520,8 @@ def run_ddp_training(
                     "total_ingested_samples": len(full_dataset.samples),
                     "synthetic_sample_count": int(full_dataset.source_counts.get("synthetic", 0)),
                     "metadata_marker_filtered_count": int(full_dataset.leakage_filtered_count),
-                    "heldout_image_fingerprint_check": "not_performed",
+                    "unknown_action_label_count": int(full_dataset.unknown_action_label_count),
+                    "heldout_image_fingerprint_check": overlap_report,
                 },
             }
             ckpt_file = save_path / f"gui_actor_step6_2_epoch_{global_epoch}.pt"
@@ -4348,7 +4580,7 @@ def main():
     parser.add_argument(
         "--dataset-source",
         type=str,
-        default="hf_showui",
+        default="hf_desktop_clean",
         choices=["hf_showui", "hf_desktop_clean", "lerobot_v3", "local", "mixed", "synthetic"],
         help="Dataset source: 'hf_showui', 'hf_desktop_clean' (Apache-2.0 ShowUI + OS-Atlas desktop), 'lerobot_v3' (recorded .parquet+.mp4 demos), 'local', 'mixed', or 'synthetic'",
     )
@@ -4397,7 +4629,10 @@ def main():
     parser.add_argument("--epoch-showdown-samples", type=int, default=0, help="Development-only Showdown-Clicks-Dev monitoring sample count; never selects checkpoints")
     parser.add_argument("--showdown-max-pixels", type=int, default=1003520, help="Visual max_pixels for epoch-end Showdown guard eval (default: 1003520)")
     parser.add_argument("--subgoal-dropout", type=float, default=0.5, help="Probability of replacing step subgoal_instruction with global task_instruction during Windows training (default: 0.5)")
-    parser.add_argument("--windows-class-max-weight", type=float, default=12.0, help="Max sqrt-smoothed CE class weight cap for rare Windows actions like stop (default: 12.0)")
+    parser.add_argument("--windows-class-max-weight", type=float, default=12.0, help="Max CE class weight cap for rare Windows actions like stop (default: 12.0)")
+    parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes to eliminate action-label leakage")
+    parser.add_argument("--class-weight-mode", type=str, default="sqrt", choices=["sqrt", "inverse", "effective"], help="Windows action class-weighting scheme (default: sqrt)")
+    parser.add_argument("--weight-action", type=float, default=None, help="Override action CE loss weight (default: 2.5 mixed, 0.5 grounding-only)")
     args = parser.parse_args()
 
     # 0. Pre-cache dataset only mode (CPU-only, zero GPU/DDP overhead)
@@ -4500,6 +4735,9 @@ def main():
         weight_pruner=args.weight_pruner,
         subgoal_dropout=args.subgoal_dropout,
         windows_class_max_weight=args.windows_class_max_weight,
+        include_action_suffix=not args.no_action_suffix,
+        class_weight_mode=args.class_weight_mode,
+        weight_action=args.weight_action,
     )
 
 

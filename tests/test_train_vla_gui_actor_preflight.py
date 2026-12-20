@@ -76,6 +76,106 @@ def test_grounding_replay_coverage_gate_fails_closed_on_missing_or_narrow_data()
     assert train_vla_module._validate_grounding_replay_coverage(diverse_grounding, 5, 2) == (5, 5)
 
 
+def test_image_overlap_report_detects_exact_and_near_duplicates_and_partial_coverage():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    def jpeg(with_dot: bool = False) -> bytes:
+        image = Image.new("RGB", (90, 80), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((10, 10, 70, 65), outline="black", width=3)
+        if with_dot:
+            draw.ellipse((40, 35, 43, 38), fill="black")
+        output = BytesIO()
+        image.save(output, format="JPEG", quality=90)
+        return output.getvalue()
+
+    original = jpeg()
+    near_duplicate = jpeg(with_dot=True)
+    report = train_vla_module.check_image_level_overlap(
+        [{"image_bytes": original}, {"image_bytes": b"unreadable"}],
+        [{"image_bytes": original}, {"image_bytes": near_duplicate}],
+    )
+    assert report["status"] == "PARTIAL"
+    assert report["scope"] == "internal_train_validation_only"
+    assert report["exact_sha256_overlap"] == 1
+    assert report["dhash_exact_overlap"] == 1
+    # Both the exact copy and the edited copy are within the configured
+    # diagnostic distance of the one train image.
+    assert report["dhash_near_overlap_val_unique"] == 2
+    assert report["train_unfingerprinted_samples"] == 1
+
+
+def test_lerobot_action_normalization_matches_vla_class_order():
+    from avcs.data.lerobot_v3 import ACTION_NAME_TO_INDEX, normalize_open_source_action
+    from avcs.models.vla_cortex import ACTION_VOCAB_10
+
+    for class_id, class_name in enumerate(ACTION_VOCAB_10):
+        assert ACTION_NAME_TO_INDEX[class_name] == class_id
+        assert normalize_open_source_action(class_name) == class_id
+
+    import pytest
+    for invalid in (None, "unknown_gibberish_action", 999, -1, True, 2.5):
+        with pytest.raises(ValueError):
+            normalize_open_source_action(invalid)
+
+
+def test_jsonl_ingestion_rejects_explicit_unknown_action_instead_of_relabeling_click(tmp_path):
+    dataset = GroundingDataset.__new__(GroundingDataset)
+    dataset.samples = []
+    dataset.leakage_filtered_count = 0
+    dataset.unknown_action_label_count = 0
+    path = tmp_path / "actions.jsonl"
+    path.write_text(
+        "\n".join([
+            json.dumps({"instruction": "scroll page", "conversations": [
+                {"from": "assistant", "value": '{"action":"scrolling","coordinate":[40,50]}'}
+            ]}),
+            json.dumps({"instruction": "click button", "conversations": [
+                {"from": "assistant", "value": '{"action":"click","coordinate":[40,50]}'}
+            ]}),
+        ]),
+        encoding="utf-8",
+    )
+    dataset._ingest_jsonl(path, max_samples=10)
+    assert dataset.unknown_action_label_count == 1
+    assert len(dataset.samples) == 1
+    assert dataset.samples[0]["action_idx"] == 0
+
+
+def test_lerobot_ingestion_skips_manifest_excluded_episodes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import avcs.data.lerobot_v3 as lerobot
+
+    root = tmp_path / "corpus"
+    (root / "data").mkdir(parents=True)
+    (root / "manifest.json").write_text(
+        json.dumps({"excluded_uipi_wait_only": ["excluded_ep"]}), encoding="utf-8"
+    )
+
+    def step(episode_id: str):
+        return SimpleNamespace(
+            episode_id=episode_id, action_kind=8, task_instruction="wait", subgoal_instruction="",
+            typed_text="", target_xy=(0.5, 0.5), cursor_pre_xy=(0.5, 0.5), scroll_delta=(0, 0),
+            drag_trajectory_xy=(), hotkey_ids=(), image_bytes=b"", step_index=0,
+        )
+
+    monkeypatch.setattr(lerobot, "load_lerobot_v3_shards", lambda *_args, **_kwargs: [[step("included_ep")], [step("excluded_ep")]])
+    monkeypatch.setattr(lerobot.QADoctor, "validate_episode", lambda *_args, **_kwargs: {"valid": True, "sync_within_5ms": True})
+
+    dataset = GroundingDataset.__new__(GroundingDataset)
+    dataset.samples = []
+    dataset.manifest_excluded_episode_count = 0
+    dataset.sync_filtered_episode_count = 0
+    dataset.mouse_move_cap_per_ep = 3
+    dataset.include_action_suffix = False
+    dataset.leakage_filtered_count = 0
+    dataset._ingest_lerobot_v3_root(root, max_samples=10)
+
+    assert [row["episode_id"] for row in dataset.samples] == ["included_ep"]
+    assert dataset.manifest_excluded_episode_count == 1
+
+
 # --------------------------------------------------------------------------- #
 # 1. Auto-Torchrun Launcher Tests
 # --------------------------------------------------------------------------- #
@@ -207,8 +307,22 @@ def test_production_step3_launcher_fails_closed_and_checkpoint_marks_image_check
     launcher = (Path(repo_root) / "kaggle" / "run_step3_account2.py").read_text(encoding="utf-8")
     trainer = (Path(repo_root) / "kaggle" / "train_vla_gui_actor.py").read_text(encoding="utf-8")
     assert '"--fail-closed"' in launcher
-    assert '"heldout_image_fingerprint_check": "not_performed"' in trainer
+    assert '"heldout_image_fingerprint_check": overlap_report' in trainer
     assert '"ingested_source_counts": dict(full_dataset.source_counts)' in trainer
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [
+        ({"source": "showlab/ShowUI-desktop", "img_key": "opaque"}, "showlab/ShowUI-desktop"),
+        ({"img_key": "showlab/ShowUI-desktop:screen-1"}, "showlab/ShowUI-desktop"),
+        ({"img_key": "OS-Copilot/OS-Atlas-data:macos:screen-2"}, "OS-Copilot/OS-Atlas-data"),
+        ({"is_windows": True}, "windows_lerobot"),
+        ({"img_key": "unattributed-local-record"}, "unknown_local"),
+    ],
+)
+def test_source_name_preserves_hf_origin_and_does_not_guess_arbitrary_local_data(sample, expected):
+    assert GroundingDataset._source_name(sample) == expected
 
 
 def test_metadata_marker_filter_blocks_known_heldout_names(tmp_path: Path):
@@ -1299,6 +1413,8 @@ def test_clean_provenance_and_os_atlas_archive_ingestion(tmp_path):
     )
     assert len(added) == 1
     assert added[0]["instruction"] == "Click Save button"
+    assert added[0]["source"] == "OS-Copilot/OS-Atlas-data"
+    assert added[0]["source_split"] == "macos"
     assert abs(added[0]["target_xy"][0] - 0.2) < 1e-6
     assert abs(added[0]["target_xy"][1] - 0.3) < 1e-6
     assert added[0]["target_bbox"] == [0.1, 0.2, 0.3, 0.4]
@@ -1329,6 +1445,40 @@ def test_resume_checkpoint_restores_head_tensors(tmp_path):
     assert meta["epoch"] == 3
     assert len(meta["head_missing"]) == 0
     assert torch.allclose(dst_model.patch_proj[0].bias, torch.full_like(dst_model.patch_proj[0].bias, 0.42))
+
+    state = src_model.state_dict()
+    trainable_names = {name for name, param in src_model.named_parameters() if param.requires_grad}
+    pointer_keys = [name for name in trainable_names if name.startswith("pointer.")]
+    assert pointer_keys, "dry-run fixture must expose a trainable spatial pointer"
+    missing_pointer_path = tmp_path / "missing_pointer.pt"
+    missing_pointer_state = dict(state)
+    missing_pointer_state.pop(pointer_keys[0])
+    torch.save({"model_state_dict": missing_pointer_state}, missing_pointer_path)
+    with pytest.raises(ValueError, match="missing trainable/head tensors"):
+        load_ckpt(
+            QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64),
+            missing_pointer_path,
+        )
+
+    frozen_base_keys = [name for name in state if name.startswith("backbone.") and name not in trainable_names]
+    if frozen_base_keys:
+        base_path = tmp_path / "missing_frozen_base.pt"
+        base_state = dict(state)
+        base_state.pop(frozen_base_keys[0])
+        torch.save({"model_state_dict": base_state}, base_path)
+        assert load_ckpt(QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64), base_path)["head_missing"] == []
+
+    incomplete_path = tmp_path / "incomplete.pt"
+    torch.save({"model_state_dict": {}}, incomplete_path)
+    with pytest.raises(ValueError, match="Empty model_state_dict"):
+        load_ckpt(QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64), incomplete_path)
+
+    malformed_path = tmp_path / "malformed.pt"
+    malformed_state = {k: v for k, v in src_model.state_dict().items() if not k.startswith("backbone.")}
+    malformed_state["not_a_model_tensor"] = torch.zeros(1)
+    torch.save({"model_state_dict": malformed_state}, malformed_path)
+    with pytest.raises(ValueError, match="unexpected tensors"):
+        load_ckpt(QwenGUIActorModel(dry_run=True, pointer_hidden_dim=64, query_dim=64, backbone_hidden_dim=64), malformed_path)
 
 
 def test_discover_verified_demo_dirs_fast_walk_and_safety_filter(tmp_path: Path):

@@ -2493,6 +2493,7 @@ def audit_recording_corpus(
             )
             ep_passed = bool(qa.get("valid", False)) and bool(qa.get("sync_within_target", False)) and strict_sync_ok
             ep_issues = list(qa.get("issues", []))
+            episode_primitive_counts = {name: 0 for name in ACTION_VOCAB_10}
             p95_val = float(qa.get("p95_sync_error_ms", 0.0))
             if not ep_passed and not ep_issues:
                 ep_issues.append(
@@ -2512,7 +2513,7 @@ def audit_recording_corpus(
                 for step in ep:
                     act_kind = int(step.action_kind)
                     if 0 <= act_kind < len(ACTION_VOCAB_10):
-                        primitive_counts[ACTION_VOCAB_10[act_kind]] += 1
+                        episode_primitive_counts[ACTION_VOCAB_10[act_kind]] += 1
             else:
                 failing_episodes += 1
                 shard_fail += 1
@@ -2529,6 +2530,7 @@ def audit_recording_corpus(
                 "frame_age_p95_ms": round(float(qa.get("frame_age_p95_ms", 0.0)), 4),
                 "sync_within_5ms": bool(qa.get("sync_within_5ms", False)),
                 "issues": ep_issues,
+                "_primitive_counts": episode_primitive_counts,
                 "cpu_overhead_pct_total_capacity": (
                     ep_cpu["cpu_overhead_pct_total_capacity"] if ep_cpu is not None else None
                 ),
@@ -2567,6 +2569,41 @@ def audit_recording_corpus(
                 "over_budget_records": cpu_info["over_budget_records"],
             },
         })
+
+    # Duplicate IDs make source identity ambiguous. Quarantine every copy from
+    # audit counts as well as export counts, so corpus totals cannot be inflated
+    # by repeated shards.
+    duplicate_id_set = set(duplicate_episode_ids)
+    for ep_report in episode_reports:
+        if ep_report["episode_id"] not in duplicate_id_set:
+            if ep_report["passed"]:
+                for name, count in ep_report.pop("_primitive_counts").items():
+                    primitive_counts[name] += count
+            else:
+                ep_report.pop("_primitive_counts", None)
+            continue
+        if ep_report["passed"]:
+            ep_report["passed"] = False
+            ep_report["issues"].append("Duplicate episode_id across recording shards; all copies quarantined")
+        ep_report.pop("_primitive_counts", None)
+
+    passing_episodes = sum(bool(ep["passed"]) for ep in episode_reports)
+    failing_episodes = total_episodes - passing_episodes
+    passing_steps = sum(int(ep["step_count"]) for ep in episode_reports if ep["passed"])
+    mixed_shard_directories.clear()
+    for shard in shard_reports:
+        shard_eps = [ep for ep in episode_reports if ep["shard_dir"] == shard["path"]]
+        shard["passing_episode_ids"] = [ep["episode_id"] for ep in shard_eps if ep["passed"]]
+        shard["failing_episode_ids"] = [ep["episode_id"] for ep in shard_eps if not ep["passed"]]
+        shard["passing_episodes"] = len(shard["passing_episode_ids"])
+        shard["failing_episodes"] = len(shard["failing_episode_ids"])
+        shard["mixed_pass_fail"] = shard["passing_episodes"] > 0 and shard["failing_episodes"] > 0
+        if shard["mixed_pass_fail"]:
+            mixed_shard_directories.append(shard["path"])
+        if shard["total_episodes"]:
+            shard["status"] = "mixed" if shard["mixed_pass_fail"] else (
+                "all_passing" if shard["failing_episodes"] == 0 else "all_failing"
+            )
 
     missing_primitives = [name for name in ACTION_VOCAB_10 if primitive_counts[name] == 0]
     underrepresented_primitives = [

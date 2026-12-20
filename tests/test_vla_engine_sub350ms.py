@@ -90,6 +90,42 @@ class TestSessionMemoryLifecycle(unittest.TestCase):
         finally:
             engine._release_session_inference_lock("a", lock_a)
 
+    def test_internal_forward_typeerror_is_not_retried(self):
+        import torch
+
+        class BrokenForward(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, images, **kwargs):
+                self.calls += 1
+                raise TypeError("internal model bug")
+
+        model = BrokenForward()
+        engine = FastVLAInferenceEngine(model=model, precision="fp32")
+        with self.assertRaisesRegex(TypeError, "internal model bug"):
+            engine._act_unlocked(np.zeros((32, 32, 3), dtype=np.uint8), "click", None, None, None)
+        self.assertEqual(model.calls, 1)
+
+    def test_narrow_forward_signature_is_supported_without_retry(self):
+        import torch
+
+        class NarrowForward(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, images):
+                self.calls += 1
+                raise RuntimeError("narrow signature reached")
+
+        model = NarrowForward()
+        engine = FastVLAInferenceEngine(model=model, precision="fp32")
+        with self.assertRaisesRegex(RuntimeError, "narrow signature reached"):
+            engine._act_unlocked(np.zeros((32, 32, 3), dtype=np.uint8), "click", None, None, None)
+        self.assertEqual(model.calls, 1)
+
 
 class TestTurboJPEGOptimizations(unittest.TestCase):
     """Verifies low-latency TurboJPEG buffer optimizations and zero-copy passthrough."""

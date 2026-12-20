@@ -1,5 +1,14 @@
 # Phase 2 recorder and dataset quality
 
+## Duplicate episode ID quarantine (2026-12-20)
+
+The recorder corpus audit now removes every copy of a duplicate `episode_id`
+from authoritative passing-episode, passing-step, shard-status, and primitive
+counts. Duplicate IDs make provenance ambiguous, so all copies are marked
+failed and cannot inflate the Golden export count. The current verified corpus
+remains `95 / 500`; this fix does not add episodes. `tests/test_phase2_native_recorder.py`
+passed **34 tests** after the change.
+
 ## Roadmap Gate 2: strict synchronization for Golden episodes
 
 Real Windows 60 Hz display capture (`Windows.Graphics.Capture`) delivers compositor frames at `16.67 ms` intervals when animating and suppresses redundant callbacks (`on_frame_arrived`) when the screen is static. Earlier capture-path measurements exceeded the strict 5 ms target (`17.86 ms` active P95 at 56 FPS; `418.77 ms` on static screens); these are evidence those tested paths failed the target, not grounds to waive it.
@@ -221,6 +230,13 @@ screen frames. Passing-step primitive counts are `left_click: 3`,
 one strict-synced episode, not a representative 10-action corpus; right-click,
 drag, and stop have no passing steps. The historical 0/55 audit above is not
 the current corpus inventory.
+### Updated real-Windows Golden Corpus (2026-12-19)
+
+After tightening the WGC 5 ms poll budget (`71e5d91`) and adding the `Ctrl+Alt+X` stop alias (`01a3fe1`), lossless assembly produced **`runs/golden_corpus_verified`** with **`95 / 500` clean `<5 ms`-synced episodes (`5,847` steps, `0` failures, `148.84 MB` uncompressed, `2` Parquet shards)** from `win11_001`–`win11_118` (2 elevated Task Manager wait-only episodes `ep_e5c7eefad0` & `ep_68b501cd31` excluded due to UIPI input block):
+
+- Primitive counts (`missing_primitives=[]`, `underrepresented_primitives=['stop']`): `mouse_move: 3,835`, `wait: 729`, `left_click: 362`, `type_text: 359`, `hotkey: 329`, `scroll: 157`, `drag_start: 29`, `right_click: 21`, `double_click: 19`, `stop: 7`.
+- **405 episodes remaining** toward the 500-episode Gate 2 target; next batches should specifically expand `right_click`, `double_click`, `drag_start`, `scroll`, and `stop` (plus strict `<2.0%` CPU filtering). Gate 2 remains open.
+
 ## Loader metric correction
 
 The v19 1080p synthetic report measured 30.98 frames/s after shard decode. Its Parquet/MP4 load and JPEG frame materialization took another 4.2743 s; including that startup stage gives 144 / (4.2743 + 4.6477) = **16.14 end-to-end frames/s** for this short two-epoch run. The loader benchmark now reports decode-inclusive end-to-end FPS separately from post-load iteration FPS, plus actual `next(loader)` wait P50/P95/P99. The previous `batch_consume` timing only measured shape/count work after each batch arrived and should not be read as data-loader latency. This corrects benchmark observability; it does not yet optimize throughput or satisfy the 120 FPS target.

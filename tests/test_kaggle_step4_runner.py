@@ -129,6 +129,45 @@ def test_step4_training_options_reject_frozen_lora_and_zero_backbone_lr():
         })
 
 
+def test_step4_hides_action_payload_suffix_for_training_and_heldout_eval():
+    assert _load_runner().build_step4_action_prompt_options() == ["--no-action-suffix"]
+
+
+def test_step4_private_git_auth_is_configured_without_token_in_git_arguments(monkeypatch):
+    import base64
+
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_resolve_github_token", lambda: "dummy-read-token")
+    env = runner._git_env("https://github.com/org/private.git", {"KEEP": "yes"})
+    expected = base64.b64encode(b"x-access-token:dummy-read-token").decode("ascii")
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected}"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["KEEP"] == "yes"
+
+
+def test_step4_private_git_auth_fails_closed_without_token(monkeypatch):
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "_resolve_github_token", lambda: None)
+    env = runner._git_env("https://github.com/org/private.git", {})
+    assert "GIT_CONFIG_VALUE_0" not in env
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_kaggle_step4_kernel_uses_verified_corpus_and_disables_teacher_fallback():
+    root = Path(__file__).resolve().parents[1] / "kaggle" / "kernels" / "step4_windows_stage2"
+    metadata = json.loads((root / "kernel-metadata.json").read_text(encoding="utf-8"))
+    launcher = (root / "run_kernel.py").read_text(encoding="utf-8")
+    assert metadata["dataset_sources"] == [
+        "nandkishorrathod/avcs-win11-100-verified",
+        "nandkishorrathod/avcs-step4-v9-source",
+    ]
+    assert '"AVCS_STEP4_USE_TEACHER_FACTORY": "0"' in launcher
+    assert '"AVCS_STEP4_ALLOW_TEACHER_FALLBACK": "0"' in launcher
+    assert '"AVCS_SOURCE_BUNDLE_DIR": str(source_root)' in launcher
+    assert 'Path("/kaggle/input/avcs-step4-v9-source")' in launcher
+
+
 def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():
     runner = _load_runner()
     config, options = runner.build_step4_data_options({})
@@ -137,8 +176,10 @@ def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out
         "grounding_replay_samples": 1200,
         "windows_mix_ratio": 0.4,
         "min_grounding_replay_samples": 600,
+        "cache_dir": "/kaggle/working/avcs_step4_cache",
     }
     assert options == [
+        "--cache-dir", "/kaggle/working/avcs_step4_cache",
         "--hf-samples", "1200", "--windows-mix-ratio", "0.4",
         "--min-grounding-replay-samples", "600",
     ]
@@ -148,7 +189,19 @@ def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out
     })
     assert no_replay["dataset_source"] == "lerobot_v3"
     assert no_replay["min_grounding_replay_samples"] == 0
-    assert no_replay_options == []
+    assert no_replay["cache_dir"] == "/kaggle/working/avcs_step4_cache"
+    assert no_replay_options == ["--cache-dir", "/kaggle/working/avcs_step4_cache"]
+
+    custom_cache, custom_cache_options = runner.build_step4_data_options({
+        "AVCS_STEP4_CACHE_DIR": "/tmp/avcs-cache",
+    })
+    assert custom_cache["cache_dir"] == "/tmp/avcs-cache"
+    assert custom_cache_options[:2] == ["--cache-dir", "/tmp/avcs-cache"]
+
+
+def test_step4_data_options_reject_empty_cache_directory():
+    with pytest.raises(ValueError, match="cache directory"):
+        _load_runner().build_step4_data_options({"AVCS_STEP4_CACHE_DIR": "  "})
 
 
 def test_step4_prepare_teacher_demo_dirs_and_val_selection(tmp_path):
@@ -225,12 +278,16 @@ def test_step4_materialize_validation_demo_dirs_from_multi_episode_corpus(tmp_pa
 
 
 def test_trainer_routes_lerobot_dir_with_golden_in_name_to_lerobot_loader(tmp_path, monkeypatch):
+    import importlib.util
     import sys
 
-    repo_root = str(Path(__file__).resolve().parents[1])
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from kaggle import train_vla_gui_actor as trainer
+    trainer_path = Path(__file__).resolve().parents[1] / "kaggle" / "train_vla_gui_actor.py"
+    module_name = "avcs_test_step4_trainer"
+    spec = importlib.util.spec_from_file_location(module_name, trainer_path)
+    assert spec is not None and spec.loader is not None
+    trainer = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = trainer
+    spec.loader.exec_module(trainer)
 
     corpus = tmp_path / "golden_corpus_verified"
     (corpus / "data").mkdir(parents=True)

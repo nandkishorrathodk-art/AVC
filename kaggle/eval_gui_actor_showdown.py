@@ -77,6 +77,18 @@ def _primary_pointer_metric(
         raise ValueError(f"Unsupported primary pointer strategy: {strategy}")
     return strategy, float(metrics[strategy])
 
+
+def _nearest_rank_percentile(values: List[float], percentile: float) -> float:
+    """Return a deterministic nearest-rank percentile (1-based rank)."""
+    if not values:
+        return 0.0
+    if not 0.0 < percentile <= 1.0:
+        raise ValueError("percentile must be in (0, 1]")
+    ordered = sorted(float(value) for value in values)
+    if any(not math.isfinite(value) or value < 0 for value in ordered):
+        raise ValueError("latencies must be finite and non-negative")
+    return ordered[math.ceil(percentile * len(ordered)) - 1]
+
 HF_RAW_BASE = "https://huggingface.co/datasets/generalagents/showdown-clicks/resolve/main/showdown-clicks-dev"
 CSV_URL = f"{HF_RAW_BASE}/data.csv"
 PRIMARY_POINTER_STRATEGY = "subpixel_argmax"
@@ -258,11 +270,15 @@ def run_evaluation(
     print(f"  {model_label}   ")
     print("=" * 80)
 
-    if preloaded_model is None and not is_ms_gui_actor and not Path(checkpoint_path).exists() and not allow_untrained:
-        raise FileNotFoundError(
-            f"Fail-closed eval gate: checkpoint not found at '{checkpoint_path}'. "
-            "Refusing to evaluate un-finetuned weights (pass --allow-untrained to override)."
-        )
+    explicit_ckpt = bool(checkpoint_path and str(checkpoint_path).strip())
+    if preloaded_model is None and not allow_untrained:
+        if (not is_ms_gui_actor and not Path(checkpoint_path).exists()) or (
+            is_ms_gui_actor and explicit_ckpt and not Path(checkpoint_path).exists()
+        ):
+            raise FileNotFoundError(
+                f"Fail-closed eval gate: checkpoint not found at '{checkpoint_path}'. "
+                "Refusing to evaluate un-finetuned weights (pass --allow-untrained to override or --checkpoint '' for pretrained baseline)."
+            )
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print(f"Evaluation Device: {device}")
@@ -654,10 +670,15 @@ def run_evaluation(
                         "Checkpoint topology mismatch; unexpected tensors: "
                         f"{checkpoint_load['unexpected'][:12]}"
                     )
-                if checkpoint_load.get("head_missing"):
+                optional_head_prefixes = ("subpixel_offset_head.",)
+                required_head_missing = [
+                    k for k in (checkpoint_load.get("head_missing") or [])
+                    if not str(k).startswith(optional_head_prefixes)
+                ]
+                if required_head_missing:
                     raise RuntimeError(
                         "Checkpoint topology mismatch; trainable head tensors were not restored: "
-                        f"{checkpoint_load['head_missing'][:12]}"
+                        f"{required_head_missing[:12]}"
                     )
                 if not checkpoint_load.get("loaded_tensors"):
                     raise RuntimeError("Checkpoint loader restored zero tensors")
@@ -923,9 +944,10 @@ def run_evaluation(
         key=lambda item: item[1],
     )[0]
 
-    latencies.sort()
-    p50_lat = latencies[len(latencies) // 2] if latencies else 0.0
-    p90_lat = latencies[int(len(latencies) * 0.9)] if latencies else 0.0
+    p50_lat = _nearest_rank_percentile(latencies, 0.50)
+    p90_lat = _nearest_rank_percentile(latencies, 0.90)
+    p95_lat = _nearest_rank_percentile(latencies, 0.95)
+    p99_lat = _nearest_rank_percentile(latencies, 0.99)
     mean_lat = total_latency_ms / max(1, evaluated_count)
 
     summary = {
@@ -963,7 +985,9 @@ def run_evaluation(
         },
         "primary_strategy": primary_strategy,
         "primary_accuracy_percent": round(primary_accuracy, 2),
-        "best_strategy_on_evaluation_set": best_strategy,
+        # This is a descriptive dev-set diagnostic only. Gate metrics always
+        # use PRIMARY_POINTER_STRATEGY above, never this post-hoc maximum.
+        "diagnostic_best_strategy_on_evaluation_set": best_strategy,
         "subpixel_argmax": {
             "name": "subpixel_argmax_plus_offset",
             "hits": sub_strict_hits,
@@ -1005,7 +1029,8 @@ def run_evaluation(
             "mean_ms": round(mean_lat, 2),
             "p50_ms": round(p50_lat, 2),
             "p90_ms": round(p90_lat, 2),
-            "p95_ms": round(latencies[min(len(latencies) - 1, max(0, math.ceil(0.95 * len(latencies)) - 1))], 2) if latencies else 0.0,
+            "p95_ms": round(p95_lat, 2),
+            "p99_ms": round(p99_lat, 2),
             "speed_comparison": {
                 "status": "not_measured",
                 "reason": (

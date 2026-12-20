@@ -1,5 +1,9 @@
 # Phase 1 evaluation status
 
+## Latest retrieved real-Windows artifact (2026-12-20)
+
+The completed Kaggle output ZIP at `runs/kaggle_win11_95_output/avcs_step4_windows_stage2_results.zip` passed CRC validation. Its `gui_actor_step6_2_best.pt` is Epoch 6, SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`. The paired Showdown-100 development report is complete (`100/100`), `68/100` strict, `75/100 @15px`, and model-call P95 `1,935.90 ms`; it is not confirmatory. The paired held-out Windows report covers 200 samples across 16 episodes and fails Gate 3: action accuracy `40.50%`, macro recall `31.74%`, sharp bbox `57.76%`, subpixel bbox `61.21%`. Its rare-action recalls remain poor (`right_click 0/6`, `double_click 0/9`, `drag_start 0/11`, `scroll 0/11`, `stop 0/5`). This retrieved artifact supersedes the earlier Epoch 5 / `77% @15px` summary below; those earlier values remain historical records of a different checkpoint.
+
 ## Evaluation integrity corrections (2026-12-04)
 
 `generalagents/showdown-clicks-dev` is a development benchmark. Stage 3 no
@@ -116,6 +120,13 @@ the roadmap's sub-350 ms end-to-end 3B latency target.
 
 ## Remaining Gate 1 work
 
+- After retrieving the latest real-Windows Stage 2 checkpoint, run
+  `kaggle/eval_step4_checkpoint_full557.py` with its observed SHA-256. The
+  runner fails closed on a hash mismatch or incomplete coverage and labels
+  Showdown-Clicks-Dev as development-only; it records the model-call latency
+  scope separately from end-to-end serving latency. Local contract tests:
+  `tests/test_step4_full557_eval.py` (**7 passed**). The script has not yet
+  been run on a Kaggle checkpoint.
 - Integrate the completed 557-sample Showdown report into the canonical Gate 1
   leaderboard while preserving checkpoint SHA-256, backend/device, and latency.
 - Supply the official ScreenSpot-Pro annotations plus RGB images and the
@@ -244,4 +255,10 @@ After fixing three Stage-2 training/model bottlenecks in `e0418b7` (current-scre
   - `752,640 px` (~960 tokens): **`52.42%` strict** (`95% CI [48.27%, 56.54%]`), **`62.66% @15px`**, warm `P50 586.00 ms` / `P95 587.60 ms`, WS `P95 579.35 ms`, peak VRAM `7,624.05 MB`.
   - `1,003,520 px` (~1,280 tokens): **`55.66%` strict** (`95% CI [51.50%, 59.73%]`), **`64.81% @15px`**, warm `P50 877.59 ms` / `P95 880.26 ms`, WS `P95 869.18 ms`, peak VRAM `7,689.77 MB`.
   - **Takeaway:** The `69.00%` `Showdown-100` dev score did not hold across all `557` samples (`-13.34` pts drop to `55.66%`), leaving `v8` **`7.89` pts below** untouched base `GUI-Actor-3B` (`63.55%` on RTX 4090) and above the `<350 ms P95` latency target on NVIDIA L4 across all three tested budgets. In addition, probing the served L4 endpoint (`max_pixels=752640`, `bf16`) from a live `1920x1200` Windows 11 desktop connected end-to-end but failed closed (`wait` / `finish` with low peak confidence) because `v8` contained zero real Windows 11 desktop demonstrations. Real `<5 ms` WGC Windows demos (`avcs.data.native_recorder --record`) and pointer-preserving Stage-2 training remain necessary for `v9`.
-- **Current local real-Windows corpus audit (read-only, 2026-12-17):** 63 episodes / 4,573 rows across 61 shards; 1 strict pass / 69 steps, 62 failures, with one mixed shard. The one passing episode lacks `right_click`, `drag_start`, and `stop`, and its raw pixel-age P95 is `1,216 ms`. See `docs/PHASE2_DATA_QUALITY.md`; this does not close Gate A3.
+- **Historical local real-Windows corpus audit (read-only, 2026-12-17):** 63 episodes / 4,573 rows across 61 shards; 1 strict pass / 69 steps, 62 failures, with one mixed shard.
+- **Updated real-Windows corpus & Kaggle T4 Stage-2 run (`avcs-win11-100-stage2-train`, `COMPLETE` 2026-12-19):**
+  - Exported **`95 / 500` clean `<5 ms`-synced real Windows 11 episodes (`5,847` steps, `0` failures, `10/10` actions; 2 UIPI wait-only Task Manager clips excluded)** into `runs/golden_corpus_verified` and uploaded privately to `nandkishorrathod/avcs-win11-100-verified`.
+  - Trained dual Tesla T4 DDP (`8` epochs, `0` NaN skips, `8.31 GiB` peak VRAM, `heads_lr=3e-4`, `backbone_lr=5e-6`, `head_warmup_steps=80`, `1,600` grounding replay from `ShowUI-desktop` + `OS-Atlas` macOS, `3,409` train / `366` held-out val across `13` disjoint Windows episodes).
+  - **Best checkpoint (`Epoch 5`, `gui_actor_step6_2_best.pt`, `131` tensors, `sha256=643de25e619e059fef5c12809fcc2b262f423bf72144fb27089e657f524c37d4`):**
+    - **`Showdown-100` Dev (`1,003,520 px`, T4 FP16, non-confirmatory):** **`68.00%` strict** (`68/100`, Wilson 95% CI `[58.34%, 76.33%]`) | **`77.00% @15px`**; sharpened `62.00%` (`79.00% @15px`); soft `49.00%` (`58.00% @15px`); mean latency `1,776.30 ms` (`P50 1,769.81 ms`, `P90 1,805.31 ms`). Full-557 dev eval still pending.
+    - **Held-out real Windows 11 (`overfit_check --steps 0 --max-samples 200`, `13` unseen episodes):** `FAIL`, `action_acc=33.50%` (`macro=34.42%`), `sharp_bbox=49.12%`, `subpixel_bbox=49.12%`. Per-class: `hotkey 12/12` (`hid_acc=75.0%`, `mod_acc=91.67%`), `type_text 8/8`, `stop 1/2`, `wait 29/54`, `left_click 17/42`, `right_click 0/3`, `double_click 0/7`, `mouse_move 0/53`, `drag_start 0/9` (`drag_wp_l1=0.1636`, `ep_l1=0.2356`), `scroll 0/10` (`scroll_l1=0.2559`). Epoch 5 `[GUARD-EVAL]` on all `206` steps scored `46.60%` (`96/206`, `macro_recall=38.20%`). Rare-action coverage (`right_click`, `double_click`, `drag_start`, `scroll`, `stop`) remains the main blocker.

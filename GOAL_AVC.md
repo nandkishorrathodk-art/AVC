@@ -42,9 +42,46 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 |---|---|---|
 | **Backbone** | `GUI-Actor-3B-Qwen2.5-VL` (`3.75B` open base + `38.36M` LoRA/action heads) | Unified Audio + Video + Thinking + Action Omni backbone |
 | **Input / Reasoning** | Single desktop frame + text instruction (`0` native audio, `0` CoT thinking) | Continuous live video + native audio + interleaved fast thinking |
-| **Windows 11 Control** | `v8` failed closed on live Windows 11 (`0` real Windows demos in `v8`); **`17 / 500`** clean `<5 ms` episodes collected | Reliable execution across daily Windows apps + error recovery |
-| **Grounding (`Showdown-557`)** | Untouched base `63.55%` strict; `v8` scored `55.66%` strict / `64.81% @15px` (`benchmarks/results/l4_v8_557.json`) | `>= 65-73%+` grounding + strong OSWorld / Windows task completion |
+| **Windows 11 Control** | Retrieved completed Kaggle output `avcs-win11-100-stage2-train`, Epoch 6 `best.pt`, checkpoint SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`: held-out `16` episodes / `200` evaluated samples, `action_acc=40.50%`, `macro_recall=31.74%`, sharp/subpixel bbox `57.76% / 61.21%`; rare classes remain mostly `0%`. **`95 / 500`** clean `<5 ms` episodes collected (`5,847` steps, `10/10` actions). | Reliable execution across daily Windows apps + error recovery |
+| **Grounding (`Showdown`)** | Untouched base `63.55%` strict (`557`, RTX 4090); `v8` `55.66%` strict / `64.81% @15px` (`557`, L4, [`benchmarks/results/l4_v8_557.json`](benchmarks/results/l4_v8_557.json)); **Retrieved Epoch 6 `best.pt`**: **`68.00%` strict / `75.00% @15px` on `Showdown-100` dev** (`1,003,520 px`, T4 mean `1,858.60 ms`, P95 `1,935.90 ms`; full-557 dev eval pending) | `>= 65-73%+` grounding + strong OSWorld / Windows task completion |
 | **Serving Latency** | RTX 4090 loopback: `342.15 ms` WS P95 (`1,003,520 px`); AWS L4 eager `bf16`: `880.26 ms` P95; laptop CPU: OOM / iGPU `~13.3 s` | **`< 350 ms` E2E** on private serving GPU (`<= 210-250 ms` server P95) |
+
+---
+
+## Current verified status (2026-12-20)
+
+- **Active phase:** Phase 1, real Windows 11 execution and Stage 2 validation.
+  The strict Golden corpus is `95 / 500`; `405` qualifying episodes remain.
+- **Latest retrieved completed real-Windows checkpoint:** Epoch 6 `best.pt`,
+  SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`.
+  It scored `68.00%` strict / `75.00% @15px` on the `Showdown-100`
+  development slice (100/100 rows; not confirmatory; model-call P95
+  `1,935.90 ms`). The held-out Windows report evaluated 200 samples across 16
+  episodes: action accuracy `40.50%`, macro recall `31.74%`, sharp bbox
+  `57.76%`, subpixel bbox `61.21%`; Gate 3 failed. It is not launch-ready;
+  full-557 Showdown,
+  ScreenSpot-Pro recovery, and live OSWorld evaluation are not passed.
+- **Current retry:** Kaggle kernel
+  `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v10 failed
+  before training because the source bundle lacked `DATA_PROVENANCE.yaml`.
+  v11 failed before the first optimizer step. Rank 1 timed out waiting for a
+  cache sentinel under the read-only source mount after rank 0 attempted cache
+  creation there. Commit `36224a6` now passes `/kaggle/working/avcs_step4_cache`
+  to both DDP ranks. The private source dataset was versioned with that fix,
+  and kernel v12 was pushed, then cancelled by the user before output. Kernel
+  v13 has now been pushed and its current status is `QUEUED`.
+- **Gate 3:** `<350 ms` was measured for untouched base weights on RTX 4090;
+  this does not establish latency for a fine-tuned Stage 2 checkpoint. The
+  fine-tuned v8 L4 P95 was `880.26 ms`; the v11 model latency is unknown.
+- **Gate 4 provenance:** the retrieved Epoch 6 checkpoint records zero
+  synthetic samples, but its 1,600 HF grounding samples are summarized as
+  `unknown_local`, and held-out image fingerprint checking was not performed.
+  The paired training log names ShowUI (`1,204`) and OS-Atlas (`396`). A source
+  attribution fix is in the pushed trainer; it does not change this old
+  checkpoint or failed v11 run.
+- **Phase 2 and Phase 3:** corpus scaling, outcome-verified DAgger/GRPO, and
+  the unified audio/video backbone transition remain future work. The current
+  3B policy has no native audio input or open-ended reasoning path.
 
 ---
 
@@ -52,13 +89,13 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 
 > Every Windows 11 trajectory recorded today (`LeRobot v3` MP4 + `<5 ms`-synced Parquet actions) is **backbone-agnostic**. Recording clean Windows 11 data now directly trains both today's `3B` policy and tomorrow's unified Omni backbone without re-recording.
 
-### Phase 1 — Prove Live Windows 11 Execution (`v9`, Immediate)
-- Record **Round 5 (`#021-#025`)** using `avcs.data.native_recorder` with `Ctrl+Alt+X` stop so all `10/10` primitives (`right_click`, `double_click`, `drag_start`, `stop`) reach clean coverage (`22+` verified episodes in `runs/golden_corpus_verified`).
-- Train **`v9`** on free Kaggle T4 mixing our real Windows 11 demos + commercial-safe **`AgentNet` (`22.6K` human OS trajectories, MIT)** + **`ShowUI-desktop`** grounding replay (preserving `>= 65%` grounding).
-- Verify live actuation on real Windows 11 apps (`Notepad`, `File Explorer`, `Browser`, `Calculator`).
+### Phase 1 — Real Windows 11 Execution (In Progress — `95 / 500` Verified)
+- **`95` real `<5 ms`-synced Windows 11 episodes** (`5,847` steps, `10/10` actions, 2 UIPI wait-only Task Manager clips excluded) uploaded privately to `nandkishorrathod/avcs-win11-100-verified` and trained on free Kaggle T4 (`avcs-win11-100-stage2-train`, `COMPLETE`).
+- The retrieved Epoch 6 `best.pt` scored **`68.00%` strict / `75.00% @15px`** on Showdown-100 Dev and **failed** held-out Windows evaluation (`40.50%` action accuracy, `31.74%` macro recall, `57.76%` sharp bbox, `61.21%` subpixel bbox; 200 samples across 16 episodes). `right_click`, `double_click`, `drag_start`, `scroll`, and `stop` remain weak or missed.
+- **Immediate gap:** Scale rare actions (`right_click`, `double_click`, `drag_start`, `scroll`, `stop`) + mix commercial-safe **`AgentNet`** trajectories, run full-557 dev eval, and verify live actuation on real Windows 11 apps (`Notepad`, `File Explorer`, `Browser`, `Calculator`).
 
 ### Phase 2 — Scale Verified Windows Corpus & Serving Speed (Gate 2 + Latency)
-- Scale verified `<5 ms`-synced / `<2%`-CPU Windows 11 demos from `22 -> 500` (including `10-15%` human recovery clips where misclicks/wrong windows are corrected).
+- Scale verified `<5 ms`-synced / `<2%`-CPU Windows 11 demos from `95 -> 500` (`405` qualifying episodes remain; include `10-15%` human recovery clips where misclicks/wrong windows are corrected).
 - Run **Stage 3 outcome-verified RL (`GRPO`) + `DAgger`** on live failure traces so multi-step loops do not stall.
 - Enable `flash-attn`, `torch.compile`, rolling visual KV cache, and TensorRT-LLM `FP8` on serving GPU (`RTX 4090` / `L40S` / `H100`) to hold server P95 `<= 210-250 ms`.
 
@@ -71,6 +108,6 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 ## 4. Non-Negotiable Engineering Rules
 
 1. **No Fake Shortcuts (`No OCR / DOM / External Cloud API`):** Policy perception stays strictly pixel-only from live desktop frames.
-2. **Evidence Before Scaling:** Prove `v9` on `~22-50` real Windows 11 clips before recording `500`, and pass `500` (`Gate 2`) before scaling toward `1,000-5,000+` episodes.
+2. **Evidence Before Scaling:** The first 95 strict Golden episodes and a real-Windows checkpoint exist, but the checkpoint has not passed held-out multi-step accuracy. Continue evaluation and collect the remaining 405 strict episodes; pass the 500-episode Gate 2 before scaling toward `1,000-5,000+` episodes.
 3. **Fail-Closed Control (`CapabilityKernel`):** Unverified, low-confidence, or ungranted actions must always fail safe to `WAIT`/`STOP`.
 4. **Canonical Status Docs:** Keep measured metrics and active limitations tracked in [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md), [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md), [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md), and [`docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md`](docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md).

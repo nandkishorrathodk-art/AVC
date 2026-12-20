@@ -1,5 +1,73 @@
 # Step 4 Windows Stage 2 run audit
 
+## Retrieved completed real-Windows run artifact (2026-12-20)
+
+Downloaded `runs/kaggle_win11_95_output/avcs_step4_windows_stage2_results.zip`;
+`zipfile.testzip()` returned no CRC errors. The archive contains the Epoch 6
+`gui_actor_step6_2_best.pt` (153,500,928 bytes; SHA-256
+`0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`),
+`showdown_step4_parity_100.json`, and `windows_step4_stage2.json`. The Showdown
+report recorded 100/100 rows, `68/100` strict, `75/100 @15px`, and model-call
+P95 `1,935.90 ms`; it marks the evaluation development-only and
+`gate_eligible=false`. The Windows report recorded 200 samples across 16
+held-out episodes, `40.50%` action accuracy, `31.74%` macro recall, `57.76%`
+sharp bbox, `61.21%` subpixel bbox, and `gate3_passed=false`. Per-primitive
+recall includes `right_click 0/6`, `double_click 0/9`, `drag_start 0/11`,
+`scroll 0/11`, and `stop 0/5`. The associated log is
+`runs/kaggle_win11_95_output/step4_train.log`; it records six epochs. These
+artifacts supersede the older Epoch 5 summary; they do not close Gate 1 or 3.
+
+The checkpoint's `dataset_provenance` records `windows_lerobot: 2447`,
+`unknown_local: 1600`, `synthetic_sample_count: 0`, and
+`heldout_image_fingerprint_check: "not_performed"`. The paired training log
+attributes the 1,600 HF grounding items to `showlab/ShowUI-desktop` (1,204)
+and `OS-Copilot/OS-Atlas-data` (396). A local trainer fix now preserves these
+source IDs in new ingestion records and infers them from the exact `img_key`
+prefix for older source-tag-free caches. This changes future provenance only;
+it does not rewrite the retrieved checkpoint or failed v11 bundle.
+
+The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel later
+failed before an optimizer step. Its training log reports that rank 1 timed out
+waiting for the HF cache completion sentinel under the read-only source mount;
+rank 0 had already warned that cache reads from that mount were not possible.
+No checkpoint or evaluation artifact was produced. Commit `36224a6` changes the
+runner to explicitly pass `/kaggle/working/avcs_step4_cache`; the private
+source dataset was versioned with that fix. The user cancelled kernel v12
+before it produced output. Kernel v13 has been pushed and was
+`KernelWorkerStatus.QUEUED` at the latest check. This is retry launch status,
+not a training result.
+
+## Latest real-corpus and launcher verification
+
+The private Kaggle dataset `nandkishorrathod/avcs-win11-100-verified` was
+downloaded locally as
+`runs/kaggle_verified_corpus_audit/avcs-win11-100-verified.zip` (139,674,807
+bytes, SHA-256
+`b7e0eeafb885ff5eceb85205d7b9575837d4b0914f3888e5642be9f4eead1859`). ZIP
+CRC validation passed (`ZipFile.testzip() == None`, 113 members). The three
+Parquet shards contain 109 episodes and 6,710 steps. `load_lerobot_v3_shards`
+and `QADoctor.validate_episode(max_p95_sync_error_ms=5.0)` loaded all 109
+episodes with 109 valid, 0 invalid, and 0 sync failures. Action counts were:
+left click 405, right click 25, double click 28, mouse move 4,460, drag 35,
+scroll 184, hotkey 363, type text 405, wait 790, stop 15. The manifest lists
+two `excluded_uipi_wait_only` IDs, but neither ID occurs in the Parquet shards;
+therefore all 109 loaded episodes are present in the corpus data. The loader
+now skips and counts manifest-excluded episode IDs if they occur in a shard.
+
+Kaggle version 9 of
+`nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` failed before
+repo clone or training because no `GITHUB_TOKEN` Kaggle secret was attached.
+No training ran and no checkpoint was produced by v9. To remove that
+dependency, a private 1.69 MiB source archive was uploaded as
+`nandkishorrathod/avcs-step4-v9-source`; it contains 441 tracked Python/config
+files, has no credential-pattern hits, and includes source revision
+`f05f2b90aef2727492168afe06066b535c07ca48`. Kaggle expanded the uploaded ZIP to
+`avcs_source/`, and the launcher now accepts either the expanded tree or the
+original ZIP. Kernel version 10, using this source dataset and the verified
+Windows corpus with teacher fallback disabled, was submitted and reported
+`RUNNING` on the latest status check. Its training/evaluation output is not yet
+available; no v10 metric or checkpoint result is asserted here.
+
 ## Provenance correction (2026-12-03)
 
 This file's older 8-epoch results below describe the extracted checkpoint with
@@ -767,3 +835,33 @@ summary module averages retained summaries, the temporal residual averages its
 recent summaries, and `action_history` is currently unused. Previous action
 embeddings are handled separately. True transformer KV-cache reuse remains a
 roadmap gap; no latency or quality claim is made for it.
+
+## Real-corpus Step 4 retry (Kaggle kernel v11)
+
+Kernel `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` version 10
+stopped before training because the mounted private source bundle did not
+contain root `DATA_PROVENANCE.yaml`; no epoch or checkpoint was produced. The
+private source dataset was versioned with the missing file and kernel version
+11 was pushed against the same dataset slug. The latest status check shows
+`KernelWorkerStatus.ERROR`. The downloaded `step4_train.log` confirms no
+optimizer step or checkpoint was produced. Rank 0 attempted to use the default
+cache under the read-only source mount; rank 1 timed out after 7,200 s waiting
+for `/kaggle/input/avcs-step4-v9-source/avcs_source/data/cache/`
+`cache_desktop_clean_v1_aspect_1200_max12.pt.done`. The runner now passes the
+cache explicitly as `/kaggle/working/avcs_step4_cache` (configurable through
+`AVCS_STEP4_CACHE_DIR`) so both DDP workers use writable shared storage. The
+trainer also emits periodic fingerprint progress and uses Pillow's
+`get_flattened_data()` where available. Tests and kernel relaunch are pending;
+the failed v11 run is not a training result.
+
+Local source bundle audit: `runs/avcs-step4-v9-source/avcs_source.zip`, 454
+members, 1,997,339 bytes, SHA-256
+`d46f756dcfe6407f9eed5c87538f52b0d63f526cee53a8eff7d736bf25a6d144`,
+`ZipFile.testzip() == None`, and includes
+`avcs_source/DATA_PROVENANCE.yaml`. Its `SOURCE_REVISION` is
+`f05f2b90aef2727492168afe06066b535c07ca48`; SHA-256 checks for
+`kaggle/run_step4_windows_stage2.py`, `kaggle/train_vla_gui_actor.py`, and
+`avcs/models/gui_actor_singlepass.py` matched the current local checkout.
+The Kaggle dataset file listing also showed `avcs_source/DATA_PROVENANCE.yaml`
+(1,424 bytes). Record training configuration, checkpoint hash, evaluation
+coverage, and latency only after v11 output is retrieved and audited.

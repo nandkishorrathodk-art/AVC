@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import json
+import base64
 import re
 import shutil
 import subprocess
@@ -36,6 +37,33 @@ def run_live(cmd: list[str], log_path: str, env: dict[str, str]) -> int:
             print(line, end="", flush=True)
             lf.write(line)
         return proc.wait()
+
+
+def _resolve_github_token() -> str | None:
+    """Resolve private-repository read access from Kaggle Secrets or the environment."""
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+        value = UserSecretsClient().get_secret("GITHUB_TOKEN")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except Exception:
+        pass
+    value = os.environ.get("GITHUB_TOKEN", "").strip()
+    return value or None
+
+
+def _git_env(repo_url: str, base_env: dict[str, str]) -> dict[str, str]:
+    """Pass GitHub auth through git config environment without printing or persisting it."""
+    env = base_env.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    token = _resolve_github_token() if "github.com" in repo_url else None
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+    return env
 
 
 def find_verified_demo_dirs(input_root: str = "/kaggle/input") -> list[str]:
@@ -288,13 +316,20 @@ def materialize_validation_demo_dirs(
         pq.write_table(ep_table, os.path.join(shard_dir, "file-000.parquet"))
 
         if "video_relpath" in ep_table.column_names:
+            corpus_resolved = os.path.realpath(corpus_dir)
+            ep_resolved = os.path.realpath(ep_dir)
             for rel_raw in ep_table["video_relpath"].unique().to_pylist():
                 rel = str(rel_raw or "").strip()
                 if not rel:
                     continue
-                src_vid = os.path.join(corpus_dir, rel)
+                src_vid = os.path.realpath(os.path.join(corpus_resolved, rel))
+                dst_vid = os.path.realpath(os.path.join(ep_resolved, rel))
+                if os.path.commonpath([corpus_resolved, src_vid]) != corpus_resolved:
+                    raise ValueError(f"Unsafe video_relpath escapes corpus root {corpus_dir}: {rel!r}")
+                if os.path.commonpath([ep_resolved, dst_vid]) != ep_resolved:
+                    raise ValueError(f"Unsafe video_relpath escapes validation dir {ep_dir}: {rel!r}")
                 if os.path.isfile(src_vid):
-                    _link_or_copy(src_vid, os.path.join(ep_dir, rel))
+                    _link_or_copy(src_vid, dst_vid)
 
         with open(os.path.join(meta_dir, "recording_manifest.json"), "w", encoding="utf-8") as mf:
             json.dump({"episode_id": ep_id, "source_corpus": corpus_dir}, mf, indent=2)
@@ -351,12 +386,17 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
     source = os.environ if env is None else env
     replay_samples = int(source.get("AVCS_STEP4_GROUNDING_REPLAY_SAMPLES", "1200"))
     windows_mix_ratio = float(source.get("AVCS_STEP4_WINDOWS_MIX_RATIO", "0.40"))
+    cache_dir = source.get(
+        "AVCS_STEP4_CACHE_DIR", "/kaggle/working/avcs_step4_cache"
+    ).strip()
     if replay_samples < 0:
         raise ValueError("Grounding replay sample count must be nonnegative")
     if not 0.05 <= windows_mix_ratio <= 0.45:
         raise ValueError("Windows mix ratio must be between 0.05 and 0.45")
+    if not cache_dir:
+        raise ValueError("Step 4 cache directory must be a non-empty writable path")
     dataset_source = "mixed" if replay_samples else "lerobot_v3"
-    options = []
+    options = ["--cache-dir", cache_dir]
     min_replay_samples = min(600, replay_samples)
     if replay_samples:
         options.extend([
@@ -369,7 +409,13 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
         "grounding_replay_samples": replay_samples,
         "windows_mix_ratio": windows_mix_ratio,
         "min_grounding_replay_samples": min_replay_samples,
+        "cache_dir": cache_dir,
     }, options
+
+
+def build_step4_action_prompt_options() -> list[str]:
+    """Keep action labels and payloads out of model-visible prompt text."""
+    return ["--no-action-suffix"]
 
 
 def main() -> None:
@@ -405,26 +451,37 @@ def main() -> None:
         check=True,
     )
 
-    repo = "/tmp/AVC"
+    source_bundle = os.environ.get("AVCS_SOURCE_BUNDLE_DIR", "").strip()
     git_repo = os.environ.get("AVCS_GIT_REPO", "https://github.com/nandkishorrathodk-art/AVC.git")
     git_branch = os.environ.get("AVCS_GIT_BRANCH", "option-a-p0-fixes")
-    if not os.path.exists(repo):
-        subprocess.run(
-            [
-                "git",
-                "clone",
-                "-b",
-                git_branch,
-                git_repo,
-                repo,
-            ],
-            check=True,
-        )
+    if source_bundle:
+        repo = os.path.abspath(source_bundle)
+        required = (os.path.join(repo, "avcs"), os.path.join(repo, "kaggle", "train_vla_gui_actor.py"))
+        if not all(os.path.exists(path) for path in required):
+            raise RuntimeError(f"AVCS_SOURCE_BUNDLE_DIR is incomplete: {repo}")
+        print(f"[SOURCE] Using private Kaggle source bundle at {repo}", flush=True)
+        revision_path = os.path.join(repo, "SOURCE_REVISION")
+        if os.path.isfile(revision_path):
+            print(f"[SOURCE] Bundle revision: {open(revision_path, encoding='utf-8').read().strip()}", flush=True)
+    else:
+        repo = "/tmp/AVC"
+        git_env = _git_env(git_repo, os.environ.copy())
+        if not os.path.exists(repo):
+            if "github.com" in git_repo and not git_env.get("GIT_CONFIG_VALUE_0"):
+                raise RuntimeError("Private AVCS checkout requires Kaggle Secret GITHUB_TOKEN (Contents: read).")
+            subprocess.run(
+                ["git", "clone", "-b", git_branch, git_repo, repo],
+                check=True,
+                env=git_env,
+            )
+        os.chdir(repo)
+        subprocess.run(["git", "fetch", "origin", git_branch], check=True, env=git_env)
+        subprocess.run(["git", "checkout", git_branch], check=True, env=git_env)
+        subprocess.run(["git", "pull", "origin", git_branch], check=True, env=git_env)
+        subprocess.run(["git", "log", "-1", "--format=%H%n%s"], check=True)
     os.chdir(repo)
-    subprocess.run(["git", "fetch", "origin", git_branch], check=True)
-    subprocess.run(["git", "checkout", git_branch], check=True)
-    subprocess.run(["git", "pull", "origin", git_branch], check=True)
-    subprocess.run(["git", "log", "-n", "1", "--oneline"], check=True)
+    if not source_bundle:
+        subprocess.run(["git", "log", "-1", "--format=%H%n%s"], check=True)
 
     ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"
     if not os.path.isfile(ms_ref_ready):
@@ -520,6 +577,7 @@ def main() -> None:
         "--save-dir",
         save_dir,
     ]
+    train_cmd.extend(build_step4_action_prompt_options())
     train_cmd.extend(training_options)
     train_cmd.extend(data_options)
     if os.environ.get("AVCS_STEP4_DOWNLOAD_HF_MODEL", "1").strip().lower() in {"1", "true", "yes", "on"}:
@@ -562,6 +620,7 @@ def main() -> None:
             "200",
             "--steps",
             "0",
+            *build_step4_action_prompt_options(),
             "--micro-batch-size",
             "1",
             "--export-overlays-dir",
@@ -600,6 +659,9 @@ def main() -> None:
     if rc_sd != 0:
         raise RuntimeError(f"Step 4 Showdown parity check failed with exit code {rc_sd}")
 
+    zip_best_only = os.environ.get("AVCS_STEP4_ZIP_BEST_ONLY", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
     zip_path = "/kaggle/working/avcs_step4_windows_stage2_results.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel_dir in (save_dir, os.path.join(repo, "benchmarks", "results"), ov_dir):
@@ -607,6 +669,8 @@ def main() -> None:
                 continue
             for root_d, _, files in os.walk(rel_dir):
                 for fn in files:
+                    if zip_best_only and fn.endswith(".pt") and fn != os.path.basename(best_ckpt):
+                        continue
                     if fn.endswith((".json", ".pt", ".png")):
                         fp = os.path.join(root_d, fn)
                         zf.write(fp, arcname=os.path.relpath(fp, repo))

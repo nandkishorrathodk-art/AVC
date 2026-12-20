@@ -140,6 +140,7 @@ def _extract_training_samples(
     preserve_aspect: bool = False,
     sequential_order: bool = False,
     require_episode_coverage: bool = False,
+    include_action_suffix: bool = True,
 ) -> List[Dict[str, Any]]:
     """Extracts stratified pure-RGB training samples across all present primitives."""
     import io
@@ -180,9 +181,9 @@ def _extract_training_samples(
         bbox = [max(0.0, tx - hw), max(0.0, ty - hw), min(1.0, tx + hw), min(1.0, ty + hw)]
 
         base_instr = (s.task_instruction or "Desktop step").strip()
-        if s.action_kind == 7 and s.typed_text:
+        if include_action_suffix and s.action_kind == 7 and s.typed_text:
             instr = f"{base_instr} [type: {s.typed_text}]"
-        elif s.action_kind == 6 and s.typed_text:
+        elif include_action_suffix and s.action_kind == 6 and s.typed_text:
             instr = f"{base_instr} [hotkey: {s.typed_text}]"
         else:
             instr = base_instr
@@ -429,6 +430,7 @@ def run_phase3_overfit_check(
     export_overlays_count: int = 15,
     seed: Optional[int] = None,
     save_model_path: Optional[str] = None,
+    include_action_suffix: bool = True,
 ) -> Dict[str, Any]:
     """Runs Phase 3 Gate 3 mini-batch trajectory overfit on Golden LeRobot v3 episodes."""
     train_mod = _load_train_vla_module()
@@ -512,7 +514,8 @@ def run_phase3_overfit_check(
         balance_classes=class_balanced,
         preserve_aspect=use_preserve_aspect,
         sequential_order=ckpt_rolling_kv,
-        require_episode_coverage=bool(checkpoint_loaded and int(steps) == 0),
+        require_episode_coverage=bool(checkpoint_path and int(steps) == 0),
+        include_action_suffix=include_action_suffix,
     )
     if not samples:
         raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
@@ -820,11 +823,15 @@ def run_phase3_overfit_check(
         spatial_sub_hits = 0
         per_prim_total: Counter[int] = Counter()
         per_prim_ok: Counter[int] = Counter()
+        confusion_counts: Dict[str, Counter[str]] = {}
         spatial_sample_diagnostics: List[Dict[str, Any]] = []
         for i in range(n_samples):
             tgt_cls = int(target_actions[i].item())
             pred_cls = int(action_preds[i].item())
+            tgt_name = ACTION_VOCAB_10[tgt_cls] if 0 <= tgt_cls < len(ACTION_VOCAB_10) else str(tgt_cls)
+            pred_name = ACTION_VOCAB_10[pred_cls] if 0 <= pred_cls < len(ACTION_VOCAB_10) else str(pred_cls)
             per_prim_total[tgt_cls] += 1
+            confusion_counts.setdefault(tgt_name, Counter())[pred_name] += 1
             if pred_cls == tgt_cls:
                 per_prim_ok[tgt_cls] += 1
 
@@ -1149,6 +1156,7 @@ def run_phase3_overfit_check(
         "action_type_acc_pct": round(action_acc, 2),
         "macro_action_recall_pct": round(macro_recall, 2),
         "per_primitive_recall": per_primitive_recall,
+        "confusion_matrix": {gt: dict(sorted(preds.items())) for gt, preds in sorted(confusion_counts.items())},
         "payload_metrics": payload_metrics,
         "sharp_bbox_acc_pct": round(sharp_acc, 2),
         "subpixel_bbox_acc_pct": round(sub_acc, 2),
@@ -1208,6 +1216,7 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=32)
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--no-class-balanced", action="store_true", help="Disable stratified/class-weighted action loss")
+    parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes to avoid label leakage during eval")
     parser.add_argument("--min-dpi-scale", type=float, default=None)
     parser.add_argument("--export-overlays-dir", type=str, default=None, help="Optional directory to export annotated PNG overlays")
     parser.add_argument("--export-overlays-count", type=int, default=15, help="Maximum overlay PNGs to export (default: 15)")
@@ -1232,13 +1241,19 @@ def main() -> None:
         export_overlays_count=args.export_overlays_count,
         seed=args.seed,
         save_model_path=args.save_model,
+        include_action_suffix=not args.no_action_suffix,
     )
     status = "PASS" if res["gate3_passed"] else "FAIL"
+    loss_str = (
+        f"loss={res['initial_loss']:.2f}->{res['final_loss']:.2f}"
+        if res.get("training_performed")
+        else "loss=eval-only (steps=0)"
+    )
     print(
         f"PHASE3-GATE3-OVERFIT: {status} | action_acc={res['action_type_acc_pct']:.2f}% "
         f"(macro={res['macro_action_recall_pct']:.2f}%) | "
         f"sharp_bbox={res['sharp_bbox_acc_pct']:.2f}% | subpixel_bbox={res['subpixel_bbox_acc_pct']:.2f}% | "
-        f"loss={res['initial_loss']:.2f}->{res['final_loss']:.2f}"
+        f"{loss_str}"
     )
     for name, info in res.get("per_primitive_recall", {}).items():
         print(f"  - {name:12s}: {info['correct']}/{info['total']} ({info['recall_pct']:.1f}%)")
