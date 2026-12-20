@@ -204,6 +204,24 @@ def test_step4_data_options_reject_empty_cache_directory():
         _load_runner().build_step4_data_options({"AVCS_STEP4_CACHE_DIR": "  "})
 
 
+def test_step4_output_paths_keep_all_mutable_results_in_writable_root(tmp_path):
+    runner = _load_runner()
+    paths = runner.build_step4_output_paths({"AVCS_STEP4_OUTPUT_DIR": str(tmp_path / "out")})
+    assert paths["save_dir"] == str(tmp_path / "out" / "checkpoints_step4_windows")
+    assert paths["teacher_dir"] == str(tmp_path / "out" / "teacher_stage2")
+    assert paths["overlay_dir"] == str(tmp_path / "out" / "overlays_step4")
+    assert paths["windows_result"] == str(tmp_path / "out" / "results" / "windows_step4_stage2.json")
+    assert paths["showdown_result"] == str(tmp_path / "out" / "results" / "showdown_step4_parity_100.json")
+    assert paths["zip_path"] == "/kaggle/working/avcs_step4_windows_stage2_results.zip"
+
+
+def test_step4_output_paths_reject_read_only_kaggle_input_mount():
+    with pytest.raises(ValueError, match="read-only /kaggle/input"):
+        _load_runner().build_step4_output_paths({
+            "AVCS_STEP4_OUTPUT_DIR": "/kaggle/input/avcs-step4-v9-source/avcs_source/runs",
+        })
+
+
 def test_step4_prepare_teacher_demo_dirs_and_val_selection(tmp_path):
     runner = _load_runner()
     ep_dirs = runner.prepare_teacher_demo_dirs(str(tmp_path / "teacher_stage2"), num_episodes=4, seed=11)

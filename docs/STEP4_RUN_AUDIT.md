@@ -26,16 +26,17 @@ source IDs in new ingestion records and infers them from the exact `img_key`
 prefix for older source-tag-free caches. This changes future provenance only;
 it does not rewrite the retrieved checkpoint or failed v11 bundle.
 
-The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel later
-failed before an optimizer step. Its training log reports that rank 1 timed out
-waiting for the HF cache completion sentinel under the read-only source mount;
-rank 0 had already warned that cache reads from that mount were not possible.
-No checkpoint or evaluation artifact was produced. Commit `36224a6` changes the
-runner to explicitly pass `/kaggle/working/avcs_step4_cache`; the private
-source dataset was versioned with that fix. The user cancelled kernel v12
-before it produced output. Kernel v13 has been pushed and was
-`KernelWorkerStatus.QUEUED` at the latest check. This is retry launch status,
-not a training result.
+The separate `avcs-step-4-windows-stage-2-real-corpus-v9` v11 kernel failed
+before an optimizer step because rank 1 timed out waiting for the HF cache
+sentinel under the read-only source mount. The v12 retry was cancelled by the
+user before output. v13 used the updated writable cache path successfully:
+both ranks completed cache loading and image-overlap checks, and the model
+weights loaded. It then failed before optimizer step 1 because the trainer's
+checkpoint `save_dir` still resolved under the read-only source mount. No
+checkpoint or evaluation result was produced. The runner now redirects all
+mutable output paths (checkpoints, eval JSON, overlays, optional teacher data,
+and ZIP contents) to `/kaggle/working/avcs_step4_output`; focused tests passed
+17/17. The corrected source bundle and retry are pending.
 
 ## Latest real-corpus and launcher verification
 

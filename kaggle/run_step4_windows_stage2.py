@@ -413,6 +413,33 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
     }, options
 
 
+def build_step4_output_paths(
+    env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Keep all mutable training artifacts outside Kaggle's read-only input mount."""
+    source = os.environ if env is None else env
+    output_root = source.get(
+        "AVCS_STEP4_OUTPUT_DIR", "/kaggle/working/avcs_step4_output"
+    ).strip()
+    if not output_root:
+        raise ValueError("Step 4 output directory must be a non-empty writable path")
+    output_root = os.path.normpath(output_root)
+    portable_root = output_root.replace("\\", "/")
+    if portable_root == "/kaggle/input" or portable_root.startswith("/kaggle/input/"):
+        raise ValueError("Step 4 output directory must not be inside read-only /kaggle/input")
+    results_dir = os.path.join(output_root, "results")
+    return {
+        "root": output_root,
+        "teacher_dir": os.path.join(output_root, "teacher_stage2"),
+        "save_dir": os.path.join(output_root, "checkpoints_step4_windows"),
+        "overlay_dir": os.path.join(output_root, "overlays_step4"),
+        "results_dir": results_dir,
+        "windows_result": os.path.join(results_dir, "windows_step4_stage2.json"),
+        "showdown_result": os.path.join(results_dir, "showdown_step4_parity_100.json"),
+        "zip_path": "/kaggle/working/avcs_step4_windows_stage2_results.zip",
+    }
+
+
 def build_step4_action_prompt_options() -> list[str]:
     """Keep action labels and payloads out of model-visible prompt text."""
     return ["--no-action-suffix"]
@@ -506,7 +533,7 @@ def main() -> None:
         }
         if not allow_fallback:
             raise RuntimeError("Fail-closed Step 4 gate: no verified demo_10+ dirs found under /kaggle/input/!")
-        teacher_root = os.path.join(repo, "data", "teacher_stage2")
+        teacher_root = build_step4_output_paths()["teacher_dir"]
         demo_dirs = prepare_teacher_demo_dirs(
             teacher_root,
             num_episodes=teacher_episodes,
@@ -533,14 +560,15 @@ def main() -> None:
     learning_rate = training_config["learning_rate"]
     backbone_lr = training_config["backbone_lr"]
     freeze_pointer_head = training_config["freeze_pointer_head"]
-    save_dir = os.path.join(repo, "runs", "checkpoints_step4_windows")
+    output_paths = build_step4_output_paths()
+    save_dir = output_paths["save_dir"]
 
     print(
         f"Training config: lora_layers={lora_layers}, lora_r={lora_r}, "
         f"pointer_frozen={freeze_pointer_head}, lr={learning_rate:.2e}, "
         f"backbone_lr={'trainer default' if backbone_lr is None else f'{backbone_lr:.2e}'}, "
         f"epochs={epochs}, max_pixels={max_pixels}; token pruning OFF; "
-        f"data={data_config}",
+        f"data={data_config}; output_dir={output_paths['root']}",
         flush=True,
     )
 
@@ -602,8 +630,11 @@ def main() -> None:
         flush=True,
     )
 
-    ov_dir = os.path.join(repo, "runs", "overlays_step4")
-    win_out = os.path.join(repo, "benchmarks", "results", "windows_step4_stage2.json")
+    ov_dir = output_paths["overlay_dir"]
+    results_dir = output_paths["results_dir"]
+    os.makedirs(ov_dir, exist_ok=True)
+    os.makedirs(results_dir, exist_ok=True)
+    win_out = output_paths["windows_result"]
     rc_win = run_live(
         [
             sys.executable,
@@ -636,7 +667,7 @@ def main() -> None:
     if rc_win != 0:
         raise RuntimeError(f"Step 4 Windows eval failed with exit code {rc_win}")
 
-    sd_out = os.path.join(repo, "benchmarks", "results", "showdown_step4_parity_100.json")
+    sd_out = output_paths["showdown_result"]
     rc_sd = run_live(
         [
             sys.executable,
@@ -662,9 +693,9 @@ def main() -> None:
     zip_best_only = os.environ.get("AVCS_STEP4_ZIP_BEST_ONLY", "0").strip().lower() in {
         "1", "true", "yes", "on"
     }
-    zip_path = "/kaggle/working/avcs_step4_windows_stage2_results.zip"
+    zip_path = output_paths["zip_path"]
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for rel_dir in (save_dir, os.path.join(repo, "benchmarks", "results"), ov_dir):
+        for rel_dir in (save_dir, results_dir, ov_dir):
             if not os.path.isdir(rel_dir):
                 continue
             for root_d, _, files in os.walk(rel_dir):
@@ -673,7 +704,7 @@ def main() -> None:
                         continue
                     if fn.endswith((".json", ".pt", ".png")):
                         fp = os.path.join(root_d, fn)
-                        zf.write(fp, arcname=os.path.relpath(fp, repo))
+                        zf.write(fp, arcname=os.path.relpath(fp, output_paths["root"]))
         for log_fn in (
             "step4_train.log",
             "step4_eval_windows.log",

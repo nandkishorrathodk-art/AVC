@@ -107,8 +107,11 @@ optimizer step because DDP rank 1 timed out waiting for a Hugging Face cache
 sentinel under the read-only source mount. No checkpoint or evaluation
 artifacts were produced. Commit `36224a6` directs the cache to
 `/kaggle/working/avcs_step4_cache`; the private source dataset now contains
-that fix. Kernel v12 was cancelled before output; kernel v13 is pushed and
-currently `QUEUED`. Neither is a training result yet. Details are tracked in
+that fix. Kernel v12 was cancelled before output. v13 then loaded the cache
+and model but failed before optimizer step 1 because checkpoint output still
+targeted the read-only source mount. The runner now redirects mutable outputs
+to `/kaggle/working/avcs_step4_output`; a tested source bundle and next retry
+are pending. Details are tracked in
 [`docs/STEP4_RUN_AUDIT.md`](docs/STEP4_RUN_AUDIT.md).
 
 Separately, the retrieved output ZIP for the completed
