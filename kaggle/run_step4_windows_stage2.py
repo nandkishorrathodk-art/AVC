@@ -288,13 +288,20 @@ def materialize_validation_demo_dirs(
         pq.write_table(ep_table, os.path.join(shard_dir, "file-000.parquet"))
 
         if "video_relpath" in ep_table.column_names:
+            corpus_resolved = os.path.realpath(corpus_dir)
+            ep_resolved = os.path.realpath(ep_dir)
             for rel_raw in ep_table["video_relpath"].unique().to_pylist():
                 rel = str(rel_raw or "").strip()
                 if not rel:
                     continue
-                src_vid = os.path.join(corpus_dir, rel)
+                src_vid = os.path.realpath(os.path.join(corpus_resolved, rel))
+                dst_vid = os.path.realpath(os.path.join(ep_resolved, rel))
+                if os.path.commonpath([corpus_resolved, src_vid]) != corpus_resolved:
+                    raise ValueError(f"Unsafe video_relpath escapes corpus root {corpus_dir}: {rel!r}")
+                if os.path.commonpath([ep_resolved, dst_vid]) != ep_resolved:
+                    raise ValueError(f"Unsafe video_relpath escapes validation dir {ep_dir}: {rel!r}")
                 if os.path.isfile(src_vid):
-                    _link_or_copy(src_vid, os.path.join(ep_dir, rel))
+                    _link_or_copy(src_vid, dst_vid)
 
         with open(os.path.join(meta_dir, "recording_manifest.json"), "w", encoding="utf-8") as mf:
             json.dump({"episode_id": ep_id, "source_corpus": corpus_dir}, mf, indent=2)
@@ -370,6 +377,11 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
         "windows_mix_ratio": windows_mix_ratio,
         "min_grounding_replay_samples": min_replay_samples,
     }, options
+
+
+def build_step4_action_prompt_options() -> list[str]:
+    """Keep action labels and payloads out of model-visible prompt text."""
+    return ["--no-action-suffix"]
 
 
 def main() -> None:
@@ -520,6 +532,7 @@ def main() -> None:
         "--save-dir",
         save_dir,
     ]
+    train_cmd.extend(build_step4_action_prompt_options())
     train_cmd.extend(training_options)
     train_cmd.extend(data_options)
     if os.environ.get("AVCS_STEP4_DOWNLOAD_HF_MODEL", "1").strip().lower() in {"1", "true", "yes", "on"}:
@@ -562,6 +575,7 @@ def main() -> None:
             "200",
             "--steps",
             "0",
+            *build_step4_action_prompt_options(),
             "--micro-batch-size",
             "1",
             "--export-overlays-dir",

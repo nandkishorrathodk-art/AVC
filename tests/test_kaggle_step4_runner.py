@@ -129,6 +129,10 @@ def test_step4_training_options_reject_frozen_lora_and_zero_backbone_lr():
         })
 
 
+def test_step4_hides_action_payload_suffix_for_training_and_heldout_eval():
+    assert _load_runner().build_step4_action_prompt_options() == ["--no-action-suffix"]
+
+
 def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():
     runner = _load_runner()
     config, options = runner.build_step4_data_options({})
@@ -225,12 +229,16 @@ def test_step4_materialize_validation_demo_dirs_from_multi_episode_corpus(tmp_pa
 
 
 def test_trainer_routes_lerobot_dir_with_golden_in_name_to_lerobot_loader(tmp_path, monkeypatch):
+    import importlib.util
     import sys
 
-    repo_root = str(Path(__file__).resolve().parents[1])
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from kaggle import train_vla_gui_actor as trainer
+    trainer_path = Path(__file__).resolve().parents[1] / "kaggle" / "train_vla_gui_actor.py"
+    module_name = "avcs_test_step4_trainer"
+    spec = importlib.util.spec_from_file_location(module_name, trainer_path)
+    assert spec is not None and spec.loader is not None
+    trainer = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = trainer
+    spec.loader.exec_module(trainer)
 
     corpus = tmp_path / "golden_corpus_verified"
     (corpus / "data").mkdir(parents=True)

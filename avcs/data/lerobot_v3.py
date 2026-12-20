@@ -1585,8 +1585,11 @@ def load_lerobot_v3_shards(
         try:
             import cv2  # type: ignore[import-not-found]
 
+            root_resolved = root.resolve()
             for rel in {str(row.get("video_relpath") or "") for row in rows if row.get("video_relpath")}:
-                vid_path = root / rel
+                vid_path = (root_resolved / rel).resolve()
+                if not vid_path.is_relative_to(root_resolved):
+                    raise ValueError(f"Unsafe video_relpath escapes shard root {root_resolved}: {rel!r}")
                 if not vid_path.is_file():
                     continue
                 cap = cv2.VideoCapture(str(vid_path))

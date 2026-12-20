@@ -76,6 +76,36 @@ def test_grounding_replay_coverage_gate_fails_closed_on_missing_or_narrow_data()
     assert train_vla_module._validate_grounding_replay_coverage(diverse_grounding, 5, 2) == (5, 5)
 
 
+def test_image_overlap_report_detects_exact_and_near_duplicates_and_partial_coverage():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    def jpeg(with_dot: bool = False) -> bytes:
+        image = Image.new("RGB", (90, 80), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((10, 10, 70, 65), outline="black", width=3)
+        if with_dot:
+            draw.ellipse((40, 35, 43, 38), fill="black")
+        output = BytesIO()
+        image.save(output, format="JPEG", quality=90)
+        return output.getvalue()
+
+    original = jpeg()
+    near_duplicate = jpeg(with_dot=True)
+    report = train_vla_module.check_image_level_overlap(
+        [{"image_bytes": original}, {"image_bytes": b"unreadable"}],
+        [{"image_bytes": original}, {"image_bytes": near_duplicate}],
+    )
+    assert report["status"] == "PARTIAL"
+    assert report["scope"] == "internal_train_validation_only"
+    assert report["exact_sha256_overlap"] == 1
+    assert report["dhash_exact_overlap"] == 1
+    # Both the exact copy and the edited copy are within the configured
+    # diagnostic distance of the one train image.
+    assert report["dhash_near_overlap_val_unique"] == 2
+    assert report["train_unfingerprinted_samples"] == 1
+
+
 # --------------------------------------------------------------------------- #
 # 1. Auto-Torchrun Launcher Tests
 # --------------------------------------------------------------------------- #
@@ -207,7 +237,7 @@ def test_production_step3_launcher_fails_closed_and_checkpoint_marks_image_check
     launcher = (Path(repo_root) / "kaggle" / "run_step3_account2.py").read_text(encoding="utf-8")
     trainer = (Path(repo_root) / "kaggle" / "train_vla_gui_actor.py").read_text(encoding="utf-8")
     assert '"--fail-closed"' in launcher
-    assert '"heldout_image_fingerprint_check": "not_performed"' in trainer
+    assert '"heldout_image_fingerprint_check": overlap_report' in trainer
     assert '"ingested_source_counts": dict(full_dataset.source_counts)' in trainer
 
 

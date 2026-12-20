@@ -258,11 +258,15 @@ def run_evaluation(
     print(f"  {model_label}   ")
     print("=" * 80)
 
-    if preloaded_model is None and not is_ms_gui_actor and not Path(checkpoint_path).exists() and not allow_untrained:
-        raise FileNotFoundError(
-            f"Fail-closed eval gate: checkpoint not found at '{checkpoint_path}'. "
-            "Refusing to evaluate un-finetuned weights (pass --allow-untrained to override)."
-        )
+    explicit_ckpt = bool(checkpoint_path and str(checkpoint_path).strip())
+    if preloaded_model is None and not allow_untrained:
+        if (not is_ms_gui_actor and not Path(checkpoint_path).exists()) or (
+            is_ms_gui_actor and explicit_ckpt and not Path(checkpoint_path).exists()
+        ):
+            raise FileNotFoundError(
+                f"Fail-closed eval gate: checkpoint not found at '{checkpoint_path}'. "
+                "Refusing to evaluate un-finetuned weights (pass --allow-untrained to override or --checkpoint '' for pretrained baseline)."
+            )
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print(f"Evaluation Device: {device}")
@@ -654,10 +658,15 @@ def run_evaluation(
                         "Checkpoint topology mismatch; unexpected tensors: "
                         f"{checkpoint_load['unexpected'][:12]}"
                     )
-                if checkpoint_load.get("head_missing"):
+                optional_head_prefixes = ("subpixel_offset_head.",)
+                required_head_missing = [
+                    k for k in (checkpoint_load.get("head_missing") or [])
+                    if not str(k).startswith(optional_head_prefixes)
+                ]
+                if required_head_missing:
                     raise RuntimeError(
                         "Checkpoint topology mismatch; trainable head tensors were not restored: "
-                        f"{checkpoint_load['head_missing'][:12]}"
+                        f"{required_head_missing[:12]}"
                     )
                 if not checkpoint_load.get("loaded_tensors"):
                     raise RuntimeError("Checkpoint loader restored zero tensors")
