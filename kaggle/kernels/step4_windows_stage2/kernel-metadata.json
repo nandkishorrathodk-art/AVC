@@ -1,0 +1,18 @@
+{
+  "id": "nandkishorrathod/avcs-step4-windows-stage2-train",
+  "title": "AVCS Step 4 Windows Stage 2 Real Corpus v9",
+  "code_file": "run_kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "nandkishorrathod/avcs-win11-100-verified"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}

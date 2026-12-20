@@ -154,6 +154,16 @@ def test_step4_private_git_auth_fails_closed_without_token(monkeypatch):
     assert env["GIT_TERMINAL_PROMPT"] == "0"
 
 
+def test_kaggle_step4_kernel_uses_verified_corpus_and_disables_teacher_fallback():
+    root = Path(__file__).resolve().parents[1] / "kaggle" / "kernels" / "step4_windows_stage2"
+    metadata = json.loads((root / "kernel-metadata.json").read_text(encoding="utf-8"))
+    launcher = (root / "run_kernel.py").read_text(encoding="utf-8")
+    assert metadata["dataset_sources"] == ["nandkishorrathod/avcs-win11-100-verified"]
+    assert '"AVCS_STEP4_USE_TEACHER_FACTORY": "0"' in launcher
+    assert '"AVCS_STEP4_ALLOW_TEACHER_FALLBACK": "0"' in launcher
+    assert "GITHUB_TOKEN" in launcher
+
+
 def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out():
     runner = _load_runner()
     config, options = runner.build_step4_data_options({})
