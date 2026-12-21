@@ -1,5 +1,40 @@
 # Step 4 Windows Stage 2 run audit
 
+## Latest completed Stage 2 run: Kaggle v14
+
+The supplied v14 log uses private source revision
+`3f6e412feacc5aa056ecc164b81f050ee67f9615`; Kaggle reports the kernel as
+`COMPLETE`. Training ran on `2x Tesla T4`, with LoRA on 8 decoder blocks,
+pointer training enabled, 3 epochs, and token pruning off. It ingested `3,300`
+training and `364` held-out mixed samples. Each epoch completed `828/828`
+steps with zero NaN skips. The best checkpoint was from Epoch 3; SHA-256
+`44d569ee3f00b2d32a4b174e58d561e738943e4a6c6af35479e74f7f3d024392`.
+
+The chronological Windows guard evaluated all `244` steps in `16` held-out
+episodes and reported `37.30%` action accuracy, `23.83%` macro recall, and
+`0/6` right-click, `0/9` double-click, `0/11` drag-start, `0/11` scroll, and
+`0/5` stop correct. The separate inference-only Gate 3 checker sampled `200`
+class-balanced steps and reported `11.00%` action accuracy, `11.22%` macro
+recall, and `0%` sharp/subpixel bbox. Because the checkpoint enables rolling
+memory, this sparse subset omits intervening frames and is not comparable to
+the chronological guard. The Step 4 runner now requests every held-out step in
+episode order for the next Gate 3 evaluation.
+
+Showdown-Clicks-Dev evaluated `100/100` rows: subpixel argmax was `68/100`
+strict and `73/100 @15px`; the score is marked development-only and
+non-confirmatory. Model-call P50 was `1,703.59 ms`, P90 `1,744.87 ms`; P95 and
+matched speed comparison were not reported. The run also logged internal
+train/validation fingerprint diagnostics of `0` exact SHA matches, `19` exact
+dHash matches, and `63` near dHash validation matches at Hamming distance 4 or
+less. The dHash counts are diagnostic and do not by themselves establish
+benchmark leakage.
+
+The run completed and produced `/kaggle/working/avcs_step4_windows_stage2_results.zip`.
+The downloaded best checkpoint is `153,501,376` bytes and its SHA-256 matches
+the value recorded by the run. Archive CRC verification is still pending while
+the Kaggle output download completes. This run does not pass the Windows
+multi-step or `<350 ms` gates.
+
 ## Retrieved completed real-Windows run artifact (2026-12-20)
 
 Downloaded `runs/kaggle_win11_95_output/avcs_step4_windows_stage2_results.zip`;
@@ -35,8 +70,11 @@ weights loaded. It then failed before optimizer step 1 because the trainer's
 checkpoint `save_dir` still resolved under the read-only source mount. No
 checkpoint or evaluation result was produced. The runner now redirects all
 mutable output paths (checkpoints, eval JSON, overlays, optional teacher data,
-and ZIP contents) to `/kaggle/working/avcs_step4_output`; focused tests passed
-17/17. The corrected source bundle and retry are pending.
+and ZIP contents) to `/kaggle/working/avcs_step4_output`. Focused checks pass:
+`tests/test_phase3_overfit_check.py` 9/9 and
+`tests/test_kaggle_step4_runner.py` 17/17. The local all-sequential-step
+evaluation fix has not yet been run on Kaggle; the corrected source bundle and
+retry are pending.
 
 ## Latest real-corpus and launcher verification
 

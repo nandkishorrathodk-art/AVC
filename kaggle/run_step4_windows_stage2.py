@@ -10,7 +10,8 @@
    episodes (`--enable-rolling-kv`, `--enable-scroll`, `--enable-flow-drag`,
    `--enable-key-payload`) with ShowUI token pruning OFF so pointer & Windows
    bbox recovery isolate cleanly.
-4. Evaluates sequential native-aspect `overfit_check` (`--steps 0`) and 100-sample
+4. Evaluates every sequential native-aspect Windows validation step with
+   `overfit_check` (`--all-samples --steps 0`) and runs a 100-sample
    `showdown-clicks-dev` parity check (`1,003,520` px), then packages
    `/kaggle/working/avcs_step4_windows_stage2_results.zip`.
 """
@@ -635,6 +636,8 @@ def main() -> None:
     os.makedirs(ov_dir, exist_ok=True)
     os.makedirs(results_dir, exist_ok=True)
     win_out = output_paths["windows_result"]
+    # Rolling-memory inference must see every frame in order. A balanced 200-row
+    # subset drops intervening frames and changes the state being evaluated.
     rc_win = run_live(
         [
             sys.executable,
@@ -647,8 +650,7 @@ def main() -> None:
             best_ckpt,
             "--dataset-paths",
             *val_demo_dirs,
-            "--max-samples",
-            "200",
+            "--all-samples",
             "--steps",
             "0",
             *build_step4_action_prompt_options(),

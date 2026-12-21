@@ -29,10 +29,10 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
    - Full-duplex streaming transport: `<= 30 ms`
    - Unified model forward step: `<= 210-250 ms` (`FP8` + `flash-attn` + stateful KV cache)
    - Instant human takeover: interrupt mid-action via voice, mouse movement, or abort shortcut.
-3. **Pixel-Only & Sovereign Edge (Where We Differentiate):**
+3. **Pixel-Only & AVCS-Controlled Cloud Serving (Where We Differentiate):**
    - Visual-only desktop observation (zero DOM, zero accessibility tree, zero external OCR hooks).
-   - **Windows 11 primary native support** (where cloud macOS agents do not operate natively).
-   - **Private-VPC / On-Prem GPU deployment** with deterministic `CapabilityKernel` action authorization (`0` external cloud LLM exfiltration).
+   - **Windows 11 client** captures and streams live RGB frames to the AVCS-hosted model, then applies authorized actions locally.
+   - **AVCS-controlled cloud GPU deployment** with deterministic `CapabilityKernel` action authorization. No third-party hosted model API; model inference is performed by AVCS's own deployed model.
 
 ---
 
@@ -61,20 +61,22 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
   `57.76%`, subpixel bbox `61.21%`; Gate 3 failed. It is not launch-ready;
   full-557 Showdown,
   ScreenSpot-Pro recovery, and live OSWorld evaluation are not passed.
-- **Current retry:** Kaggle kernel
-  `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v10 failed
-  before training because the source bundle lacked `DATA_PROVENANCE.yaml`.
-  v11 failed before the first optimizer step. Rank 1 timed out waiting for a
-  cache sentinel under the read-only source mount after rank 0 attempted cache
-  creation there. v13 verified the cache fix, completed image fingerprints,
-  and loaded the model, then failed before optimizer step 1 because
-  `save_dir` still pointed under read-only `/kaggle/input/.../runs`. A local
-  runner fix directs checkpoints, evaluation JSON, overlays, teacher data, and
-  ZIP inputs to `/kaggle/working/avcs_step4_output`; it is being tested before
-  packaging the next retry.
+- **Latest Stage 2 run:** Kaggle kernel
+  `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v14 completed
+  on source revision `3f6e412`. The 3-epoch run trained on `3,300` samples and
+  validated on `364`; the Epoch 3 Windows guard scored `37.30%` action accuracy
+  and `23.83%` macro recall over all `244` held-out Windows steps. The
+  inference-only Gate 3 checker reported `11.00%` action accuracy and `0%`
+  bbox on a class-balanced 200-step subset; this subset drops intervening frames
+  despite rolling memory being enabled, so it is not directly comparable to the
+  chronological guard. A local fix makes the next Gate 3 run evaluate every
+  sequential step. Showdown Dev scored `68/100` strict and `73/100 @15px`, at
+  `1,703.59 ms` P50; the result is non-confirmatory. Checkpoint SHA-256:
+  `44d569ee3f00b2d32a4b174e58d561e738943e4a6c6af35479e74f7f3d024392`.
 - **Gate 3:** `<350 ms` was measured for untouched base weights on RTX 4090;
   this does not establish latency for a fine-tuned Stage 2 checkpoint. The
-  fine-tuned v8 L4 P95 was `880.26 ms`; the v11 model latency is unknown.
+  v14 Showdown Dev model-call P50 was `1,703.59 ms`; P95 and full-loop latency
+  were not reported. Windows multi-step accuracy remains low.
 - **Gate 4 provenance:** the retrieved Epoch 6 checkpoint records zero
   synthetic samples, but its 1,600 HF grounding samples are summarized as
   `unknown_local`, and held-out image fingerprint checking was not performed.
@@ -109,7 +111,7 @@ The locked end-state architecture matches the tightly coupled 3-leg real-time lo
 
 ## 4. Non-Negotiable Engineering Rules
 
-1. **No Fake Shortcuts (`No OCR / DOM / External Cloud API`):** Policy perception stays strictly pixel-only from live desktop frames.
+1. **No Fake Shortcuts (`No OCR / DOM / Third-Party Model API`):** Policy perception stays strictly pixel-only from live desktop frames. The model is served by AVCS on cloud GPU infrastructure; desktop frames stream to that AVCS endpoint.
 2. **Evidence Before Scaling:** The first 95 strict Golden episodes and a real-Windows checkpoint exist, but the checkpoint has not passed held-out multi-step accuracy. Continue evaluation and collect the remaining 405 strict episodes; pass the 500-episode Gate 2 before scaling toward `1,000-5,000+` episodes.
 3. **Fail-Closed Control (`CapabilityKernel`):** Unverified, low-confidence, or ungranted actions must always fail safe to `WAIT`/`STOP`.
 4. **Canonical Status Docs:** Keep measured metrics and active limitations tracked in [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md), [`docs/PHASE2_DATA_QUALITY.md`](docs/PHASE2_DATA_QUALITY.md), [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md), and [`docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md`](docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md).

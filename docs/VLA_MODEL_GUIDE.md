@@ -14,11 +14,13 @@ pretrained as a generative vision-language model. AVCS adds or fine-tunes a
 GUI-Actor patch pointer, parallel action heads, and optional stateful/control
 modules. This is not a model trained from scratch.
 
-The intended deployment is local inference over RGB desktop frames plus the
-user's task instruction. Once the base weights and AVCS checkpoint are installed
-locally, the active VLA path needs no cloud LLM or remote planner. A fresh setup
-still needs the model artifacts and software dependencies; “local inference”
-does not mean the weights are bundled in this Git repository.
+The intended deployment follows a live-stream cloud-agent pattern: a Windows
+client sends RGB desktop frames and the task instruction to an AVCS-controlled
+cloud GPU service, then applies authorized actions locally. The model is
+self-hosted by AVCS rather than called through a third-party hosted-model API.
+The repository still contains local inference code; it is not the target
+deployment, and end-to-end cloud streaming still needs verification. Model
+artifacts and software dependencies are not bundled in this Git repository.
 
 ## One control step
 

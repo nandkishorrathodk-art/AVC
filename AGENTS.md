@@ -4,10 +4,13 @@ Repository knowledge for agents working on AVCS and its Forge prototype.
 
 ## What this repo is
 
-A small agentic LLM framework and local-inference, single-policy Pure-RGB VLA
-desktop agent (`GUI-Actor-3B-Qwen2.5-VL` + AVCS action heads) with no cloud LLM
-dependency in the active VLA inference path. Offline deployment requires the
-model weights and a trained checkpoint to be installed locally.
+A small agentic LLM framework and single-policy Pure-RGB VLA desktop agent
+(`GUI-Actor-3B-Qwen2.5-VL` + AVCS action heads). The deployment target follows a
+live-stream cloud-agent pattern: a Windows client sends RGB frames to an
+AVCS-controlled cloud GPU service and executes authorized actions locally. It
+does not depend on a third-party hosted-model API. Local inference code also
+exists but is not the target deployment. The cloud service requires model
+weights and a trained checkpoint, which are not bundled here.
 
 This repository also contains legacy prototypes (`forge/`, `avcs/system1/`,
 voice/planner code, and older cortex/grounder paths). Their historical
@@ -20,12 +23,13 @@ and checkpoint status are summarized in `README.md` and `docs/VLA_MODEL_GUIDE.md
 
 - **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero
   Set-of-Marks hacks, and zero Win32 window-title scraping in inference/control.
-- **Single local action policy (`<350ms` target, currently unmet):** The normal
+- **Single action policy served on AVCS cloud GPU (`<350ms` target, currently
+  unmet):** The normal
   action/pointer path uses one Qwen forward call plus the GUI-Actor pointer and
   `ParallelActionHeads`; it does not produce chain-of-thought, general dialogue,
   or an open-ended task plan. Conditional drag integration and literal-only
   `type_text` decoding are separate paths. The active VLA does not fall back to
-  external cloud LLMs. See `docs/VLA_MODEL_GUIDE.md` and
+  third-party hosted model APIs. See `docs/VLA_MODEL_GUIDE.md` and
   `docs/VLA_LATENCY_GATE.md` for measured behavior and limitations.
 - **Fail-Closed Capability Kernel:** No mouse/keyboard action can execute
   without an explicit capability grant, a finite
@@ -53,9 +57,10 @@ python3 -m avcs_sdk.run_live_agent --goal "save the file" --dry-run             
 ```
 
 The environment/platform key resolution and `RuleBrain` fallback described by
-legacy voice/planner code apply only to those prototypes. The active Pure-RGB
-VLA does not read API keys, call a cloud model, or fall back to `RuleBrain`;
-without a trained local checkpoint it fails closed to `WAIT`.
+legacy voice/planner code apply only to those prototypes. The target Pure-RGB
+VLA uses an AVCS-controlled cloud GPU endpoint and does not call a third-party
+model API or fall back to `RuleBrain`. Existing local runtime behavior and its
+fail-closed `WAIT` path are implementation details, not the target deployment.
 
 `runs/weights/` contains some tracked model/checkpoint artifacts; most generated
 run outputs are ignored. Check `git status` before handling artifacts.
@@ -376,9 +381,8 @@ oversight. Traps, both learned the hard way:
 ## AVCS System 1 (`avcs/`) — audit facts
 
 `avcs/` contains legacy perception and runtime prototypes separate from the
-active MSGUI VLA. For the legacy `StreamingVisualCortexV2` audit, read
-[`docs/AVC_MODEL_REALITY.md`](docs/AVC_MODEL_REALITY.md); for the active VLA,
-read [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
+active MSGUI VLA. The legacy facts below apply only to those prototypes; for
+the active VLA, read [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
 
 - The packaged `runs/weights/candidates/avcs_streaming_cortex_v1.pt`
   (501,612 params) is **untrained clean random initialization**, reproducible

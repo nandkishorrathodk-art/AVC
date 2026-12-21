@@ -2,18 +2,18 @@
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#installation--quickstart)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE.md)
-[![Architecture: Pure-RGB Local VLA](https://img.shields.io/badge/architecture-Pure--RGB%20Local%20VLA-orange.svg)](#locked-architecture-invariants)
+[![Architecture: Pure-RGB Cloud VLA](https://img.shields.io/badge/architecture-Pure--RGB%20Cloud%20VLA-orange.svg)](#locked-architecture-invariants)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Core tests](https://github.com/nandkishorrathodk-art/AVC/actions/workflows/ci.yml/badge.svg)](https://github.com/nandkishorrathodk-art/AVC/actions/workflows/ci.yml)
 
-**A local, pure-RGB desktop agent that observes a screen, predicts GUI actions, and executes only within explicit capability grants.**
+**A pure-RGB desktop agent targeted for live AVCS cloud-GPU inference, with a Windows client that captures the screen and executes only explicitly authorized actions.**
 
-AVC's active `avcs-sdk` implementation combines a Microsoft `GUI-Actor-3B-Qwen2.5-VL` backbone with local pointer/action heads and a fail-closed capability kernel. It is designed for on-device desktop control, not cloud-planner-driven automation.
+AVC combines Microsoft's `GUI-Actor-3B-Qwen2.5-VL` backbone with AVCS pointer/action heads and a fail-closed capability kernel. The target interaction is a live desktop stream to an AVCS-controlled cloud GPU model, with actions returned to the Windows client. It is not a third-party model API. The repository still contains local inference code; end-to-end migration to cloud streaming remains in progress.
 
 - **Current status:** beta research prototype; production latency and OS task gates are not yet passed.
 - **Safety model:** mouse and keyboard actuation is denied unless explicitly granted.
 - **Data model:** commercial-safe dataset provenance is enforced; restricted datasets are blocked.
-- **Local first:** inference does not call a cloud LLM or planner. Backbones and checkpoints must be staged locally.
+- **AVCS cloud model:** inference is intended to run on AVCS-controlled cloud GPU infrastructure. The client streams RGB frames; no third-party hosted model API is part of the target path.
 
 > [!TIP]
 > Start with [`CONTRIBUTING.md`](CONTRIBUTING.md), run the core smoke tests, then review [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) and the verified benchmark gates below.
@@ -38,13 +38,14 @@ The live agent has to be run with `--dry-run` by default. Physical `--live` actu
 |---|---|
 | Pure-RGB observation and 10-action protocol | Implemented |
 | Fail-closed capability kernel | Implemented |
-| Offline local VLA runtime | Implemented |
+| Existing local VLA runtime | Present; not the deployment target |
+| AVCS cloud GPU serving | Implemented path; end-to-end streaming verification remains open |
 | Commercial-safe dataset provenance | Implemented |
 | OSWorld live evaluation | Adapter implemented; live gate open |
 | Production `<350 ms` 3B serving | Local Intel iGPU not met (`13.3 s`); **Cloud/Private RTX 4090 `<350 ms P95` achieved** (`337.55 ms P95` / `342.15 ms` WS P95 @ `1,003,520` px, eager `BF16`) |
 
 > [!IMPORTANT]
-> **Architecture decision ([`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md)):** The active GUI-control path is one local, instruction-conditioned policy; it does not use a System 1 / System 2 split or a cloud planner. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
+> **Architecture decision ([`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md)):** The target GUI-control path is one instruction-conditioned VLA served on an AVCS-controlled cloud GPU, with a local Windows capture/actuation client. It follows a live-stream interaction pattern and does not use a System 1 / System 2 split or third-party model APIs. It consumes RGB frames and the user's task instruction, with no DOM, accessibility-tree, OCR, or Set-of-Marks input. Existing local inference code is not the deployment target. Other and legacy systems still exist in this repository and their metrics do not describe this VLA.
 
 ### What the model actually does
 
@@ -61,7 +62,7 @@ The base model config has a nominal 128,000-position limit. That is not 128,000 
 Defined in [`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md), [`AGENTS.md`](AGENTS.md), and [`configs/model_pure_rgb_vla.yaml`](configs/model_pure_rgb_vla.yaml):
 
 1. **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero Set-of-Marks (SoM) overlays, and zero Win32 window-title scraping during inference and control (`observation_type: screenshot`, `require_a11y_tree: false`, `use_dom: false`, `use_ocr: false`).
-2. **Single local action policy (350 ms target, not met):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) normally makes one Qwen forward call per observation, then uses the GUI-Actor patch-attention pointer and [`ParallelActionHeads`](avcs/models/vla_cortex.py) to predict among the 10 actions in `ACTION_VOCAB_10`. It bypasses autoregressive generation on this normal path. If flow drag is enabled, its expert runs five integration steps on every forward call to produce a 16-waypoint candidate, which the runtime uses only for predicted drag actions. Optional `type_text` generation is a separate constrained path. Its at-most-16-step `RollingKVMemory` is pooled summary memory, not transformer `past_key_values` reuse; Qwen runs with `use_cache=False` on each frame.
+2. **Cloud-served single action policy (350 ms end-to-end target, not met):** [`MSGUIActorSinglePassVLA`](avcs/models/gui_actor_singlepass.py) normally makes one Qwen forward call per observation, then uses the GUI-Actor patch-attention pointer and [`ParallelActionHeads`](avcs/models/vla_cortex.py) to predict among the 10 actions in `ACTION_VOCAB_10`. It bypasses autoregressive generation on this normal path. If flow drag is enabled, its expert runs five integration steps on every forward call to produce a 16-waypoint candidate, which the runtime uses only for predicted drag actions. Optional `type_text` generation is a separate constrained path. Its at-most-16-step `RollingKVMemory` is pooled summary memory, not transformer `past_key_values` reuse; Qwen runs with `use_cache=False` on each frame. The local inference path remains in the repository, but is not the deployment target.
 3. **Fail-Closed `CapabilityKernel`:** [`CapabilityKernel`](avcs/control/capability.py) blocks every mouse or keyboard actuation by default. Execution requires an explicit capability grant (`AVCSController(granted_ops=..., allowed_queries=...)`), a non-degenerate visual frame, a valid candidate coordinate, and a finite `peak_probability >= 0.75` under the configured threshold — otherwise the action is refused or the policy waits/stops.
 
 ---
@@ -125,7 +126,7 @@ supersedes the earlier Epoch 5 summary in the Gate 2 table; the table's Epoch 5
 figures are historical, not the latest retrieved checkpoint.
 
 > [!NOTE]
-> **Legacy Perception & Planner Modules:** Earlier `StreamingVisualCortexV2` (`501,612` params), `HumanEye`, `goal_grounder_best.pt`, and `forge/` modules are documented separately in [`docs/AVC_MODEL_REALITY.md`](docs/AVC_MODEL_REALITY.md) and [`AGENTS.md`](AGENTS.md). For example, `goal_grounder_best.pt` achieves `94.94%` top-1 on its same-generator `test_held_out` split but drops to `0.00%` gated / `9.38%` ungated on out-of-distribution `cleanroom_system1_v1` frames. Legacy metrics do not transfer to the 3B VLA.
+> This repository retains legacy perception and planner prototypes alongside the active VLA. They are outside the cloud-served VLA path; do not use their metrics as evidence for the 3B desktop agent. See [`docs/VALIDATION_MODEL_ALIGNMENT.md`](docs/VALIDATION_MODEL_ALIGNMENT.md) for package boundaries.
 
 ---
 
@@ -163,10 +164,9 @@ AVC/
 │   └── train_objectness_standalone.py # Generated standalone objectness runner
 ├── configs/                 # Model, data, evaluation, pilot and release settings
 ├── docs/
-│   ├── architecture/        # Current architecture decision and legacy architecture record
+│   ├── architecture/        # Current cloud-streaming architecture decision
 │   ├── roadmaps/            # Tracked VLA roadmap and design research
 │   ├── planning/            # Local-only drafts (gitignored)
-│   ├── CV_PROJECT_LAYOUT.md # Framework-neutral research-to-deployment layout guide
 │   └── ...                  # Model guide, gate evidence and deployment notes
 └── scripts/
     ├── avc/                 # Locked AVC distribution builder
@@ -196,8 +196,7 @@ Kaggle Stage 3 ingestion path; `configs/DATA_PROVENANCE.yaml` is the separate
 dataset-policy manifest used by the in-repo provenance gate. They have
 different schemas and must not be copied over one another. Root-level files
 are limited to project metadata, repository instructions, launch helpers, and
-manifests. See [`docs/CV_PROJECT_LAYOUT.md`](docs/CV_PROJECT_LAYOUT.md) for a
-production-oriented structure for a new computer-vision model project.
+manifests.
 
 ---
 
@@ -276,8 +275,6 @@ Installed console entry points from `pyproject.toml` also include `avcs-vla`, `a
 
 - [`AGENTS.md`](AGENTS.md) — Engineering rules, locked invariants, negative results, and verified measurements
 - [`docs/architecture/ARCHITECTURE_DECISIONS.md`](docs/architecture/ARCHITECTURE_DECISIONS.md) — Locked Pure-RGB Single-Brain VLA decision
-- [`docs/architecture/legacy/ARCHITECTURE.md`](docs/architecture/legacy/ARCHITECTURE.md) — Historical architecture record
-- [`docs/CV_PROJECT_LAYOUT.md`](docs/CV_PROJECT_LAYOUT.md) — Suggested framework-neutral CV research, training and deployment layout
 - [`docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md`](docs/roadmaps/ACE_PURE_RGB_VLA_ROADMAP.md) — Project roadmap, research notes, phase plan, and current status links
 - [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md) — What the active VLA does, its generative components, memory/context, training, and limits
 - [`docs/PHASE1_EVAL_STATUS.md`](docs/PHASE1_EVAL_STATUS.md) — Showdown-Clicks, ScreenSpot-Pro, and OSWorld status
@@ -285,7 +282,6 @@ Installed console entry points from `pyproject.toml` also include `avcs-vla`, `a
 - [`docs/VLA_LATENCY_GATE.md`](docs/VLA_LATENCY_GATE.md) — `<350 ms` OpenVINO / CUDA / TRT latency measurements
 - [`docs/STAGE2_WIRING.md`](docs/STAGE2_WIRING.md) — Visual sequence pruning and text-burst contracts
 - [`docs/STEP4_RUN_AUDIT.md`](docs/STEP4_RUN_AUDIT.md) — Step-4 checkpoint training and evaluation audit
-- [`docs/AVC_MODEL_REALITY.md`](docs/AVC_MODEL_REALITY.md) — Technical reality of legacy `StreamingVisualCortexV2`
 
 ---
 

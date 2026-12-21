@@ -140,6 +140,7 @@ def _extract_training_samples(
     preserve_aspect: bool = False,
     sequential_order: bool = False,
     require_episode_coverage: bool = False,
+    all_samples: bool = False,
     include_action_suffix: bool = True,
 ) -> List[Dict[str, Any]]:
     """Extracts stratified pure-RGB training samples across all present primitives."""
@@ -225,6 +226,23 @@ def _extract_training_samples(
         for s in ep:
             annotated_steps.append((s, prev_act))
             prev_act = int(s.action_kind) if 0 <= int(s.action_kind) < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
+
+    if all_samples:
+        ordered_steps = sorted(
+            (step for ep in episodes for step in ep),
+            key=lambda step: (str(step.episode_id), int(step.step_index)),
+        )
+        previous_by_episode: Dict[str, int] = {}
+        out: List[Dict[str, Any]] = []
+        for step in ordered_steps:
+            episode_id = str(step.episode_id)
+            previous_action = previous_by_episode.get(episode_id, len(ACTION_VOCAB_10))
+            out.append(_pack_step(step, previous_action))
+            action = int(step.action_kind)
+            previous_by_episode[episode_id] = (
+                action if 0 <= action < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
+            )
+        return out
 
     if not balance_classes:
         out: List[Dict[str, Any]] = []
@@ -431,6 +449,7 @@ def run_phase3_overfit_check(
     seed: Optional[int] = None,
     save_model_path: Optional[str] = None,
     include_action_suffix: bool = True,
+    all_samples: bool = False,
 ) -> Dict[str, Any]:
     """Runs Phase 3 Gate 3 mini-batch trajectory overfit on Golden LeRobot v3 episodes."""
     train_mod = _load_train_vla_module()
@@ -443,6 +462,8 @@ def run_phase3_overfit_check(
     episodes = coverage["episodes"]
     if not episodes:
         raise RuntimeError(f"Fail-closed Gate 3: No valid LeRobot v3 episodes found in {list(dataset_paths)}")
+    if all_samples and int(steps) != 0:
+        raise ValueError("all_samples is evaluation-only; use steps=0")
 
     use_preserve_aspect = (model_backend == "gui_actor_3b") if preserve_aspect is None else bool(preserve_aspect)
     if seed is not None:
@@ -515,6 +536,7 @@ def run_phase3_overfit_check(
         preserve_aspect=use_preserve_aspect,
         sequential_order=ckpt_rolling_kv,
         require_episode_coverage=bool(checkpoint_path and int(steps) == 0),
+        all_samples=all_samples,
         include_action_suffix=include_action_suffix,
     )
     if not samples:
@@ -1102,6 +1124,9 @@ def run_phase3_overfit_check(
             else ("checkpoint" if checkpoint_loaded else "dry_run_initialization")
         ),
         "class_balanced": bool(class_balanced),
+        "sampling_mode": "all_sequential_steps" if all_samples else (
+            "class_balanced" if class_balanced else "sequential_prefix"
+        ),
         "preserve_aspect": bool(use_preserve_aspect),
         "rolling_kv_enabled": bool(ckpt_rolling_kv),
         "flow_drag_enabled": bool(ckpt_flow_drag),
@@ -1214,6 +1239,10 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=80, help="Optimizer steps; zero runs inference-only and cannot pass Gate 3")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--max-samples", type=int, default=32)
+    parser.add_argument(
+        "--all-samples", action="store_true",
+        help="Evaluate every action step in chronological episode order (inference-only; preserves rolling context)",
+    )
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--no-class-balanced", action="store_true", help="Disable stratified/class-weighted action loss")
     parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes to avoid label leakage during eval")
@@ -1242,6 +1271,7 @@ def main() -> None:
         seed=args.seed,
         save_model_path=args.save_model,
         include_action_suffix=not args.no_action_suffix,
+        all_samples=args.all_samples,
     )
     status = "PASS" if res["gate3_passed"] else "FAIL"
     loss_str = (

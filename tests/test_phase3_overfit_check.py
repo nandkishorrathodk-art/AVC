@@ -56,6 +56,51 @@ def test_checkpoint_evaluation_sampling_covers_every_validation_episode():
         _extract_training_samples(episodes, max_samples=1, require_episode_coverage=True)
 
 
+def test_all_sample_evaluation_preserves_every_step_in_episode_order():
+    t0 = 95_000_000
+    episodes = []
+    for episode_index, (episode_id, actions) in enumerate((
+        ("val_b", (8, 3, 0)),
+        ("val_a", (7, 9)),
+    )):
+        episode = []
+        for step, action in enumerate(actions):
+            frame_ns = t0 + episode_index * 100_000_000 + step * 10_000_000
+            episode.append(LeRobotV3TrajectoryEpisode(
+                episode_id=episode_id,
+                step_index=step,
+                video_frame_index=step,
+                frame_present_ns=frame_ns,
+                action_event_ns=frame_ns + 2_000_000,
+                screen_width=640,
+                screen_height=400,
+                dpi_scale=1.0,
+                task_instruction=f"step {step}",
+                action_kind=action,
+                target_xy=(0.5, 0.5),
+                pixel_diff_ratio=0.05,
+                image_bytes=_make_distinct_ui_jpeg(
+                    640, 400, 0.5, 0.5, (60 + step * 30, 120, 240)
+                ),
+            ))
+        episodes.append(list(reversed(episode)))
+
+    samples = _extract_training_samples(
+        episodes,
+        max_samples=1,
+        balance_classes=True,
+        sequential_order=True,
+        require_episode_coverage=True,
+        all_samples=True,
+    )
+
+    assert [(sample["episode_id"], sample["step_index"]) for sample in samples] == [
+        ("val_a", 0), ("val_a", 1), ("val_b", 0), ("val_b", 1), ("val_b", 2),
+    ]
+    assert [sample["action_idx"] for sample in samples] == [7, 9, 8, 3, 0]
+    assert [sample["prev_action_idx"] for sample in samples] == [10, 7, 10, 8, 3]
+
+
 def test_dry_run_checkpoint_restore_tracks_episode_provenance_and_rejects_real_checkpoints(tmp_path):
     import torch
     from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
