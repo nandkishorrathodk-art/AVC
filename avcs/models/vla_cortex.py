@@ -24,6 +24,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from avcs.protocol.motor_context import ACTION_VOCAB_10
+
 # --------------------------------------------------------------------------- #
 # Backward Compatibility Re-Exports
 # --------------------------------------------------------------------------- #
@@ -488,19 +490,6 @@ class VLACortexModel(nn.Module):
 # Phase 3: Pure-RGB Sub-350ms VLA Architecture Components
 # --------------------------------------------------------------------------- #
 
-ACTION_VOCAB_10: Tuple[str, ...] = (
-    "left_click",
-    "right_click",
-    "double_click",
-    "mouse_move",
-    "drag_start",
-    "scroll",
-    "hotkey",
-    "type_text",
-    "wait",
-    "stop",
-)
-
 MODIFIER_KEYS: Tuple[str, ...] = (
     "shift",
     "ctrl",
@@ -544,6 +533,10 @@ class ShowUITokenPruner(nn.Module):
         enabled: bool = False,
         trained: bool = False,
         train_enabled: bool = False,
+        window_size: int = 1,
+        inter_frame_diff_weight: float = 0.0,
+        neighbor_compensation: bool = False,
+        compensation_weight: float = 0.25,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -554,6 +547,10 @@ class ShowUITokenPruner(nn.Module):
         self.enabled = bool(enabled)
         self.trained = bool(trained)
         self.train_enabled = bool(train_enabled)
+        self.window_size = max(1, int(window_size))
+        self.inter_frame_diff_weight = float(inter_frame_diff_weight)
+        self.neighbor_compensation = bool(neighbor_compensation)
+        self.compensation_weight = max(0.0, min(1.0, float(compensation_weight)))
 
         self.score_net = nn.Sequential(
             nn.Linear(in_dim, in_dim // 2),
@@ -569,6 +566,7 @@ class ShowUITokenPruner(nn.Module):
         preserve_boxes: Optional[Union[torch.Tensor, Sequence[Any]]] = None,
         grid_hw: Optional[Tuple[int, int]] = None,
         position_ids: Optional[torch.Tensor] = None,
+        prev_features: Optional[torch.Tensor] = None,
     ) -> PrunedTokens:
         """Prunes flat background patches down to target token budget."""
         device = features.device
@@ -665,7 +663,40 @@ class ShowUITokenPruner(nn.Module):
         norm_edge = edge_mag / (edge_mag.amax(dim=1, keepdim=True).clamp_min(1e-5))
         norm_var = channel_std / (channel_std.amax(dim=1, keepdim=True).clamp_min(1e-5))
         raw_score = learned_score + self.edge_weight * norm_edge + self.variance_weight * norm_var
+
+        # GUI-Drop style inter-frame transition bonus: boost patches that changed since t-1
+        if prev_features is not None and self.inter_frame_diff_weight > 0.0:
+            if prev_features.dim() == 4:
+                prev_tokens = prev_features.permute(0, 2, 3, 1).reshape(b, -1, prev_features.shape[1])
+            elif prev_features.dim() == 3:
+                prev_tokens = prev_features
+            else:
+                raise ValueError(f"prev_features must be 3D or 4D, got shape {prev_features.shape}")
+            if prev_tokens.shape != tokens.shape:
+                raise ValueError(
+                    f"prev_features flattened shape {tuple(prev_tokens.shape)} must match "
+                    f"features flattened shape {tuple(tokens.shape)}"
+                )
+            diff_mag = (tokens - prev_tokens.to(device=device, dtype=tokens.dtype)).abs().mean(dim=-1)
+            norm_diff = diff_mag / (diff_mag.amax(dim=1, keepdim=True).clamp_min(1e-5))
+            raw_score = raw_score + self.inter_frame_diff_weight * norm_diff
+
         score = raw_score.clone()
+
+        # STP-GUI style non-overlapping WxW window scoring: preserve contiguous UI neighborhoods
+        if self.window_size > 1 and h * w == n:
+            ws = self.window_size
+            grid_s = score.view(b, h, w)
+            win_s = torch.empty_like(grid_s)
+            for r0 in range(0, h, ws):
+                r1 = min(h, r0 + ws)
+                for c0 in range(0, w, ws):
+                    c1 = min(w, c0 + ws)
+                    patch = grid_s[:, r0:r1, c0:c1].reshape(b, -1)
+                    agg = 0.5 * patch.mean(dim=1, keepdim=True) + 0.5 * patch.amax(dim=1, keepdim=True)
+                    win_s[:, r0:r1, c0:c1] = agg.unsqueeze(-1)
+            # Keep tiny per-token tie-breaker so partial boundary budgets pick highest-salience patches
+            score = win_s.reshape(b, n) + 1e-3 * raw_score
 
         # Cursor token preservation
         if cursor_xy is not None:
@@ -740,6 +771,35 @@ class ShowUITokenPruner(nn.Module):
         keep_mask_f = torch.zeros((b, n), dtype=torch.float32, device=device)
         keep_mask_f.scatter_(1, topk_indices, 1.0)
         keep_mask = keep_mask_f.bool()
+
+        # GUI-Drop style nearest-neighbor compensation: absorb dropped background context
+        # into adjacent kept tokens without adding extra sequence tokens.
+        if self.neighbor_compensation and k < n and self.compensation_weight > 0.0:
+            alpha = self.compensation_weight
+            comp_list: List[torch.Tensor] = []
+            for bi in range(b):
+                drop_mask_i = ~keep_mask[bi]
+                if not bool(drop_mask_i.any()):
+                    comp_list.append(kept_tokens[bi])
+                    continue
+                drop_coords_i = grid_coords[bi, drop_mask_i].float()
+                drop_feats_i = tokens[bi, drop_mask_i]
+                kept_coords_i = kept_coords[bi].float()
+                dists = torch.cdist(drop_coords_i, kept_coords_i)
+                nearest = dists.argmin(dim=1)
+                acc_feats = torch.zeros_like(kept_tokens[bi])
+                acc_counts = torch.zeros((k, 1), device=device, dtype=kept_tokens.dtype)
+                acc_feats.scatter_add_(0, nearest.unsqueeze(-1).expand(-1, c), drop_feats_i)
+                acc_counts.scatter_add_(0, nearest.unsqueeze(-1), torch.ones((drop_feats_i.shape[0], 1), device=device, dtype=kept_tokens.dtype))
+                has_drop = acc_counts > 0
+                neighbor_mean = acc_feats / acc_counts.clamp_min(1.0)
+                blended = torch.where(
+                    has_drop,
+                    (1.0 - alpha) * kept_tokens[bi] + alpha * neighbor_mean,
+                    kept_tokens[bi],
+                )
+                comp_list.append(blended)
+            kept_tokens = torch.stack(comp_list, dim=0)
 
         bg_sum = tokens.sum(dim=1, keepdim=True) - kept_tokens.sum(dim=1, keepdim=True)
         bg_denom = max(1.0, float(n - k))
@@ -1140,11 +1200,15 @@ class RollingKVMemory(nn.Module):
         feat_dim: int = 128,
         context_dim: int = 384,
         max_history_steps: int = 16,
+        recency_decay: float = 1.0,
     ) -> None:
         super().__init__()
         self.feat_dim = feat_dim
         self.context_dim = context_dim
         self.max_history_steps = max_history_steps
+        self.recency_decay = float(recency_decay)
+        if not 0.0 < self.recency_decay <= 1.0:
+            raise ValueError(f"recency_decay must be in (0, 1], got {recency_decay}")
         self.pool = nn.AdaptiveAvgPool1d(16)
         self.fuse_proj = nn.Sequential(
             nn.Linear(feat_dim + context_dim, context_dim),
@@ -1158,7 +1222,7 @@ class RollingKVMemory(nn.Module):
         context: torch.Tensor,
         state: RollingMemoryState,
     ) -> torch.Tensor:
-        """Append a pooled summary and fuse its history mean into current context."""
+        """Append a pooled summary and fuse its (optionally recency-weighted) history into current context."""
         b = context.shape[0]
         step_summary = active_tokens.float().mean(dim=1)
 
@@ -1176,8 +1240,16 @@ class RollingKVMemory(nn.Module):
         while len(state.step_summaries) > limit:
             state.step_summaries.pop(0)
 
-        history_mean = torch.stack(state.step_summaries, dim=1).mean(dim=1)
-        fused = self.fuse_proj(torch.cat([history_mean, context], dim=-1))
+        stacked = torch.stack(state.step_summaries, dim=1)  # (B, T, D)
+        if self.recency_decay >= 1.0 or stacked.shape[1] == 1:
+            history_vec = stacked.mean(dim=1)
+        else:
+            t_len = stacked.shape[1]
+            exps = torch.arange(t_len - 1, -1, -1, device=stacked.device, dtype=stacked.dtype)
+            w = torch.pow(stacked.new_tensor(self.recency_decay), exps)
+            w = w / w.sum().clamp_min(1e-8)
+            history_vec = (stacked * w.view(1, t_len, 1)).sum(dim=1)
+        fused = self.fuse_proj(torch.cat([history_vec, context], dim=-1))
         return context + 0.1 * fused
 
 
@@ -2486,6 +2558,7 @@ class UnifiedMultiTaskLoss(nn.Module):
         enable_flow_drag: bool = False,
         enable_scroll: bool = False,
         enable_key_payload: bool = False,
+        action_focal_gamma: float = 0.0,
     ) -> None:
         super().__init__()
         self.weight_action = weight_action
@@ -2501,6 +2574,7 @@ class UnifiedMultiTaskLoss(nn.Module):
         self.enable_flow_drag = enable_flow_drag
         self.enable_scroll = enable_scroll
         self.enable_key_payload = enable_key_payload
+        self.action_focal_gamma = max(0.0, float(action_focal_gamma))
 
     def forward(
         self,
@@ -2606,25 +2680,33 @@ class UnifiedMultiTaskLoss(nn.Module):
                     "subpixel_pos_frac": torch.ones((), device=dev, dtype=torch.float32),
                 }
 
-            # 1. Action type cross-entropy loss (optional class-balanced weights + sample mask)
+            # 1. Action type cross-entropy / optional focal loss (class weights + sample mask)
             ce_weight = (
                 action_class_weights.to(device=dev, dtype=torch.float32)
                 if action_class_weights is not None
                 else None
             )
-            if action_loss_mask is not None:
-                act_mask = action_loss_mask.to(device=dev, dtype=torch.float32).reshape(-1) > 0.0
-                if act_mask.any():
-                    per_item_ce = F.cross_entropy(
-                        pred_act_logits,
-                        actual_target_act,
-                        weight=ce_weight,
-                        reduction="none",
-                    )
-                    act_w = act_mask.to(dtype=torch.float32)
-                    loss_act = (per_item_ce * act_w).sum() / act_w.sum().clamp_min(1.0)
+            focal_gamma = float(getattr(self, "action_focal_gamma", 0.0))
+            if action_loss_mask is not None or focal_gamma > 0.0:
+                per_item_ce = F.cross_entropy(
+                    pred_act_logits,
+                    actual_target_act,
+                    weight=ce_weight,
+                    reduction="none",
+                )
+                if focal_gamma > 0.0:
+                    log_probs = F.log_softmax(pred_act_logits, dim=-1)
+                    pt = log_probs.gather(1, actual_target_act.reshape(-1, 1)).squeeze(1).exp().clamp(0.0, 1.0)
+                    per_item_ce = torch.pow((1.0 - pt).clamp_min(0.0), focal_gamma) * per_item_ce
+                if action_loss_mask is not None:
+                    act_mask = action_loss_mask.to(device=dev, dtype=torch.float32).reshape(-1) > 0.0
+                    if act_mask.any():
+                        act_w = act_mask.to(dtype=torch.float32)
+                        loss_act = (per_item_ce * act_w).sum() / act_w.sum().clamp_min(1.0)
+                    else:
+                        loss_act = 0.0 * torch.nan_to_num(pred_act_logits, nan=0.0, posinf=0.0, neginf=0.0).sum()
                 else:
-                    loss_act = 0.0 * torch.nan_to_num(pred_act_logits, nan=0.0, posinf=0.0, neginf=0.0).sum()
+                    loss_act = per_item_ce.mean()
             else:
                 loss_act = F.cross_entropy(pred_act_logits, actual_target_act, weight=ce_weight)
 
@@ -3001,6 +3083,169 @@ class UnifiedMultiTaskLoss(nn.Module):
 
 
 AVCSPhase4MultiTaskLoss = UnifiedMultiTaskLoss
+
+
+class VerifiableGUIRewardLoss(nn.Module):
+    """Rule-based verifiable reward loss (UI-R1 / DigiRL / GRPO style) for GUI action policies.
+
+    Computes bounded verifiable rewards from exact action matches and optional spatial
+    bbox hits without mutating `UnifiedMultiTaskLoss`. Sampling `group_size` discrete
+    actions per state gives zero-mean group-relative advantages that keep gradients
+    bounded (unlike raw 15x inverse CE weighting on noisy scarce classes).
+
+    An optional KL penalty (`kl_beta > 0`) regularizes `action_logits` toward
+    `ref_action_logits` so the policy cannot collapse onto a single action class.
+    """
+
+    def __init__(
+        self,
+        group_size: int = 4,
+        action_reward_weight: float = 1.0,
+        spatial_reward_weight: float = 1.0,
+        distance_shaping_weight: float = 0.25,
+        kl_beta: float = 0.05,
+        temperature: float = 1.0,
+        spatial_action_ids: Tuple[int, ...] = (0, 1, 2, 3, 4),
+        class_reward_scales: Optional[Sequence[float]] = None,
+    ) -> None:
+        super().__init__()
+        self.group_size = max(1, int(group_size))
+        self.action_reward_weight = float(action_reward_weight)
+        self.spatial_reward_weight = float(spatial_reward_weight)
+        self.distance_shaping_weight = float(distance_shaping_weight)
+        self.kl_beta = max(0.0, float(kl_beta))
+        self.temperature = max(1e-3, float(temperature))
+        self.spatial_action_ids = tuple(int(i) for i in spatial_action_ids)
+        if class_reward_scales is not None:
+            self.register_buffer(
+                "class_reward_scales",
+                torch.tensor([float(v) for v in class_reward_scales], dtype=torch.float32),
+                persistent=False,
+            )
+        else:
+            self.class_reward_scales: Optional[torch.Tensor] = None
+
+    def _compute_spatial_reward(
+        self,
+        pred_coords: Optional[torch.Tensor],
+        target_actions: torch.Tensor,
+        target_coords: Optional[torch.Tensor],
+        target_bboxes: Optional[torch.Tensor],
+        spatial_mask: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        b = target_actions.shape[0]
+        dev = target_actions.device
+        zeros = torch.zeros((b,), device=dev, dtype=torch.float32)
+        if pred_coords is None:
+            return zeros, zeros
+
+        is_sp = torch.zeros((b,), device=dev, dtype=torch.bool)
+        for aid in self.spatial_action_ids:
+            is_sp |= target_actions == aid
+        if spatial_mask is not None:
+            is_sp &= spatial_mask.to(device=dev).bool()
+        if not bool(is_sp.any()):
+            return zeros, zeros
+
+        px = pred_coords.float()[:, 0]
+        py = pred_coords.float()[:, 1]
+        r_bbox = torch.zeros((b,), device=dev, dtype=torch.float32)
+        if target_bboxes is not None and target_bboxes.shape == (b, 4):
+            bb = target_bboxes.to(device=dev, dtype=torch.float32)
+            inside = (px >= bb[:, 0]) & (px <= bb[:, 2]) & (py >= bb[:, 1]) & (py <= bb[:, 3])
+            r_bbox = inside.float()
+
+        r_dist = torch.zeros((b,), device=dev, dtype=torch.float32)
+        if target_coords is not None and target_coords.shape == (b, 2):
+            tc = target_coords.to(device=dev, dtype=torch.float32)
+            dist = torch.sqrt(((px - tc[:, 0]) ** 2 + (py - tc[:, 1]) ** 2).clamp_min(1e-12))
+            r_dist = (1.0 - dist.clamp(0.0, 1.0))
+
+        sp_f = is_sp.float()
+        return r_bbox * sp_f, r_dist * sp_f
+
+    def forward(
+        self,
+        action_logits: torch.Tensor,
+        target_actions: torch.Tensor,
+        *,
+        pred_coords: Optional[torch.Tensor] = None,
+        target_coords: Optional[torch.Tensor] = None,
+        target_bboxes: Optional[torch.Tensor] = None,
+        spatial_mask: Optional[torch.Tensor] = None,
+        ref_action_logits: Optional[torch.Tensor] = None,
+        action_loss_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Compute bounded group-relative verifiable reward loss + optional KL penalty."""
+        logits_f = action_logits.float() / self.temperature
+        b, c = logits_f.shape
+        dev = logits_f.device
+        targets = target_actions.to(device=dev, dtype=torch.long)
+
+        log_probs = F.log_softmax(logits_f, dim=-1)
+        probs = log_probs.exp().clamp_min(1e-8)
+
+        # Sample G candidate discrete actions per row (no grad through sampling)
+        with torch.no_grad():
+            sampled = torch.multinomial(probs, num_samples=self.group_size, replacement=True)  # (B, G)
+            act_match = (sampled == targets.unsqueeze(1)).float()  # (B, G)
+            if self.class_reward_scales is not None and self.class_reward_scales.numel() == c:
+                scales = self.class_reward_scales.to(device=dev, dtype=torch.float32)
+                row_scale = scales[targets.clamp(0, c - 1)].unsqueeze(1)
+            else:
+                row_scale = torch.ones((b, 1), device=dev, dtype=torch.float32)
+
+        r_bbox, r_dist = self._compute_spatial_reward(
+            pred_coords=pred_coords,
+            target_actions=targets,
+            target_coords=target_coords,
+            target_bboxes=target_bboxes,
+            spatial_mask=spatial_mask,
+        )
+        r_spatial = (
+            self.spatial_reward_weight * r_bbox + self.distance_shaping_weight * r_dist
+        )
+        # Joint reward: matching the action unlocks the spatial bonus on spatial steps.
+        rewards = self.action_reward_weight * act_match * row_scale + r_spatial.detach().unsqueeze(1) * (0.25 + 0.75 * act_match)
+
+        # Group-relative centering (bounded; falls back to batch mean when G == 1)
+        if self.group_size > 1:
+            mean_r = rewards.mean(dim=1, keepdim=True)
+            std_r = rewards.std(dim=1, keepdim=True, unbiased=False)
+            adv = torch.where(std_r > 1e-6, (rewards - mean_r) / std_r.clamp_min(1e-6), torch.zeros_like(rewards))
+        else:
+            adv = rewards - rewards.mean(dim=0, keepdim=True)
+        adv = adv.clamp(-2.0, 2.0).detach()
+
+        chosen_logp = torch.gather(log_probs, dim=1, index=sampled)  # (B, G)
+        pg_per_row = -(chosen_logp * adv).mean(dim=1)  # (B,)
+
+        kl_per_row = torch.zeros((b,), device=dev, dtype=torch.float32)
+        if ref_action_logits is not None and self.kl_beta > 0.0:
+            ref_log_probs = F.log_softmax(ref_action_logits.to(device=dev, dtype=torch.float32).detach() / self.temperature, dim=-1)
+            kl_per_row = (probs * (log_probs - ref_log_probs)).sum(dim=-1).clamp_min(0.0)
+
+        if action_loss_mask is not None:
+            mask_f = action_loss_mask.to(device=dev, dtype=torch.float32).reshape(b)
+            denom = mask_f.sum().clamp_min(1.0)
+            loss_pg = (pg_per_row * mask_f).sum() / denom
+            loss_kl = (kl_per_row * mask_f).sum() / denom
+            mean_reward = (rewards.mean(dim=1) * mask_f).sum() / denom
+        else:
+            loss_pg = pg_per_row.mean()
+            loss_kl = kl_per_row.mean()
+            mean_reward = rewards.mean()
+
+        loss = loss_pg + self.kl_beta * loss_kl
+        return {
+            "loss": loss,
+            "loss_pg": loss_pg,
+            "loss_kl": loss_kl,
+            "mean_reward": mean_reward,
+            "action_hit_rate": act_match.mean(),
+            "bbox_hit_rate": r_bbox.mean(),
+        }
+
 
 
 

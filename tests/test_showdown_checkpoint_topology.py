@@ -35,9 +35,25 @@ def test_checkpoint_model_kwargs_recreates_stage2_topology() -> None:
         "train_pointer_head": True,
         "enable_rolling_kv": True,
         "enable_flow_drag": True,
+        "enable_action_context_fusion": False,
+        "memory_recency_decay": 1.0,
         "enable_token_pruning": False,
         "train_token_pruner": False,
     }
+
+
+def test_checkpoint_model_kwargs_restores_action_context_and_recency() -> None:
+    kwargs = _MODULE._checkpoint_model_kwargs(
+        {
+            "model_backend": "gui_actor_3b",
+            "pointer_frozen": False,
+            "rolling_kv_enabled": True,
+            "action_context_fusion_enabled": True,
+            "memory_recency_decay": 0.6,
+        }
+    )
+    assert kwargs["enable_action_context_fusion"] is True
+    assert kwargs["memory_recency_decay"] == 0.6
 
 
 def test_checkpoint_model_kwargs_rejects_wrong_backend() -> None:

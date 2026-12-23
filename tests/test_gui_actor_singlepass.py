@@ -14,6 +14,44 @@ from avcs.models.gui_actor_singlepass import (
 from avcs.models.vla_cortex import ACTION_VOCAB_10, UnifiedMultiTaskLoss
 
 
+def test_processor_indices_keep_first_pointer_variable_grids_and_overflow(monkeypatch):
+    from types import SimpleNamespace
+    from avcs.models import gui_actor_singlepass as module
+
+    model = MSGUIActorSinglePassVLA(dry_run=True, query_dim=32, backbone_hidden_dim=32).eval()
+    model.dry_run = False  # exercise production token indexing with a tiny tower
+    model.subpixel_offset_weights_loaded = True
+    model.backbone.config = SimpleNamespace(image_token_id=1, pointer_pad_token_id=2)
+    ids = torch.tensor([[3, 1, 1, 2, 2, 4], [1, 1, 1, 1, 3, 4]])
+    embeds = torch.randn(2, 6, 32)
+    monkeypatch.setattr(module, "prepare_qwen25vl_inputs", lambda *a, **kw: {
+        "input_ids": ids, "image_grid_thw": torch.tensor([[1, 2, 4], [1, 4, 4]]),
+    })
+    model.backbone.get_rope_index = lambda *a, **kw: (None, None)
+
+    class Tower(torch.nn.Module):
+        def embed_tokens(self, tokens):
+            return embeds
+
+        def forward(self, **kw):
+            return SimpleNamespace(last_hidden_state=kw["inputs_embeds"] + 1)
+
+    model.backbone.model = Tower()
+    seen = []
+    model.backbone.multi_patch_pointer_head.register_forward_pre_hook(lambda _, args: seen.append(args))
+    images = [Image.new("RGB", (56, 56))] * 2
+    out = model(images, queries=["first", "second"])
+    assert not out["backbone_overflow"] and out["original_visual_token_count"] == 4
+    torch.testing.assert_close(seen[0][0], embeds[0, 1:3])
+    torch.testing.assert_close(seen[1][0], embeds[1, :4])
+    torch.testing.assert_close(seen[0][1], embeds[0, 3:4] + 1)
+    torch.testing.assert_close(seen[1][1], embeds[1, -1:] + 1)
+    torch.testing.assert_close(out["patch_stride"], torch.tensor([[0.5, 1.], [0.5, 0.5]]))
+    embeds[0, 3, 0] = float("nan")
+    invalid = model(images, queries=["first", "second"])
+    assert invalid["backbone_overflow"] and torch.isfinite(invalid["action_logits"]).all()
+
+
 def test_ms_region_point_from_attn_picks_brightest_connected_region():
     attn = torch.zeros((1, 4 * 5), dtype=torch.float32)
     # Two adjacent high patches in row 2, cols 3 and 4 (grid 5x4 -> idx = y*5 + x)
@@ -810,6 +848,37 @@ def test_step3_5a_freeze_pointer_and_per_class_balance_training(tmp_path):
     assert any(k.startswith("action_heads.") for k in blob["model_state_dict"])
 
 
+def test_serving_skips_unused_decoders_and_keeps_exact_pointer_and_drag(monkeypatch):
+    from unittest.mock import Mock
+    import avcs.models.gui_actor_singlepass as singlepass
+
+    model = singlepass.MSGUIActorSinglePassVLA(
+        dry_run=True, backbone_hidden_dim=32, query_dim=32, enable_flow_drag=True,
+    ).eval()
+    model.subpixel_offset_weights_loaded = True
+    image = Image.new("RGB", (128, 80), (20, 150, 210))
+    region = Mock(side_effect=AssertionError("learned offset must bypass the CPU region decoder"))
+    monkeypatch.setattr(singlepass, "ms_region_point_from_attn", region)
+    integration = Mock(wraps=model.drag_expert.generate_trajectory)
+    monkeypatch.setattr(model.drag_expert, "generate_trajectory", integration)
+    with torch.no_grad():
+        model.action_heads.action_head[-1].weight.zero_()
+        bias = model.action_heads.action_head[-1].bias
+        bias.zero_()
+        bias[0] = 1.0
+        diagnostic = model([image], queries=["click"])
+        model.conditional_drag_inference = True
+        click = model([image], queries=["click"])
+        assert "drag_trajectory" not in click
+        assert integration.call_count == 1
+        for key in ("subpixel_coords", "target_coords", "attn_probs", "action_logits"):
+            assert torch.equal(click[key], diagnostic[key])
+        bias[4] = 2.0
+        drag = model([image], queries=["click"])
+        assert torch.equal(drag["drag_trajectory"], diagnostic["drag_trajectory"])
+        assert integration.call_count == 2
+
+
 def test_stage2_temporal_rolling_kv_and_payload_heads_preserve_pointer():
     """Stage 2 RollingKVMemory + FlowMatchingDragExpert + scroll/key payloads train cleanly with atol=0 pointer lock."""
     import torch
@@ -1170,6 +1239,27 @@ def test_sequential_mixed_grounding_split_holds_out_windows_episodes():
     })
 
 
+def test_sequential_replay_cannot_displace_first_pass_windows_episodes():
+    from avcs.train.overfit_check import _load_train_vla_module
+
+    trainer = _load_train_vla_module()
+
+    rows = [
+        {"episode_id": f"win_{episode}", "step_index": step, "action_idx": action, "is_windows": True}
+        for episode in range(12) for step, action in enumerate((3, 1, 9))
+    ]
+    first = trainer._sample_sequential_windows(rows, len(rows), 42)
+    assert len(first) == len(rows)
+    assert trainer._windows_episode_ids(first) == trainer._windows_episode_ids(rows)
+    extra = trainer._sample_sequential_windows(rows, len(rows) + 1, 42)
+    assert len(extra) == len(rows) + 3
+    assert trainer._windows_episode_ids(extra) == trainer._windows_episode_ids(rows)
+    for i in range(0, len(extra), 3):
+        block = extra[i:i + 3]
+        assert len({row["episode_id"] for row in block}) == 1
+        assert [row["step_index"] for row in block] == [0, 1, 2]
+
+
 def test_episode_block_interleaver_rejects_split_windows_episode():
     import importlib.util
     import pytest
@@ -1525,4 +1615,242 @@ def test_temporal_residual_query_conditioning_and_subgoal_dropout(tmp_path) -> N
         assert val_ds[idx]["instruction"] == "Global task goal"
 
 
+def test_action_context_fusion_step0_parity_and_backbone_detach() -> None:
+    """Zero-init ActionContextFusionHead preserves step-0 parity and shields backbone from Action CE."""
+    import torch.nn.functional as F
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
 
+    torch.manual_seed(7)
+    img = torch.rand(1, 3, 280, 448)
+    cursor = torch.tensor([[0.2, 0.3]])
+
+    base = MSGUIActorSinglePassVLA(dry_run=True, query_dim=64, backbone_hidden_dim=128, enable_rolling_kv=True)
+    fused = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        query_dim=64,
+        backbone_hidden_dim=128,
+        enable_rolling_kv=True,
+        enable_action_context_fusion=True,
+        detach_action_from_backbone=True,
+        memory_recency_decay=0.6,
+    )
+    fused.load_state_dict(base.state_dict(), strict=False)
+    base.eval()
+    fused.eval()
+    with torch.no_grad():
+        o_base = base(img, queries=["click save"], cursor_pre_xy=cursor)
+        o_fused = fused(img, queries=["click save"], cursor_pre_xy=cursor)
+    assert torch.allclose(o_base["action_logits"], o_fused["action_logits"], atol=1e-6)
+
+    with torch.no_grad():
+        v = torch.randn(1, 128)
+        g_near = torch.tensor([[0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.9, 0.1]])
+        g_far = torch.tensor([[0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.707, 0.1, 0.9]])
+        torch.nn.init.normal_(fused.action_context_fusion.out_proj[-1].weight, std=0.2)
+        assert (fused.action_context_fusion(v, g_near) - fused.action_context_fusion(v, g_far)).abs().max().item() > 1e-2
+
+    fused.train()
+    fused.zero_grad()
+    out_t = fused(img, queries=["click save"], cursor_pre_xy=cursor)
+    F.cross_entropy(out_t["action_logits"], torch.tensor([0])).backward()
+    assert fused.dry_img_proj.weight.grad is None
+    assert fused.dry_q_emb.weight.grad is None
+    assert fused.backbone.multi_patch_pointer_head.proj_enc.weight.grad is None
+    assert fused.action_context_fusion.out_proj[-1].weight.grad.abs().sum().item() > 0.0
+    assert fused.action_heads.action_head[-1].weight.grad.abs().sum().item() > 0.0
+
+
+def test_rolling_memory_recency_decay_and_focal_action_loss() -> None:
+    """Recency decay emphasizes latest steps and focal loss down-weights easy samples."""
+    import torch.nn.functional as F
+    from avcs.models.vla_cortex import RollingKVMemory, RollingMemoryState, UnifiedMultiTaskLoss
+
+    torch.manual_seed(11)
+    mem_u = RollingKVMemory(feat_dim=8, context_dim=8, max_history_steps=4, recency_decay=1.0)
+    mem_r = RollingKVMemory(feat_dim=8, context_dim=8, max_history_steps=4, recency_decay=0.5)
+    mem_r.load_state_dict(mem_u.state_dict())
+    st_u, st_r = RollingMemoryState(), RollingMemoryState()
+    old_tok = torch.zeros(1, 1, 8)
+    new_tok = torch.full((1, 1, 8), 10.0)
+    for tok in (old_tok, old_tok, old_tok, new_tok):
+        out_u = mem_u.update_and_fuse(tok, torch.zeros(1, 8), st_u)
+        out_r = mem_r.update_and_fuse(tok, torch.zeros(1, 8), st_r)
+    assert (out_r - out_u).abs().max().item() > 1e-2
+
+    logits_easy = torch.tensor([[8.0, 0.0]])
+    logits_hard = torch.tensor([[0.1, 0.0]])
+    tgt = torch.tensor([0])
+    c0 = UnifiedMultiTaskLoss(action_focal_gamma=0.0)
+    c2 = UnifiedMultiTaskLoss(action_focal_gamma=2.0)
+    ce_easy = c0(logits_easy, tgt, torch.zeros(1, 2), torch.zeros(1, 2))["loss_action"].item()
+    fl_easy = c2(logits_easy, tgt, torch.zeros(1, 2), torch.zeros(1, 2))["loss_action"].item()
+    ce_hard = c0(logits_hard, tgt, torch.zeros(1, 2), torch.zeros(1, 2))["loss_action"].item()
+    fl_hard = c2(logits_hard, tgt, torch.zeros(1, 2), torch.zeros(1, 2))["loss_action"].item()
+    assert abs(ce_easy - F.cross_entropy(logits_easy, tgt).item()) < 1e-6
+    assert fl_easy / max(ce_easy, 1e-12) < 0.01
+    assert fl_hard / max(ce_hard, 1e-12) > 0.15
+
+
+def test_drag_start_pointer_target_scroll_denoise_and_fp16_guard_removal(monkeypatch) -> None:
+    """Drag pointer supervises start handle (not endpoint), scroll denoises tiny dx, and FP16 guards toggle/remove cleanly."""
+    import torch.nn as nn
+    from avcs.data.lerobot_v3 import (
+        LeRobotV3TrajectoryEpisode,
+        denoise_scroll_delta,
+        resolve_pointer_target_xy,
+    )
+    from avcs.models.gui_actor_singlepass import (
+        remove_fp16_overflow_guards,
+        resolve_fp16_guards_enabled,
+    )
+    from avcs.train.overfit_check import _extract_training_samples
+
+    # 1. drag_start resolves pointer target to traj[0] / cursor_pre_xy; others keep target_xy
+    assert resolve_pointer_target_xy(4, (0.95, 0.10), (0.20, 0.30), [(0.22, 0.31), (0.95, 0.10)]) == (0.22, 0.31)
+    assert resolve_pointer_target_xy(4, (0.95, 0.10), (0.20, 0.30), []) == (0.20, 0.30)
+    assert resolve_pointer_target_xy(0, (0.95, 0.10), (0.20, 0.30), []) == (0.95, 0.10)
+
+    # 2. scroll denoising removes small lateral trackpad drift only
+    assert denoise_scroll_delta((0.82, 4.20)) == (0.0, 4.20)
+    assert denoise_scroll_delta((-0.07, -0.57)) == (0.0, -0.57)
+    assert denoise_scroll_delta((4.69, 8.90)) == (4.69, 8.90)
+    assert denoise_scroll_delta((5.0, 0.2)) == (5.0, 0.2)
+    assert denoise_scroll_delta(None) == (0.0, 0.0)
+
+    # 3. overfit_check parity: drag_start target_xy is start handle while drag_target ends at endpoint
+    step = LeRobotV3TrajectoryEpisode(
+        episode_id="ep_drag",
+        step_index=0,
+        frame_present_ns=0,
+        action_event_ns=0,
+        video_frame_index=0,
+        screen_width=1920,
+        screen_height=1200,
+        task_instruction="Drag window",
+        action_kind=4,
+        target_xy=(0.90, 0.20),
+        cursor_pre_xy=(0.25, 0.10),
+        drag_trajectory_xy=[(0.25, 0.10), (0.55, 0.15), (0.90, 0.20)],
+        scroll_delta=(0.5, 5.0),
+        image_tensor=torch.zeros(3, 16, 16),
+    )
+    sample = _extract_training_samples([[step]], all_samples=True, include_action_suffix=False)[0]
+    assert sample["target_xy"] == [0.25, 0.10]
+    assert sample["drag_target"][0] == [0.25, 0.10]
+    assert sample["drag_target"][-1] == [0.90, 0.20]
+    assert sample["scroll_target"] == [0.0, 0.5]
+
+    # 4. FP16 guard resolution & removable handles
+    monkeypatch.delenv("AVCS_FP16_GUARDS", raising=False)
+    assert resolve_fp16_guards_enabled() is True
+    assert resolve_fp16_guards_enabled(False) is False
+    monkeypatch.setenv("AVCS_FP16_GUARDS", "0")
+    assert resolve_fp16_guards_enabled() is False
+    assert resolve_fp16_guards_enabled(True) is True
+
+    class ToyNorm(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    bb = nn.Module()
+    bb.norm = ToyNorm()
+    installed = install_fp16_overflow_guards(bb)
+    assert installed == 1
+    assert remove_fp16_overflow_guards(bb) == 1
+    assert getattr(bb, "_fp16_guards_installed") is False
+    assert install_fp16_overflow_guards(bb) == 1
+
+
+def test_static_prefix_kv_cache_parity_and_invalidation(monkeypatch) -> None:
+    """Static system-prompt KV cache matches full prefill exactly, reuses hits, and clears on train()/clear."""
+    from types import SimpleNamespace
+    import torch.nn as nn
+    from avcs.models import gui_actor_singlepass as module
+
+    torch.manual_seed(17)
+    base_model = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        query_dim=16,
+        backbone_hidden_dim=16,
+        enable_static_prefix_cache=False,
+    ).eval()
+    cached_model = MSGUIActorSinglePassVLA(
+        dry_run=True,
+        query_dim=16,
+        backbone_hidden_dim=16,
+        enable_static_prefix_cache=True,
+    ).eval()
+    cached_model.load_state_dict(base_model.state_dict())
+
+    for m in (base_model, cached_model):
+        m.dry_run = False
+        m.subpixel_offset_weights_loaded = True
+        m.backbone.config = SimpleNamespace(image_token_id=1, pointer_pad_token_id=2)
+        m.backbone.get_rope_index = lambda ids, image_grid_thw=None, attention_mask=None: (
+            torch.arange(ids.shape[1], device=ids.device).unsqueeze(0).expand(3, ids.shape[0], -1),
+            None,
+        )
+
+    # Toy causal KV tower where hidden[t] depends on sum of all tokens <= t (exact KV semantics)
+    shared_embed = nn.Embedding(16, 16)
+    shared_proj = nn.Linear(16, 16)
+
+    class CausalKVTower(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = shared_embed
+            self.proj = shared_proj
+
+        def embed_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+            return self.embed(tokens)
+
+        def forward(
+            self,
+            input_ids=None,
+            position_ids=None,
+            attention_mask=None,
+            inputs_embeds=None,
+            past_key_values=None,
+            cache_position=None,
+            use_cache=False,
+            output_hidden_states=False,
+            return_dict=True,
+        ):
+            x = self.proj(inputs_embeds)
+            if past_key_values is not None:
+                prev_k, _ = past_key_values[0]
+                full = torch.cat([prev_k, x], dim=1)
+                h = torch.cumsum(full, dim=1)[:, prev_k.shape[1] :, :]
+            else:
+                h = torch.cumsum(x, dim=1)
+            kv = ((x.detach().clone(), x.detach().clone()),) if use_cache else None
+            return SimpleNamespace(last_hidden_state=h, past_key_values=kv)
+
+    base_model.backbone.model = CausalKVTower()
+    cached_model.backbone.model = CausalKVTower()
+
+    seq_a = torch.tensor([[5, 6, 7, 8, 1, 1, 9, 2]])
+    seq_b = torch.tensor([[5, 6, 7, 8, 1, 1, 10, 2]])
+    seq_diff_pfx = torch.tensor([[5, 6, 7, 11, 1, 1, 10, 2]])
+    img = [Image.new("RGB", (56, 56))]
+
+    for seq, expect_hit, expect_miss in (
+        (seq_a, False, 1),
+        (seq_b, True, 1),
+        (seq_diff_pfx, False, 2),
+    ):
+        monkeypatch.setattr(
+            module,
+            "prepare_qwen25vl_inputs",
+            lambda *a, _s=seq, **kw: {"input_ids": _s, "image_grid_thw": torch.tensor([[1, 2, 4]])},
+        )
+        ref = base_model(img, queries=["step"])
+        got = cached_model(img, queries=["step"])
+        assert got["static_prefix_cache_hit"] is expect_hit
+        assert cached_model.static_prefix_cache_misses == expect_miss
+        torch.testing.assert_close(got["subpixel_coords"], ref["subpixel_coords"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(got["action_logits"], ref["action_logits"], atol=1e-5, rtol=1e-5)
+
+    cached_model.train(True)
+    assert cached_model._static_prefix_kv is None
+    assert cached_model._static_prefix_ids is None

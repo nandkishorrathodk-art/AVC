@@ -1,18 +1,13 @@
 """AVCS Fast VLA Production Inference Engine.
 
-Engineered to transform the VLA model from a 4-second prototype into a sub-350ms
-real-time production engine supporting:
-1. Low-latency forward execution (single-pass GUI-Actor pointer + parallel action heads,
-   eliminating slow autoregressive token generation).
-2. ShowUI token pruning (prunes flat visual background patches down to 400 active tokens,
-   cutting cross-attention compute by 2.5x-3x).
-3. Rolling KV memory (preserves multi-turn temporal visual context with O(1) step prefill).
-4. FP16 and FP8 quantization precision support.
-5. CUDA graph capture and replay for zero CPU kernel launch overhead on GPU.
-6. CPU-safe execution on Windows/local development hosts.
+The active GUI-Actor path uses one pointer/action forward per RGB observation.
+Rolling temporal summaries condition that forward. The backbone recomputes
+the visual and text inputs each step. Token pruning requires trained weights.
+The sub-350 ms end-to-end budget is a deployment target.
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import io
 import logging
@@ -40,6 +35,7 @@ from avcs.models.vla_cortex import (
     ShowUITokenPruner,
 )
 from avcs.runtime.turbo_jpeg import decode_turbo_jpeg, encode_turbo_jpeg
+from avcs.protocol.motor_context import MotorContext
 
 logger = logging.getLogger("avcs.runtime.vla_engine")
 
@@ -117,6 +113,8 @@ class FastVLAInferenceEngine:
         self.max_history_steps = max_history_steps
         self.canonical_resolution = canonical_resolution
         self.checkpoint_path = checkpoint_path
+        self.dry_run = bool(dry_run)
+        self.checkpoint_sha256: Optional[str] = None
         self.checkpoint_loaded = False
         self.max_pixels = int(max_pixels)
         self.model_backend = (model_backend or "auto").strip().lower()
@@ -131,6 +129,8 @@ class FastVLAInferenceEngine:
         self.temperature = float(temperature)
         self.confidence_temperature = float(confidence_temperature)
         self.min_peak_probability = float(min_peak_probability)
+        if not 0.75 <= self.min_peak_probability <= 1.0:
+            raise ValueError("min_peak_probability must be finite and in [0.75, 1]")
         self.fail_closed_wait = bool(fail_closed_wait)
 
         self.session_memories: OrderedDict[str, RollingMemoryState] = OrderedDict()
@@ -371,7 +371,13 @@ class FastVLAInferenceEngine:
             if not ckpt_file.is_file():
                 raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
             try:
-                loaded_raw = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+                with ckpt_file.open("rb") as stream:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                    stream.seek(0)
+                    loaded_raw = torch.load(stream, map_location="cpu", weights_only=True)
+                self.checkpoint_sha256 = digest.hexdigest()
             except Exception as safe_exc:
                 raise RuntimeError(
                     f"Checkpoint {ckpt_file} rejected by safe weights_only=True loader: {safe_exc}"
@@ -420,9 +426,13 @@ class FastVLAInferenceEngine:
         if resolved_backend == "openvino_3b":
             if not openvino_dir:
                 raise ValueError("model_backend='openvino_3b' requires openvino_dir pointing to the OpenVINO IR directory.")
-            from avcs.runtime.openvino_vla import OpenVINOGUIActorSinglePassVLA
-
             cleaned_state, qd, hd, ckpt_rolling_kv, ckpt_flow_drag = _extract_singlepass_meta(ckpt_blob)
+            if (ckpt_blob and (
+                    ckpt_blob.get("action_context_fusion_enabled")
+                    or float(ckpt_blob.get("memory_recency_decay", 1.0)) != 1.0
+                    or any(k.startswith("action_context_fusion.") for k in (cleaned_state or {})))):
+                raise ValueError("This checkpoint requires the gui_actor_3b backend for action geometry and memory parity.")
+            from avcs.runtime.openvino_vla import OpenVINOGUIActorSinglePassVLA
             if self.enable_token_pruning and not any(
                 key.startswith("token_pruner.") for key in (cleaned_state or {})
             ):
@@ -496,8 +506,15 @@ class FastVLAInferenceEngine:
                 enable_flow_drag=ckpt_flow_drag,
                 max_history_steps=self.max_history_steps,
                 dry_run=bool(dry_run),
+                conditional_drag_inference=True,
                 enable_token_pruning=self.enable_token_pruning,
                 target_token_budget=self.target_token_budget,
+                enable_action_context_fusion=bool(
+                    (ckpt_blob or {}).get("action_context_fusion_enabled", False)
+                    or any(k.startswith("action_context_fusion.") for k in (cleaned_state or {}))
+                ),
+                detach_action_from_backbone=bool((ckpt_blob or {}).get("detach_action_from_backbone", False)),
+                memory_recency_decay=float((ckpt_blob or {}).get("memory_recency_decay", 1.0)),
             )
             if ckpt_blob is not None and cleaned_state is not None:
                 ckpt_lora = ckpt_blob.get("lora_config")
@@ -510,6 +527,11 @@ class FastVLAInferenceEngine:
                             lora_dropout=float(ckpt_lora.get("lora_dropout", 0.05)),
                         )
                 incompatible = model.load_state_dict(cleaned_state, strict=False)
+                missing_geometry = [
+                    k for k in incompatible.missing_keys if k.startswith("action_context_fusion.")
+                ]
+                if missing_geometry:
+                    raise ValueError(f"Incomplete action geometry checkpoint: {missing_geometry}")
                 offset_keys = {
                     key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
                 }
@@ -602,16 +624,11 @@ class FastVLAInferenceEngine:
             return StandaloneFastModel()
 
     def _apply_fp8_quantization(self) -> None:
-        """Applies dynamic or simulated FP8 quantization to linear projections."""
-        try:
-            if hasattr(torch, "float8_e4m3fn"):
-                logger.info("Enabling PyTorch native FP8 (E4M3) precision for fast linear projections.")
-                self.precision = "fp8_e4m3"
-            else:
-                self.precision = "fp16"
-        except Exception as exc:
-            logger.warning(f"FP8 quantization fallback to FP16: {exc}")
-            self.precision = "fp16"
+        """Honest guard: weight-only/kernel FP8 quantization is not wired into this engine."""
+        logger.warning(
+            "Requested FP8 quantization is not implemented in FastVLAInferenceEngine; keeping fp16."
+        )
+        self.precision = "fp16"
 
     def preprocess_image(self, image: Union[Image.Image, np.ndarray, bytes]) -> Tuple[torch.Tensor, Tuple[int, int]]:
         """Preprocesses input screen frame into normalized tensor with dynamic non-square patch grid."""
@@ -710,15 +727,16 @@ class FastVLAInferenceEngine:
         canvas_w: Optional[int] = None,
         canvas_h: Optional[int] = None,
         session_id: Optional[str] = None,
+        motor_context: Optional[MotorContext] = None,
     ) -> Dict[str, Any]:
-        """Executes a single end-to-end forward step in sub-350ms."""
+        """Run one observation, optionally conditioned on client-confirmed motor history."""
         if self.enable_rolling_kv and session_id:
             session_lock = self._acquire_session_inference_lock(session_id)
             try:
-                return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id)
+                return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id, motor_context)
             finally:
                 self._release_session_inference_lock(session_id, session_lock)
-        return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id)
+        return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id, motor_context)
 
     def _act_unlocked(
         self,
@@ -727,10 +745,13 @@ class FastVLAInferenceEngine:
         canvas_w: Optional[int],
         canvas_h: Optional[int],
         session_id: Optional[str],
+        motor_context: Optional[MotorContext] = None,
     ) -> Dict[str, Any]:
         """Run one forward step; caller serializes shared session state when needed."""
         t0 = time.perf_counter()
         mem_state, prev_act_idx, prev_xy = self._get_session_state(session_id)
+        if motor_context is not None:
+            prev_act_idx, prev_xy = motor_context.action_index, motor_context.cursor_xy
 
         is_singlepass = hasattr(self.model, "generate_calls") and hasattr(self.model, "query_proj")
         if is_singlepass:
@@ -815,15 +836,17 @@ class FastVLAInferenceEngine:
             single_action_type = getattr(out, "action_type", None)
             grid_hw_out = getattr(out, "grid_hw", None)
 
+        overflow = bool(out.get("backbone_overflow", False) if isinstance(out, dict)
+                        else getattr(out, "backbone_overflow", False))
         if action_names and len(action_names) > 0:
             act_name = action_names[0]
         elif single_action_type:
             act_name = single_action_type
         elif action_logits is not None:
             act_idx = int(action_logits.argmax(dim=-1)[0].item())
-            act_name = ACTION_VOCAB_10[act_idx] if act_idx < len(ACTION_VOCAB_10) else "left_click"
+            act_name = ACTION_VOCAB_10[act_idx] if act_idx < len(ACTION_VOCAB_10) else None
         else:
-            act_name = "left_click"
+            act_name = None
 
         peak_probability = 0.0
         raw_peak_probability: Optional[float] = None
@@ -837,17 +860,15 @@ class FastVLAInferenceEngine:
             # Keep coordinate sharpening temperature separate from calibrated gate confidence
             # so low T (e.g. 0.05) never inflates diffuse background noise past >= 0.75.
             probs = F.softmax(logits_f / max(self.temperature, 1e-4), dim=-1)
-            sharpened_peak_probability = float(probs[0].max().item())
 
             if (
                 attn_probs_raw is not None
                 and torch.is_tensor(attn_probs_raw)
                 and attn_probs_raw.numel() == logits_f.numel()
-                and bool(torch.isfinite(attn_probs_raw).all())
             ):
                 unsharpened_probs = attn_probs_raw.reshape(logits_f.shape).float()
-                row_sums = unsharpened_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                unsharpened_probs = unsharpened_probs / row_sums
+                row_sums = unsharpened_probs.sum(dim=-1, keepdim=True)
+                unsharpened_probs = unsharpened_probs / row_sums.clamp_min(1e-12)
             else:
                 unsharpened_probs = F.softmax(logits_f, dim=-1)
 
@@ -856,29 +877,39 @@ class FastVLAInferenceEngine:
             else:
                 conf_probs = F.softmax(logits_f / max(self.confidence_temperature, 1e-4), dim=-1)
 
-            raw_peak_val = float(unsharpened_probs[0].max().item())
-            conf_peak_val = float(conf_probs[0].max().item())
-            raw_peak_probability = raw_peak_val if math.isfinite(raw_peak_val) else 0.0
-            peak_probability = conf_peak_val if math.isfinite(conf_peak_val) else 0.0
-
+            # Keep reductions and the peak's neighborhood on device. Read the
+            # diagnostics together instead of synchronizing CUDA for each one.
             p0 = unsharpened_probs[0]
             n_patches = int(p0.numel())
-            if n_patches >= 2:
-                ent = float(-(p0 * torch.log(p0.clamp_min(1e-12))).sum().item())
-                cert = 1.0 - ent / max(math.log(n_patches), 1e-6)
-                if math.isfinite(cert):
-                    entropy_certainty = float(max(0.0, min(1.0, cert)))
+            peak = p0.max()
+            diagnostics = [
+                probs[0].max(), peak, peak if conf_probs is unsharpened_probs else conf_probs[0].max(),
+                -(p0 * torch.log(p0.clamp_min(1e-12))).sum(), p0.min(),
+            ]
             if isinstance(grid_hw_out, (tuple, list)) and len(grid_hw_out) == 2:
                 g_h, g_w = int(grid_hw_out[0]), int(grid_hw_out[1])
                 if g_h > 0 and g_w > 0 and g_h * g_w == n_patches:
-                    best_idx = int(p0.argmax().item())
-                    by, bx = divmod(best_idx, g_w)
-                    grid_2d = p0.reshape(g_h, g_w)
-                    c_mass = float(grid_2d[max(0, by - 1) : min(g_h, by + 2), max(0, bx - 1) : min(g_w, bx + 2)].sum().item())
-                    if math.isfinite(c_mass):
-                        cluster_3x3_probability = float(max(0.0, min(1.0, c_mass)))
+                    masses = F.avg_pool2d(p0.reshape(1, 1, g_h, g_w), 3, 1, 1, divisor_override=1)
+                    diagnostics.append(masses.flatten().gather(0, p0.argmax().view(1))[0])
+            if torch.is_tensor(action_logits):
+                diagnostics.append(torch.isfinite(action_logits).all().float())
+            values = torch.stack(diagnostics).tolist()
+            if torch.is_tensor(action_logits) and not values.pop():
+                overflow = True
+            sharp, raw, conf, ent, lowest, *cluster = values
+            sharpened_peak_probability = sharp if math.isfinite(sharp) else 0.0
+            raw_peak_probability = raw if math.isfinite(raw) else 0.0
+            if math.isfinite(sharp) and 0.0 <= lowest and 0.0 < raw <= 1.0 and 0.0 <= conf <= 1.0:
+                peak_probability = conf
+            if n_patches >= 2 and math.isfinite(ent):
+                entropy_certainty = max(0.0, min(1.0, 1.0 - ent / math.log(n_patches)))
+            if cluster and math.isfinite(cluster[0]):
+                cluster_3x3_probability = max(0.0, min(1.0, cluster[0]))
 
-            if patch_coords is not None:
+            if patch_coords is not None and not (
+                (self.coord_strategy == "subpixel" and subpixel_coords is not None)
+                or (self.coord_strategy == "soft" and soft_coords is not None)
+            ):
                 pcoords_3d = patch_coords.unsqueeze(0).expand(logits_2d.shape[0], -1, -1) if patch_coords.dim() == 2 else patch_coords
                 sharpened_coords = torch.bmm(probs.unsqueeze(1), pcoords_3d.float()).squeeze(1)
 
@@ -891,7 +922,8 @@ class FastVLAInferenceEngine:
         else:
             target_coords = sharpened_coords if sharpened_coords is not None else (subpixel_coords if subpixel_coords is not None else soft_coords)
 
-        # Fail-closed capability kernel safety check on point actions
+        # Every motor command needs the confidence floor. The client must
+        # independently check the local capability grant before execution.
         point_ops = {
             "left_click",
             "right_click",
@@ -903,10 +935,20 @@ class FastVLAInferenceEngine:
             "drag_start",
             "left_click_drag",
         }
-        authorized = math.isfinite(peak_probability) and (
-            (act_name not in point_ops) or (peak_probability >= self.min_peak_probability)
+        authorized = act_name in ("wait", "stop") or (
+            (act_name in point_ops or act_name in ("scroll", "hotkey", "type_text"))
+            and peak_probability >= self.min_peak_probability
         )
-        if self.fail_closed_wait and not authorized:
+        if overflow:
+            # Discard any temporal state updated with sanitized hidden vectors.
+            authorized = False
+            peak_probability = 0.0
+            act_name = "wait"
+            if session_id and self.enable_rolling_kv:
+                with self._memory_lock:
+                    self.session_memories.pop(session_id, None)
+                    self._session_cursors.pop(session_id, None)
+        if act_name is None or (self.fail_closed_wait and not authorized):
             act_name = "wait"
 
         eff_w = int(canvas_w) if canvas_w is not None else (int(in_w) if is_singlepass else 1280)
@@ -934,7 +976,6 @@ class FastVLAInferenceEngine:
                 act_name = "wait"
                 authorized = False
 
-        dt_ms = (time.perf_counter() - t0) * 1000.0
         raw_sd = out.get("scroll_delta") if isinstance(out, dict) else getattr(out, "scroll_delta", None)
         scroll_delta_val: Optional[List[int]] = None
         if self.scroll_head_trained and torch.is_tensor(raw_sd) and raw_sd.numel() >= 2:
@@ -975,7 +1016,7 @@ class FastVLAInferenceEngine:
                 combo.append(key_name)
                 keys_val = combo
 
-        if self.enable_rolling_kv and session_id and authorized and (coord is not None or act_name not in point_ops):
+        if motor_context is None and self.enable_rolling_kv and session_id and authorized and (coord is not None or act_name not in point_ops):
             act_idx_cur = ACTION_VOCAB_10.index(act_name) if act_name in ACTION_VOCAB_10 else len(ACTION_VOCAB_10)
             with self._memory_lock:
                 self._session_cursors[session_id] = (act_idx_cur, (nx, ny))
@@ -994,6 +1035,7 @@ class FastVLAInferenceEngine:
             tok_cnt = int(self.target_token_budget if self.enable_token_pruning else gh * gw)
 
         text_payload_val = out.get("type_text_payload") if isinstance(out, dict) else None
+        dt_ms = (time.perf_counter() - t0) * 1000.0
         res = {
             "action": act_name,
             "coordinate": coord,
@@ -1001,14 +1043,16 @@ class FastVLAInferenceEngine:
             "end_coordinate": end_coordinate_val,
             "keys": keys_val,
             "normalized_xy": [round(nx, 6), round(ny, 6)],
-            "peak_probability": round(peak_probability, 6) if math.isfinite(peak_probability) else 0.0,
+            "peak_probability": peak_probability,
             "raw_peak_probability": round(raw_peak_probability, 6) if raw_peak_probability is not None else None,
             "sharpened_peak_probability": round(sharpened_peak_probability, 6) if sharpened_peak_probability is not None else None,
             "cluster_3x3_probability": round(cluster_3x3_probability, 6) if cluster_3x3_probability is not None else None,
             "entropy_certainty": round(entropy_certainty, 6) if entropy_certainty is not None else None,
             "authorized": authorized,
+            "backbone_overflow": overflow,
             "coord_strategy": self.coord_strategy,
             "checkpoint_loaded": self.checkpoint_loaded,
+            "checkpoint_sha256": self.checkpoint_sha256 if self.checkpoint_loaded else None,
             "model_backend": self.model_backend,
             "max_pixels": self.max_pixels,
             "generate_calls": int(out.get("generate_calls", 0)) if isinstance(out, dict) else 0,

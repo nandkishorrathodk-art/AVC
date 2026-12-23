@@ -210,16 +210,6 @@ def _extract_validated_split_ids(checkpoint_metadata: dict) -> tuple[set[str], s
     return train_ids, val_ids
 
 
-def _link_or_copy(src: str, dst: str) -> None:
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if os.path.lexists(dst):
-        os.remove(dst)
-    try:
-        os.symlink(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
-
-
 def select_validation_demo_dirs(demo_dirs: list[str], checkpoint_metadata: dict) -> list[str]:
     """Fail closed unless checkpoint metadata identifies disjoint Windows validation episodes."""
     _, val_ids = _extract_validated_split_ids(checkpoint_metadata)
@@ -329,8 +319,12 @@ def materialize_validation_demo_dirs(
                     raise ValueError(f"Unsafe video_relpath escapes corpus root {corpus_dir}: {rel!r}")
                 if os.path.commonpath([ep_resolved, dst_vid]) != ep_resolved:
                     raise ValueError(f"Unsafe video_relpath escapes validation dir {ep_dir}: {rel!r}")
-                if os.path.isfile(src_vid):
-                    _link_or_copy(src_vid, dst_vid)
+                if not os.path.isfile(src_vid):
+                    raise FileNotFoundError(f"Missing held-out RGB video for {ep_id}: {src_vid}")
+                # The decoder resolves paths and only opens files inside the
+                # episode shard. Kaggle also omits external symlinks from output.
+                os.makedirs(os.path.dirname(dst_vid), exist_ok=True)
+                shutil.copy2(src_vid, dst_vid)
 
         with open(os.path.join(meta_dir, "recording_manifest.json"), "w", encoding="utf-8") as mf:
             json.dump({"episode_id": ep_id, "source_corpus": corpus_dir}, mf, indent=2)
@@ -357,20 +351,67 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         if backbone_lr_raw is not None
         else (round(learning_rate * 0.1, 12) if lora_layers > 0 else None)
     )
+    mouse_move_cap_raw = source.get("AVCS_STEP4_MOUSE_MOVE_CAP", "").strip()
+    mouse_move_cap = int(mouse_move_cap_raw) if mouse_move_cap_raw else None
+    class_weight_mode = source.get("AVCS_STEP4_CLASS_WEIGHT_MODE", "sqrt").strip().lower()
+    weight_action_raw = source.get("AVCS_STEP4_WEIGHT_ACTION", "").strip()
+    weight_action = float(weight_action_raw) if weight_action_raw else None
+    action_context_fusion = source.get("AVCS_STEP4_ACTION_CONTEXT_FUSION", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    detach_action = source.get("AVCS_STEP4_DETACH_ACTION", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    focal_gamma_raw = source.get("AVCS_STEP4_ACTION_FOCAL_GAMMA", "").strip()
+    action_focal_gamma = float(focal_gamma_raw) if focal_gamma_raw else 0.0
+    recency_decay_raw = source.get("AVCS_STEP4_MEMORY_RECENCY_DECAY", "").strip()
+    memory_recency_decay = float(recency_decay_raw) if recency_decay_raw else 1.0
     if lora_layers < 0 or lora_r <= 0 or learning_rate <= 0 or head_warmup_steps < 0:
         raise ValueError("Step 4 training config requires nonnegative LoRA layers and positive rank/LR")
     if freeze_pointer_head and lora_layers > 0:
         raise ValueError("LoRA cannot be enabled while AVCS_STEP4_FREEZE_POINTER_HEAD=1")
     if lora_layers > 0 and backbone_lr is not None and backbone_lr <= 0:
         raise ValueError("LoRA is enabled but AVCS_STEP4_BACKBONE_LR is not positive")
+    if mouse_move_cap is not None and mouse_move_cap < 1:
+        raise ValueError("AVCS_STEP4_MOUSE_MOVE_CAP must be >= 1")
+    if class_weight_mode not in {"sqrt", "inverse", "effective"}:
+        raise ValueError(
+            f"Invalid AVCS_STEP4_CLASS_WEIGHT_MODE={class_weight_mode!r} (expected 'sqrt', 'inverse', or 'effective')"
+        )
+    if weight_action is not None and weight_action <= 0:
+        raise ValueError("AVCS_STEP4_WEIGHT_ACTION must be > 0")
+    if action_focal_gamma < 0.0:
+        raise ValueError("AVCS_STEP4_ACTION_FOCAL_GAMMA must be >= 0")
+    if not 0.0 < memory_recency_decay <= 1.0:
+        raise ValueError("AVCS_STEP4_MEMORY_RECENCY_DECAY must be in (0, 1]")
 
-    options = ["--lora-layers", str(lora_layers), "--lora-r", str(lora_r), "--lr", str(learning_rate)]
+    options = [
+        "--lora-layers", str(lora_layers),
+        "--lora-r", str(lora_r),
+        "--lr", str(learning_rate),
+        "--class-weight-mode", class_weight_mode,
+    ]
     if head_warmup_steps:
         options.extend(["--head-warmup-steps", str(head_warmup_steps)])
     if freeze_pointer_head:
         options.append("--freeze-pointer-head")
     if backbone_lr is not None:
         options.extend(["--backbone-lr", str(backbone_lr)])
+    if mouse_move_cap is not None:
+        options.extend(["--mouse-move-cap", str(mouse_move_cap)])
+    if weight_action is not None:
+        options.extend(["--weight-action", str(weight_action)])
+    if action_context_fusion:
+        options.append("--enable-action-context-fusion")
+    if detach_action:
+        options.append("--detach-action-from-backbone")
+    if action_focal_gamma > 0.0:
+        options.extend(["--action-focal-gamma", str(action_focal_gamma)])
+    if memory_recency_decay < 1.0:
+        options.extend(["--memory-recency-decay", str(memory_recency_decay)])
+    validation_ids = source.get("AVCS_STEP4_VALIDATION_IDS", "").strip()
+    if validation_ids:
+        options.extend(["--windows-validation-ids", validation_ids])
     config = {
         "lora_layers": lora_layers,
         "lora_r": lora_r,
@@ -378,6 +419,13 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         "backbone_lr": backbone_lr,
         "head_warmup_steps": head_warmup_steps,
         "freeze_pointer_head": freeze_pointer_head,
+        "mouse_move_cap": mouse_move_cap,
+        "class_weight_mode": class_weight_mode,
+        "weight_action": weight_action,
+        "action_context_fusion": action_context_fusion,
+        "detach_action_from_backbone": detach_action,
+        "action_focal_gamma": action_focal_gamma,
+        "memory_recency_decay": memory_recency_decay,
     }
     return config, options
 
@@ -553,6 +601,9 @@ def main() -> None:
     env["PYTHONPATH"] = repo
 
     max_pixels = os.environ.get("AVCS_STEP4_MAX_PIXELS", "752640")
+    eval_prior_context = os.environ.get("AVCS_STEP4_EVAL_PRIOR_CONTEXT", "motor")
+    if eval_prior_context not in ("motor", "recorded", "missing"):
+        raise ValueError(f"Invalid Windows evaluation prior context: {eval_prior_context!r}")
     epochs = os.environ.get("AVCS_STEP4_EPOCHS", "8")
     training_config, training_options = build_step4_training_options()
     data_config, data_options = build_step4_data_options()
@@ -577,6 +628,7 @@ def main() -> None:
         sys.executable,
         "-u",
         "kaggle/train_vla_gui_actor.py",
+        "--fail-closed",
         "--model-backend",
         "gui_actor_3b",
         "--dataset-source",
@@ -600,6 +652,8 @@ def main() -> None:
         "20",
         "--subgoal-dropout",
         os.environ.get("AVCS_STEP4_SUBGOAL_DROPOUT", "0.5"),
+        "--windows-context-dropout",
+        os.environ.get("AVCS_STEP4_WINDOWS_CONTEXT_DROPOUT", "0.25"),
         "--windows-class-max-weight",
         os.environ.get("AVCS_STEP4_CLASS_MAX_WEIGHT", "12.0"),
         "--no-early-abort",
@@ -651,6 +705,10 @@ def main() -> None:
             "--dataset-paths",
             *val_demo_dirs,
             "--all-samples",
+            "--eval-prior-context",
+            eval_prior_context,
+            "--max-pixels",
+            str(max_pixels),
             "--steps",
             "0",
             *build_step4_action_prompt_options(),

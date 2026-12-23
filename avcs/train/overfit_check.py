@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 from collections import Counter
 import json
 import math
@@ -30,16 +31,21 @@ def _sha256_file(path: Union[str, Path]) -> str:
 import numpy as np
 import torch
 import torch.nn as nn
+from PIL import Image
 
 from avcs.data.lerobot_v3 import (
     LeRobotV3TrajectoryEpisode,
     QADoctor,
+    denoise_scroll_delta,
     load_lerobot_v3_shards,
+    recorded_task_goal,
+    resolve_pointer_target_xy,
 )
 from avcs.models.vla_cortex import (
     ACTION_VOCAB_10,
     UnifiedMultiTaskLoss,
 )
+from avcs.protocol.motor_context import next_motor_prior
 
 SPATIAL_ACTION_IDS = frozenset(
     ACTION_VOCAB_10.index(name)
@@ -50,6 +56,8 @@ SPATIAL_ACTION_IDS = frozenset(
 def audit_recorded_coverage(
     dataset_paths: Sequence[Union[str, Path]],
     min_dpi_scale: Optional[float] = None,
+    *,
+    require_decoded_frames: bool = False,
 ) -> Dict[str, Any]:
     """Loads LeRobot v3 episodes from `dataset_paths` and reports QA + 10-action coverage."""
     episodes: List[List[LeRobotV3TrajectoryEpisode]] = []
@@ -71,7 +79,9 @@ def audit_recorded_coverage(
                     shard_roots.append(sub)
 
         for root in shard_roots:
-            loaded = load_lerobot_v3_shards(root, decode_video_frames=True)
+            loaded = load_lerobot_v3_shards(
+                root, decode_video_frames=True, require_decoded_frames=require_decoded_frames
+            )
             for ep in loaded:
                 if not ep:
                     continue
@@ -131,6 +141,17 @@ def audit_recorded_coverage(
     }
 
 
+def _decode_sample_rgb(encoded: bytes, canvas_hw: Tuple[int, int], preserve_aspect: bool) -> Image.Image:
+    from avcs.models.gui_actor_singlepass import preserve_aspect_resize
+
+    with Image.open(io.BytesIO(encoded)) as im:
+        rgb = im.convert("RGB")
+    if preserve_aspect:
+        return preserve_aspect_resize(rgb, max_w=1280, max_h=800)
+    size = (canvas_hw[1], canvas_hw[0])
+    return rgb.resize(size, Image.Resampling.BILINEAR) if rgb.size != size else rgb
+
+
 def _extract_training_samples(
     episodes: Sequence[Sequence[LeRobotV3TrajectoryEpisode]],
     max_samples: int = 24,
@@ -142,12 +163,12 @@ def _extract_training_samples(
     require_episode_coverage: bool = False,
     all_samples: bool = False,
     include_action_suffix: bool = True,
+    keep_encoded_rgb: bool = False,
+    motor_prior: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts stratified pure-RGB training samples across all present primitives."""
-    import io
-    from PIL import Image
-    from avcs.models.gui_actor_singlepass import preserve_aspect_resize
-
+    if motor_prior and not all_samples:
+        raise ValueError("Motor context replay requires all sequential steps")
     h_tgt, w_tgt = int(canvas_hw[0]), int(canvas_hw[1])
 
     def _resample_drag(traj_xy: Sequence[Tuple[float, float]], start_xy: Tuple[float, float], end_xy: Tuple[float, float]) -> List[List[float]]:
@@ -160,28 +181,33 @@ def _extract_training_samples(
         return [[sx + (ex - sx) * (i / 15.0), sy + (ey - sy) * (i / 15.0)] for i in range(16)]
 
     def _pack_step(s: LeRobotV3TrajectoryEpisode, prev_act: int) -> Dict[str, Any]:
-        if s.image_bytes:
-            with Image.open(io.BytesIO(s.image_bytes)) as im:
-                rgb = im.convert("RGB")
-                if preserve_aspect:
-                    rgb = preserve_aspect_resize(rgb, max_w=1280, max_h=800)
-                elif rgb.size != (w_tgt, h_tgt):
-                    rgb = rgb.resize((w_tgt, h_tgt), Image.Resampling.BILINEAR)
-                arr = np.array(rgb, dtype=np.uint8).transpose(2, 0, 1)
-                img_t = torch.from_numpy(np.ascontiguousarray(arr)).float().div_(255.0)
+        if keep_encoded_rgb:
+            if not s.image_bytes:
+                raise ValueError(f"Missing RGB bytes for {s.episode_id} step {s.step_index}")
+            image = s.image_bytes
+        elif s.image_bytes:
+            rgb = _decode_sample_rgb(s.image_bytes, canvas_hw, preserve_aspect)
+            arr = np.array(rgb, dtype=np.uint8).transpose(2, 0, 1)
+            image = torch.from_numpy(np.ascontiguousarray(arr)).float().div_(255.0)
         elif s.image_tensor is not None:
-            img_t = s.image_tensor.detach().clone().float()
+            image = s.image_tensor.detach().clone().float()
         else:
-            img_t = torch.full((3, h_tgt, w_tgt), 0.5, dtype=torch.float32)
+            image = torch.full((3, h_tgt, w_tgt), 0.5, dtype=torch.float32)
 
-        tx = min(1.0, max(0.0, float(s.target_xy[0])))
-        ty = min(1.0, max(0.0, float(s.target_xy[1])))
+        end_tx = min(1.0, max(0.0, float(s.target_xy[0])))
+        end_ty = min(1.0, max(0.0, float(s.target_xy[1])))
         cpx = min(1.0, max(0.0, float(s.cursor_pre_xy[0])))
         cpy = min(1.0, max(0.0, float(s.cursor_pre_xy[1])))
+        tx, ty = resolve_pointer_target_xy(
+            int(s.action_kind),
+            (end_tx, end_ty),
+            (cpx, cpy),
+            getattr(s, "drag_trajectory_xy", ()),
+        )
         hw = float(bbox_half_width)
         bbox = [max(0.0, tx - hw), max(0.0, ty - hw), min(1.0, tx + hw), min(1.0, ty + hw)]
 
-        base_instr = (s.task_instruction or "Desktop step").strip()
+        base_instr = recorded_task_goal(s.task_instruction or "") or "Desktop step"
         if include_action_suffix and s.action_kind == 7 and s.typed_text:
             instr = f"{base_instr} [type: {s.typed_text}]"
         elif include_action_suffix and s.action_kind == 6 and s.typed_text:
@@ -189,9 +215,9 @@ def _extract_training_samples(
         else:
             instr = base_instr
 
-        sd = getattr(s, "scroll_delta", (0.0, 0.0)) or (0.0, 0.0)
+        sd = denoise_scroll_delta(getattr(s, "scroll_delta", (0.0, 0.0)))
         scroll_tgt = [max(-1.0, min(1.0, float(sd[0]) / 10.0)), max(-1.0, min(1.0, float(sd[1]) / 10.0))]
-        drag_tgt = _resample_drag(getattr(s, "drag_trajectory_xy", ()), (cpx, cpy), (tx, ty))
+        drag_tgt = _resample_drag(getattr(s, "drag_trajectory_xy", ()), (cpx, cpy), (end_tx, end_ty))
         txt_l = (s.typed_text or "").lower()
         mod_tgt = [
             1.0 if "shift" in txt_l else 0.0,
@@ -207,7 +233,7 @@ def _extract_training_samples(
             "step_index": s.step_index,
             "screen_width": int(s.screen_width),
             "screen_height": int(s.screen_height),
-            "image": img_t,
+            "image": image,
             "instruction": instr,
             "action_idx": int(s.action_kind),
             "prev_action_idx": int(prev_act),
@@ -239,9 +265,12 @@ def _extract_training_samples(
             previous_action = previous_by_episode.get(episode_id, len(ACTION_VOCAB_10))
             out.append(_pack_step(step, previous_action))
             action = int(step.action_kind)
-            previous_by_episode[episode_id] = (
-                action if 0 <= action < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
-            )
+            if motor_prior:
+                previous_by_episode[episode_id] = next_motor_prior(previous_action, action)
+            else:
+                previous_by_episode[episode_id] = (
+                    action if 0 <= action < len(ACTION_VOCAB_10) else len(ACTION_VOCAB_10)
+                )
         return out
 
     if not balance_classes:
@@ -450,15 +479,26 @@ def run_phase3_overfit_check(
     save_model_path: Optional[str] = None,
     include_action_suffix: bool = True,
     all_samples: bool = False,
+    eval_prior_context: str = "recorded",
+    max_pixels: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Runs Phase 3 Gate 3 mini-batch trajectory overfit on Golden LeRobot v3 episodes."""
+    if eval_prior_context not in ("recorded", "motor", "missing"):
+        raise ValueError("eval_prior_context must be 'recorded', 'motor' or 'missing'")
+    if max_pixels is not None and max_pixels <= 0:
+        raise ValueError("max_pixels must be positive")
+    if eval_prior_context != "recorded" and (not all_samples or not checkpoint_path or model_backend != "gui_actor_3b"):
+        raise ValueError(f"{eval_prior_context} prior context requires --all-samples and a GUI-Actor checkpoint")
     train_mod = _load_train_vla_module()
     QwenGUIActorModel = train_mod.QwenGUIActorModel
     load_checkpoint_into_model = train_mod.load_checkpoint_into_model
     from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
     from avcs.models.vla_cortex import RollingMemoryState
 
-    coverage = audit_recorded_coverage(dataset_paths, min_dpi_scale=min_dpi_scale)
+    coverage = audit_recorded_coverage(
+        dataset_paths, min_dpi_scale=min_dpi_scale,
+        require_decoded_frames=bool(checkpoint_path and not dry_run and torch.cuda.is_available()),
+    )
     episodes = coverage["episodes"]
     if not episodes:
         raise RuntimeError(f"Fail-closed Gate 3: No valid LeRobot v3 episodes found in {list(dataset_paths)}")
@@ -496,6 +536,7 @@ def run_phase3_overfit_check(
                     "run_id", "training_run_id", "epoch", "global_step", "created_at", "git_commit",
                     "windows_split_disjoint", "windows_episode_split_disjoint",
                     "windows_train_episode_ids", "windows_val_episode_ids",
+                    "training_max_pixels", "windows_prior_context",
                 )
                 if raw_meta.get(key) is not None
             }
@@ -516,6 +557,11 @@ def run_phase3_overfit_check(
                 raw_meta.get("rolling_kv_enabled")
                 or (isinstance(sd_keys, dict) and any(str(k).startswith("rolling_memory.") for k in sd_keys))
             )
+            ckpt_action_ctx_fusion = bool(
+                raw_meta.get("action_context_fusion_enabled")
+                or (isinstance(sd_keys, dict) and any(str(k).startswith("action_context_fusion.") for k in sd_keys))
+            )
+            ckpt_memory_recency_decay = float(raw_meta.get("memory_recency_decay", 1.0))
             ckpt_flow_drag = bool(
                 raw_meta.get("flow_drag_trained")
                 or (isinstance(sd_keys, dict) and any(str(k).startswith("drag_expert.") for k in sd_keys))
@@ -527,6 +573,12 @@ def run_phase3_overfit_check(
                 f"Could not verify requested checkpoint metadata: {checkpoint_path}: {exc}"
             ) from exc
 
+    if eval_prior_context != "recorded" and not ckpt_rolling_kv:
+        raise ValueError(f"{eval_prior_context} prior context requires a checkpoint with rolling memory enabled")
+
+    # The real GUI-Actor processor takes PIL images. Keep the episode corpus
+    # compressed on the host and expand only the current inference batch.
+    keep_encoded_rgb = bool(checkpoint_path and not use_dry and model_backend == "gui_actor_3b" and int(steps) == 0)
     samples = _extract_training_samples(
         episodes,
         max_samples=max_samples,
@@ -538,6 +590,8 @@ def run_phase3_overfit_check(
         require_episode_coverage=bool(checkpoint_path and int(steps) == 0),
         all_samples=all_samples,
         include_action_suffix=include_action_suffix,
+        keep_encoded_rgb=keep_encoded_rgb,
+        motor_prior=eval_prior_context == "motor",
     )
     if not samples:
         raise RuntimeError("Fail-closed Gate 3: Extracted 0 interactive steps from episodes.")
@@ -548,16 +602,24 @@ def run_phase3_overfit_check(
     eff_enable_drag = bool(ckpt_flow_drag or (int(steps) > 0 and has_drag_samples))
     eff_enable_scroll = bool(ckpt_scroll or (int(steps) > 0 and has_scroll_samples))
     eff_enable_key = bool(ckpt_key_payload or (int(steps) > 0 and has_key_samples))
+    checkpoint_pixels = checkpoint_metadata.get("training_max_pixels")
+    if checkpoint_pixels is not None and (
+        type(checkpoint_pixels) is not int or checkpoint_pixels <= 0
+    ):
+        raise ValueError("Checkpoint training_max_pixels must be a positive integer")
+    effective_max_pixels = max_pixels if max_pixels is not None else (checkpoint_pixels or 1_003_520)
 
     if model_backend == "gui_actor_3b":
         model = MSGUIActorSinglePassVLA(
             dry_run=use_dry,
-            max_pixels=1003520,
+            max_pixels=effective_max_pixels,
             lora_layers=0,
             train_pointer_head=True,
             enable_rolling_kv=ckpt_rolling_kv,
             enable_flow_drag=eff_enable_drag,
             enable_token_pruning=False,
+            enable_action_context_fusion=ckpt_action_ctx_fusion,
+            memory_recency_decay=ckpt_memory_recency_decay,
         )
         if checkpoint_path and not use_dry:
             load_checkpoint_into_model(model, checkpoint_path)
@@ -639,7 +701,7 @@ def run_phase3_overfit_check(
     subpixel_local_supervision = 0.0
 
     imgs_list = [s["image"] for s in samples]
-    uniform_shapes = len({tuple(im.shape) for im in imgs_list}) == 1
+    uniform_shapes = not keep_encoded_rgb and len({tuple(im.shape) for im in imgs_list}) == 1
     imgs = torch.stack(imgs_list, dim=0).to(device) if uniform_shapes else None
     queries = [s["instruction"] for s in samples]
     target_actions = torch.tensor([s["action_idx"] for s in samples], dtype=torch.long, device=device)
@@ -667,7 +729,19 @@ def run_phase3_overfit_check(
         has_lora = bool(getattr(model, "lora_config", None))
         mb = 1 if has_lora else 2
 
+    rgb_checked: Counter[str] = Counter()
+    rgb_nonuniform: Counter[str] = Counter()
+
     def _slice_imgs(s_idx: int, e_idx: int) -> Any:
+        if keep_encoded_rgb:
+            batch = []
+            for idx in range(s_idx, e_idx):
+                rgb = _decode_sample_rgb(imgs_list[idx], canvas_hw, use_preserve_aspect)
+                episode_id = samples[idx]["episode_id"]
+                rgb_checked[episode_id] += 1
+                rgb_nonuniform[episode_id] += int(any(lo != hi for lo, hi in rgb.getextrema()))
+                batch.append(rgb)
+            return batch
         if imgs is not None:
             return imgs[s_idx:e_idx]
         if e_idx - s_idx == 1:
@@ -786,12 +860,17 @@ def run_phase3_overfit_check(
                 sample_i = samples[s_idx]
                 eid = str(sample_i.get("episode_id") or "ep")
                 ms = eval_ep_memories.setdefault(eid, RollingMemoryState(max_history_steps=16))
+                if eval_prior_context == "missing":
+                    prev_action, cursor_pre = len(ACTION_VOCAB_10), [0.5, 0.5]
+                else:
+                    prev_action = int(sample_i.get("prev_action_idx", len(ACTION_VOCAB_10)))
+                    cursor_pre = sample_i.get("cursor_pre_xy", [0.5, 0.5])
                 eval_out = model(
                     _slice_imgs(s_idx, e_idx),
                     queries=queries[s_idx:e_idx],
                     memory_state=ms,
-                    prev_actions=torch.tensor([int(sample_i.get("prev_action_idx", 10))], dtype=torch.long, device=device),
-                    cursor_pre_xy=torch.tensor([sample_i.get("cursor_pre_xy", [0.5, 0.5])], dtype=torch.float32, device=device),
+                    prev_actions=torch.tensor([prev_action], dtype=torch.long, device=device),
+                    cursor_pre_xy=torch.tensor([cursor_pre], dtype=torch.float32, device=device),
                 )
             else:
                 eval_out = model(_slice_imgs(s_idx, e_idx), queries=queries[s_idx:e_idx])
@@ -1031,8 +1110,12 @@ def run_phase3_overfit_check(
             px_norm = float(sub_xy[idx, 0].item())
             py_norm = float(sub_xy[idx, 1].item())
 
-            rgb_np = (imgs_list[idx].detach().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
-            pil_img = Image.fromarray(rgb_np, mode="RGB")
+            if keep_encoded_rgb:
+                pil_img = _decode_sample_rgb(imgs_list[idx], canvas_hw, use_preserve_aspect)
+                rgb_np = np.asarray(pil_img)
+            else:
+                rgb_np = (imgs_list[idx].detach().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+                pil_img = Image.fromarray(rgb_np, mode="RGB")
             ih, iw = rgb_np.shape[0], rgb_np.shape[1]
 
             dec = kernel.authorize(
@@ -1109,6 +1192,10 @@ def run_phase3_overfit_check(
         "modifier_acc_pct": round((mod_hits / max(1, key_eval_samples)) * 100.0, 2) if key_eval_samples else None,
     }
 
+    interaction_actions = set(ACTION_VOCAB_10) - {"wait", "mouse_move"}
+    interaction_count = sum(sum(confusion_counts.get(name, {}).values()) for name in interaction_actions)
+    interaction_correct = sum(confusion_counts.get(name, {}).get(name, 0) for name in interaction_actions)
+    interaction_waits = sum(confusion_counts.get(name, {}).get("wait", 0) for name in interaction_actions)
     report = {
         "phase": "phase3_gate3_overfit_check",
         "model_backend": model_backend,
@@ -1128,7 +1215,10 @@ def run_phase3_overfit_check(
             "class_balanced" if class_balanced else "sequential_prefix"
         ),
         "preserve_aspect": bool(use_preserve_aspect),
+        "max_pixels": effective_max_pixels if model_backend == "gui_actor_3b" else None,
         "rolling_kv_enabled": bool(ckpt_rolling_kv),
+        "evaluation_prior_context": eval_prior_context if ckpt_rolling_kv and mb == 1 else "unused",
+        "evaluation_action_suffix_enabled": include_action_suffix,
         "flow_drag_enabled": bool(ckpt_flow_drag),
         "micro_batch_size": mb,
         "episode_count": coverage["episode_count"],
@@ -1140,6 +1230,10 @@ def run_phase3_overfit_check(
         "overfit_samples": n_samples,
         "training_samples": n_samples if int(steps) > 0 else 0,
         "evaluation_samples": n_samples,
+        "evaluated_rgb_by_episode": {
+            eid: {"decoded_frames": count, "spatially_nonuniform_frames": rgb_nonuniform[eid]}
+            for eid, count in sorted(rgb_checked.items())
+        } if keep_encoded_rgb else None,
         "training_episode_ids": report_training_episode_ids,
         "evaluation_episode_ids": evaluated_episode_ids,
         "train_eval_episode_overlap": episode_overlap,
@@ -1179,6 +1273,12 @@ def run_phase3_overfit_check(
         "initial_loss": round(losses[0], 4) if losses else 0.0,
         "final_loss": round(losses[-1], 4) if losses else 0.0,
         "action_type_acc_pct": round(action_acc, 2),
+        "interaction_action_accuracy": {
+            "samples": interaction_count,
+            "correct": interaction_correct,
+            "predicted_wait": interaction_waits,
+            "accuracy_pct": round(100.0 * interaction_correct / interaction_count, 2) if interaction_count else None,
+        },
         "macro_action_recall_pct": round(macro_recall, 2),
         "per_primitive_recall": per_primitive_recall,
         "confusion_matrix": {gt: dict(sorted(preds.items())) for gt, preds in sorted(confusion_counts.items())},
@@ -1246,6 +1346,10 @@ def main() -> None:
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--no-class-balanced", action="store_true", help="Disable stratified/class-weighted action loss")
     parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes to avoid label leakage during eval")
+    parser.add_argument("--eval-prior-context", choices=["recorded", "motor", "missing"], default="recorded",
+                        help="Use previous label, last motor command across waits, or unknown action and centered cursor.")
+    parser.add_argument("--max-pixels", type=int, default=None,
+                        help="GUI-Actor pixel budget. Defaults to the checkpoint's recorded training budget when available.")
     parser.add_argument("--min-dpi-scale", type=float, default=None)
     parser.add_argument("--export-overlays-dir", type=str, default=None, help="Optional directory to export annotated PNG overlays")
     parser.add_argument("--export-overlays-count", type=int, default=15, help="Maximum overlay PNGs to export (default: 15)")
@@ -1272,6 +1376,8 @@ def main() -> None:
         save_model_path=args.save_model,
         include_action_suffix=not args.no_action_suffix,
         all_samples=args.all_samples,
+        eval_prior_context=args.eval_prior_context,
+        max_pixels=args.max_pixels,
     )
     status = "PASS" if res["gate3_passed"] else "FAIL"
     loss_str = (

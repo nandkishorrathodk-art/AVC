@@ -1,8 +1,85 @@
 import importlib.util
 import json
 from pathlib import Path
+import runpy
+import zipfile
 
 import pytest
+
+
+def test_v14_eval_verifies_rgb_counts_and_protocol(tmp_path: Path):
+    kernel = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                "kaggle/kernels/step4_windows_gate3_eval/run_kernel.py"))
+    verify = kernel["verify_report"]
+    steps = kernel["EXPECTED_STEPS"]
+    assert len(steps) == 16 and sum(steps.values()) == 1042
+    actions = kernel["EXPECTED_ACTIONS"]
+    assert len(actions) == 10 and sum(actions.values()) == 1042
+    report = {
+        "checkpoint_provenance": {"sha256": kernel["EXPECTED_SHA256"]},
+        "sampling_mode": "all_sequential_steps", "checkpoint_loaded": True,
+        "training_performed": False, "dry_run": False, "model_backend": "gui_actor_3b",
+        "held_out_validation_passed": True, "micro_batch_size": 1,
+        "evaluation_action_suffix_enabled": False, "evaluation_prior_context": "recorded",
+        "max_pixels": 752640, "evaluation_episode_ids": sorted(steps),
+        "episode_count": 16, "evaluation_samples": 1042,
+        "evaluated_rgb_by_episode": {
+            eid: {"decoded_frames": n, "spatially_nonuniform_frames": n}
+            for eid, n in steps.items()
+        },
+        "per_primitive_recall": {
+            name: {"total": support, "correct": support, "recall_pct": 100.0}
+            for name, support in actions.items()
+        },
+        "confusion_matrix": {name: {name: support} for name, support in actions.items()},
+    }
+    verify(report)
+    for field, bad in (
+        ("evaluated_rgb_by_episode", None), ("checkpoint_provenance", {}),
+        ("max_pixels", 1003520), ("evaluation_action_suffix_enabled", True),
+        ("evaluation_prior_context", "missing"), ("training_performed", True),
+        ("held_out_validation_passed", False), ("evaluation_samples", 1041),
+        ("per_primitive_recall", {}), ("confusion_matrix", {"stop": {"stop": 5}}),
+    ):
+        with pytest.raises(RuntimeError):
+            verify({**report, field: bad})
+    report["evaluated_rgb_by_episode"][min(steps)]["spatially_nonuniform_frames"] -= 1
+    with pytest.raises(RuntimeError, match="RGB coverage"):
+        verify(report)
+    (tmp_path / "code.py").write_text("x = 1")
+    digest = kernel["source_digest"](tmp_path)
+    (tmp_path / "code.py").write_text("x = 2")
+    assert kernel["source_digest"](tmp_path) != digest
+
+
+@pytest.mark.parametrize("layout", ["tree", "archive"])
+def test_v14_resolves_pinned_source_in_both_kaggle_mount_layouts(tmp_path, layout):
+    kernel = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                "kaggle/kernels/step4_windows_gate3_eval/run_kernel.py"))
+    input_root = tmp_path / "input"
+    input_root.mkdir()
+    scratch = tmp_path / "scratch"
+    root = input_root / "avcs_source" if layout == "tree" else tmp_path / "fixture"
+    root.mkdir()
+    (root / "script.py").write_bytes(b"print(1)\n")
+    digest = kernel["source_digest"](root)
+    (root / "SOURCE_REVISION").write_text(digest, encoding="utf-8")
+    if layout == "archive":
+        archive = input_root / "avcs_source.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            for file in root.iterdir():
+                output.write(file, arcname=f"avcs_source/{file.name}")
+    resolved = kernel["resolve_source"](input_root, scratch, digest)
+    assert (resolved / "script.py").read_bytes() == b"print(1)\n"
+    if layout == "archive":
+        with zipfile.ZipFile(archive, "a") as output:
+            output.writestr("avcs_source/../../escape.py", "broken")
+        with pytest.raises(RuntimeError, match="Invalid evaluator source entry"):
+            kernel["resolve_source"](input_root, scratch, digest)
+    else:
+        (root / "script.py").write_text("tampered", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="digest mismatch"):
+            kernel["resolve_source"](input_root, scratch, digest)
 
 
 def _load_runner():
@@ -94,12 +171,58 @@ def test_step4_training_options_default_to_lora_and_trainable_pointer():
         "backbone_lr": 3e-5,
         "head_warmup_steps": 50,
         "freeze_pointer_head": False,
+        "mouse_move_cap": None,
+        "class_weight_mode": "sqrt",
+        "weight_action": None,
+        "action_context_fusion": False,
+        "detach_action_from_backbone": False,
+        "action_focal_gamma": 0.0,
+        "memory_recency_decay": 1.0,
     }
     assert options == [
         "--lora-layers", "8", "--lora-r", "16", "--lr", "0.0003",
+        "--class-weight-mode", "sqrt",
         "--head-warmup-steps", "50", "--backbone-lr", "3e-05",
     ]
     assert "--freeze-pointer-head" not in options
+
+
+def test_step4_training_options_support_v16_balancing_and_move_cap_overrides():
+    runner = _load_runner()
+    config, options = runner.build_step4_training_options({
+        "AVCS_STEP4_MOUSE_MOVE_CAP": "8",
+        "AVCS_STEP4_CLASS_WEIGHT_MODE": "inverse",
+        "AVCS_STEP4_WEIGHT_ACTION": "5.0",
+        "AVCS_STEP4_ACTION_CONTEXT_FUSION": "1",
+        "AVCS_STEP4_DETACH_ACTION": "1",
+        "AVCS_STEP4_ACTION_FOCAL_GAMMA": "1.5",
+        "AVCS_STEP4_MEMORY_RECENCY_DECAY": "0.6",
+    })
+    assert config["mouse_move_cap"] == 8
+    assert config["class_weight_mode"] == "inverse"
+    assert config["weight_action"] == 5.0
+    assert config["action_context_fusion"] is True
+    assert config["detach_action_from_backbone"] is True
+    assert config["action_focal_gamma"] == 1.5
+    assert config["memory_recency_decay"] == 0.6
+    assert ["--mouse-move-cap", "8"] == options[options.index("--mouse-move-cap"):options.index("--mouse-move-cap") + 2]
+    assert ["--class-weight-mode", "inverse"] == options[options.index("--class-weight-mode"):options.index("--class-weight-mode") + 2]
+    assert ["--weight-action", "5.0"] == options[options.index("--weight-action"):options.index("--weight-action") + 2]
+    assert "--enable-action-context-fusion" in options
+    assert "--detach-action-from-backbone" in options
+    assert ["--action-focal-gamma", "1.5"] == options[options.index("--action-focal-gamma"):options.index("--action-focal-gamma") + 2]
+    assert ["--memory-recency-decay", "0.6"] == options[options.index("--memory-recency-decay"):options.index("--memory-recency-decay") + 2]
+
+    for bad_env in (
+        {"AVCS_STEP4_MOUSE_MOVE_CAP": "0"},
+        {"AVCS_STEP4_CLASS_WEIGHT_MODE": "bogus"},
+        {"AVCS_STEP4_WEIGHT_ACTION": "-1.0"},
+        {"AVCS_STEP4_ACTION_FOCAL_GAMMA": "-0.5"},
+        {"AVCS_STEP4_MEMORY_RECENCY_DECAY": "0.0"},
+        {"AVCS_STEP4_MEMORY_RECENCY_DECAY": "1.5"},
+    ):
+        with pytest.raises(ValueError):
+            runner.build_step4_training_options(bad_env)
 
 
 def test_step4_training_options_allow_explicit_warmup_and_backbone_lr_override():
@@ -289,7 +412,10 @@ def test_step4_materialize_validation_demo_dirs_from_multi_episode_corpus(tmp_pa
     val_dir = Path(val_dirs[0])
     manifest = json.loads((val_dir / "meta" / "recording_manifest.json").read_text(encoding="utf-8"))
     assert manifest["episode_id"] == "ep_val"
-    assert (val_dir / "videos" / "chunk-000" / "ep_val.mp4").exists()
+    staged_video = val_dir / "videos" / "chunk-000" / "ep_val.mp4"
+    assert staged_video.resolve().is_relative_to(val_dir.resolve())
+    (vid_dir / "ep_val.mp4").unlink()
+    assert staged_video.read_bytes() == b"fake-mp4-val"
     assert not (val_dir / "videos" / "chunk-000" / "ep_train.mp4").exists()
     loaded = pq.read_table(val_dir / "data" / "chunk-000" / "file-000.parquet")
     assert loaded["episode_id"].to_pylist() == ["ep_val"]

@@ -16,6 +16,16 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 MAX_QUERY_BYTES = 128
 
+_RECORDING_STOP_SUFFIX = re.compile(
+    r"(?:^|[.,;!]\s+)(?:then\s+)?press\s+ctrl\s*\+\s*(?:alt\s*\+\s*x|shift\s*\+\s*f12)[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def recorded_task_goal(instruction: str) -> str:
+    """Remove a trailing recorder stop instruction from a model prompt."""
+    return _RECORDING_STOP_SUFFIX.sub("", instruction.strip()).strip()
+
 
 def encode_queries(queries: Sequence[str], max_length: int = MAX_QUERY_BYTES) -> torch.Tensor:
     tensors = []
@@ -543,7 +553,7 @@ class TrajectoryCleaner:
         undo_window_ns: int = 1_500_000_000,  # 1.5s
         retain_recovery_fraction: float = 0.0,
     ) -> Tuple[List[LeRobotV3TrajectoryEpisode], int]:
-        """Quarantines misclicks followed by Ctrl+Z/Esc/undo within 1.5s.
+        """Quarantines pointer actions followed by an explicit undo within 1.5s.
 
         Optionally retains a bounded fraction (e.g. 0.12) of clean undo-recovery pairs
         tagged with `is_recovery_step=True` per Roadmap Stage 3 recovery preservation.
@@ -552,13 +562,18 @@ class TrajectoryCleaner:
             return [], 0
         pairs: List[Tuple[int, int]] = []
         for i, step in enumerate(steps):
-            is_undo = (step.action_kind == 6) and (
-                step.typed_text.lower() in ("ctrl+z", "cmd+z", "undo", "esc", "escape")
-                or any(k in step.hotkey_ids for k in (29, 41))
+            # Escape routinely closes a deliberately opened context menu. A
+            # numeric key alone also lacks the modifier needed to identify undo.
+            label = step.typed_text.strip().lower()
+            is_undo = step.action_kind == 6 and (
+                label in ("ctrl+z", "cmd+z", "undo")
+                or (step.is_recovery_step and label in ("esc", "escape"))
             )
             if is_undo and i > 0:
                 for j in range(i - 1, -1, -1):
                     prior = steps[j]
+                    if prior.episode_id != step.episode_id or prior.action_kind not in (0, 1, 2, 3, 4, 8):
+                        break
                     if step.action_event_ns - prior.action_event_ns <= undo_window_ns:
                         if prior.action_kind in (0, 1, 2, 4):
                             pairs.append((j, i))
@@ -1561,10 +1576,15 @@ def save_lerobot_v3_shards(
 def load_lerobot_v3_shards(
     root_dir: Union[str, Path],
     decode_video_frames: bool = True,
+    *,
+    require_decoded_frames: bool = False,
 ) -> List[List[LeRobotV3TrajectoryEpisode]]:
     """Loads LeRobot v3.0 chunked Parquet/MP4 or JSONL shards back into grouped episodes."""
     import base64
     import io
+
+    if require_decoded_frames and not decode_video_frames:
+        raise ValueError("require_decoded_frames requires video decoding")
 
     root = Path(root_dir)
     data_dir = root / "data"
@@ -1595,6 +1615,8 @@ def load_lerobot_v3_shards(
                 if not vid_path.is_relative_to(root_resolved):
                     raise ValueError(f"Unsafe video_relpath escapes shard root {root_resolved}: {rel!r}")
                 if not vid_path.is_file():
+                    if require_decoded_frames:
+                        raise FileNotFoundError(f"Missing LeRobot video: {vid_path}")
                     continue
                 cap = cv2.VideoCapture(str(vid_path))
                 frames_jpg: List[bytes] = []
@@ -1617,8 +1639,11 @@ def load_lerobot_v3_shards(
                         frames_jpg.append(buf.getvalue())
                 cap.release()
                 video_frame_cache[rel] = frames_jpg
-        except Exception:
-            pass
+        except ValueError:
+            raise
+        except Exception as exc:
+            if require_decoded_frames:
+                raise RuntimeError(f"Could not decode LeRobot videos under {root}: {exc}") from exc
 
     grouped: Dict[str, List[LeRobotV3TrajectoryEpisode]] = {}
     for row in rows:
@@ -1629,11 +1654,61 @@ def load_lerobot_v3_shards(
         elif vid_rel and vid_rel in video_frame_cache:
             cached_list = video_frame_cache[vid_rel]
             if cached_list:
-                f_idx = QADoctor.patch_lerobot_3513([int(row.get("video_frame_index", 0))], len(cached_list))[0]
+                requested_index = int(row.get("video_frame_index", 0))
+                if require_decoded_frames and not 0 <= requested_index < len(cached_list):
+                    raise RuntimeError(
+                        f"Frame {requested_index} is missing from {root / vid_rel} "
+                        f"({len(cached_list)} decoded frames)"
+                    )
+                f_idx = QADoctor.patch_lerobot_3513([requested_index], len(cached_list))[0]
                 row["image_bytes"] = cached_list[f_idx]
+        if require_decoded_frames and not row.get("image_bytes"):
+            raise RuntimeError(
+                f"Missing RGB frame in {root}: episode {row.get('episode_id')}, step {row.get('step_index')}"
+            )
         ep_step = LeRobotV3TrajectoryEpisode.from_dict(row)
         grouped.setdefault(ep_step.episode_id, []).append(ep_step)
     return list(grouped.values())
+
+
+def resolve_pointer_target_xy(
+    action_kind: int,
+    target_xy: Sequence[float],
+    cursor_pre_xy: Sequence[float],
+    drag_trajectory_xy: Sequence[Sequence[float]] = (),
+) -> Tuple[float, float]:
+    """Return the normalized pointer-attention target for a recorded step.
+
+    `native_recorder` stores the `left_up` release endpoint in `target_xy` for
+    `drag_start` (action kind 4), while `drag_trajectory_xy[0]` / `cursor_pre_xy`
+    is the handle where the drag actually begins. The drag expert continues to
+    supervise the full trajectory ending at `target_xy`.
+    """
+    if int(action_kind) == 4:
+        if drag_trajectory_xy and len(drag_trajectory_xy[0]) >= 2:
+            raw_x, raw_y = drag_trajectory_xy[0][0], drag_trajectory_xy[0][1]
+        else:
+            raw_x, raw_y = cursor_pre_xy[0], cursor_pre_xy[1]
+    else:
+        raw_x, raw_y = target_xy[0], target_xy[1]
+    return (
+        min(1.0, max(0.0, float(raw_x))),
+        min(1.0, max(0.0, float(raw_y))),
+    )
+
+
+def denoise_scroll_delta(
+    scroll_delta: Optional[Sequence[float]],
+    axis_ratio: float = 0.35,
+) -> Tuple[float, float]:
+    """Zero minor lateral trackpad jitter `dx` when `|dx| < axis_ratio * |dy|`."""
+    if not scroll_delta or len(scroll_delta) < 2:
+        return (0.0, 0.0)
+    dx = float(scroll_delta[0])
+    dy = float(scroll_delta[1])
+    if abs(dx) < float(axis_ratio) * abs(dy):
+        dx = 0.0
+    return (dx, dy)
 
 
 class ContiguousEpisodeShardSampler(Sampler[int]):

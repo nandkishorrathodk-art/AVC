@@ -216,6 +216,8 @@ def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
         "train_pointer_head": not bool(payload.get("pointer_frozen", True)),
         "enable_rolling_kv": bool(payload.get("rolling_kv_enabled", False)),
         "enable_flow_drag": bool(payload.get("flow_drag_trained", False)),
+        "enable_action_context_fusion": bool(payload.get("action_context_fusion_enabled", False)),
+        "memory_recency_decay": float(payload.get("memory_recency_decay", 1.0)),
         # Token pruning is intentionally disabled until trained weights exist.
         "enable_token_pruning": False,
         "train_token_pruner": False,
@@ -682,6 +684,10 @@ def run_evaluation(
                     )
                 if not checkpoint_load.get("loaded_tensors"):
                     raise RuntimeError("Checkpoint loader restored zero tensors")
+                if torch.cuda.is_available() and hasattr(model, "merge_lora_weights"):
+                    merged_cnt = model.merge_lora_weights()
+                    if merged_cnt:
+                        print(f"Merged {merged_cnt} LoRA projections into base weights for eval.")
                 model.to(device).eval()
                 print(
                     "Restored checkpoint with matching topology "
@@ -1096,7 +1102,11 @@ def main():
     parser.add_argument("--max-pixels", type=int, default=560 * 896, help="Max visual pixels for Qwen2.5-VL processor (default: 501760; 0=uncapped)")
     parser.add_argument("--allow-untrained", action="store_true", help="Explicitly allow evaluating un-finetuned weights if --checkpoint is missing")
     parser.add_argument("--legacy-ms-generate", action="store_true", help="Use upstream gui_actor.inference(use_placeholder=True) generate() wrapper instead of 0-generate single-pass")
+    parser.add_argument("--disable-fp16-guards", action="store_true", help="Disable per-layer FP16 clamp hooks for A/B latency benchmarking on CUDA")
     args = parser.parse_args()
+
+    if args.disable_fp16_guards:
+        os.environ["AVCS_FP16_GUARDS"] = "0"
 
     use_native = False if args.resize_canvas else args.native_size
     run_evaluation(
