@@ -16,7 +16,8 @@ import os
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -100,6 +101,10 @@ class FastVLAInferenceEngine:
         reject_ambiguous_pointer: bool = False,
         enable_event_memory: bool = False,
         event_memory_max_events: int = 32,
+        clip_frames: int = 1,
+        clip_history_max_pixels: int = 0,
+        enable_clip_kv_compression: bool = False,
+        clip_kv_keep_ratio: float = 0.45,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -145,6 +150,25 @@ class FastVLAInferenceEngine:
         self.enable_event_memory = bool(enable_event_memory)
         self.event_memory_max_events = max(2, int(event_memory_max_events))
         self._session_event_memories: OrderedDict[str, Any] = OrderedDict()
+        if int(clip_frames) < 1:
+            raise ValueError("clip_frames must be >= 1")
+        if int(clip_history_max_pixels) < 0:
+            raise ValueError("clip_history_max_pixels must be >= 0")
+        if not 0.0 < float(clip_kv_keep_ratio) <= 1.0:
+            raise ValueError("clip_kv_keep_ratio must be in (0, 1]")
+        self.clip_frames = int(clip_frames)
+        self.clip_history_max_pixels = int(clip_history_max_pixels)
+        self.enable_clip_kv_compression = bool(enable_clip_kv_compression)
+        self.clip_kv_keep_ratio = float(clip_kv_keep_ratio)
+        self._session_clip_frames: OrderedDict[str, deque] = OrderedDict()
+        self._session_clip_last_seq: Dict[str, Any] = {}
+        self._clip_kv_compressor: Optional[Any] = None
+        if self.enable_clip_kv_compression and self.clip_frames > 1:
+            from avcs.models.gui_kv import GUIKVCompressor
+            self._clip_kv_compressor = GUIKVCompressor(
+                keep_ratio=self.clip_kv_keep_ratio,
+                latest_frame_keep_ratio=1.0,
+            )
 
         self.session_memories: OrderedDict[str, RollingMemoryState] = OrderedDict()
         self._session_cursors: Dict[str, Tuple[int, Tuple[float, float]]] = {}
@@ -337,6 +361,10 @@ class FastVLAInferenceEngine:
         collect_stage_timings: bool = False,
         backbone_dtype: Optional[str] = None,
         compile_backbone: bool = False,
+        clip_frames: int = 1,
+        clip_history_max_pixels: int = 0,
+        enable_clip_kv_compression: bool = False,
+        clip_kv_keep_ratio: float = 0.45,
     ) -> "FastVLAInferenceEngine":
         """Constructs a production FastVLAInferenceEngine from a trained Step-6.2/Step-3 LoRA/head checkpoint."""
         return cls(
@@ -361,6 +389,10 @@ class FastVLAInferenceEngine:
             collect_stage_timings=collect_stage_timings,
             backbone_dtype=backbone_dtype,
             compile_backbone=compile_backbone,
+            clip_frames=clip_frames,
+            clip_history_max_pixels=clip_history_max_pixels,
+            enable_clip_kv_compression=enable_clip_kv_compression,
+            clip_kv_keep_ratio=clip_kv_keep_ratio,
         )
 
     def _build_default_model(
@@ -736,6 +768,37 @@ class FastVLAInferenceEngine:
             else:
                 self._session_lock_users[session_id] = remaining
 
+    def push_clip_frame(
+        self,
+        session_id: str,
+        image: Union[Image.Image, np.ndarray, bytes],
+        *,
+        frame_seq: Optional[Union[int, str]] = None,
+    ) -> int:
+        """Buffer an arrival-order decoded frame into the session's multi-frame clip ring.
+
+        No-op unless ``clip_frames > 1`` and ``session_id`` is provided. Deduplicates
+        consecutive pushes carrying the same non-None ``frame_seq``.
+        """
+        if self.clip_frames <= 1 or not session_id:
+            return 0
+        pil_img = self._to_native_pil(image).copy()
+        with self._memory_lock:
+            dq = self._session_clip_frames.get(session_id)
+            if dq is None or dq.maxlen != self.clip_frames:
+                while len(self._session_clip_frames) >= self._max_sessions:
+                    evicted_id, _ = self._session_clip_frames.popitem(last=False)
+                    self._session_clip_last_seq.pop(evicted_id, None)
+                dq = deque(maxlen=self.clip_frames)
+                self._session_clip_frames[session_id] = dq
+            else:
+                self._session_clip_frames.move_to_end(session_id)
+            if frame_seq is None or self._session_clip_last_seq.get(session_id) != frame_seq:
+                dq.append(pil_img)
+                if frame_seq is not None:
+                    self._session_clip_last_seq[session_id] = frame_seq
+            return len(dq)
+
     def act(
         self,
         image: Union[Image.Image, np.ndarray, bytes],
@@ -744,15 +807,20 @@ class FastVLAInferenceEngine:
         canvas_h: Optional[int] = None,
         session_id: Optional[str] = None,
         motor_context: Optional[MotorContext] = None,
+        frame_seq: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Run one observation, optionally conditioned on client-confirmed motor history."""
-        if self.enable_rolling_kv and session_id:
+        if (self.enable_rolling_kv or self.clip_frames > 1) and session_id:
             session_lock = self._acquire_session_inference_lock(session_id)
             try:
-                return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id, motor_context)
+                return self._act_unlocked(
+                    image, instruction, canvas_w, canvas_h, session_id, motor_context, frame_seq=frame_seq
+                )
             finally:
                 self._release_session_inference_lock(session_id, session_lock)
-        return self._act_unlocked(image, instruction, canvas_w, canvas_h, session_id, motor_context)
+        return self._act_unlocked(
+            image, instruction, canvas_w, canvas_h, session_id, motor_context, frame_seq=frame_seq
+        )
 
     def _act_unlocked(
         self,
@@ -762,6 +830,7 @@ class FastVLAInferenceEngine:
         canvas_h: Optional[int],
         session_id: Optional[str],
         motor_context: Optional[MotorContext] = None,
+        frame_seq: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Run one forward step; caller serializes shared session state when needed."""
         t0 = time.perf_counter()
@@ -780,13 +849,62 @@ class FastVLAInferenceEngine:
                 sp_kwargs["memory_state"] = mem_state
                 sp_kwargs["prev_actions"] = torch.tensor([prev_act_idx], dtype=torch.long, device=self.device)
                 sp_kwargs["cursor_pre_xy"] = torch.tensor([prev_xy], dtype=torch.float32, device=self.device)
+            use_clip_ctx = (
+                self.clip_frames > 1
+                and bool(session_id)
+                and hasattr(self.model, "forward_clip")
+            )
+            clip_snapshot: Optional[List[Image.Image]] = None
+            if use_clip_ctx and session_id is not None:
+                with self._memory_lock:
+                    dq = self._session_clip_frames.get(session_id)
+                    if dq is None or dq.maxlen != self.clip_frames:
+                        while len(self._session_clip_frames) >= self._max_sessions:
+                            evicted_id, _ = self._session_clip_frames.popitem(last=False)
+                            self._session_clip_last_seq.pop(evicted_id, None)
+                        dq = deque(maxlen=self.clip_frames)
+                        self._session_clip_frames[session_id] = dq
+                    else:
+                        self._session_clip_frames.move_to_end(session_id)
+                    if frame_seq is None or self._session_clip_last_seq.get(session_id) != frame_seq:
+                        dq.append(pil_img.copy())
+                        if frame_seq is not None:
+                            self._session_clip_last_seq[session_id] = frame_seq
+                    clip_snapshot = list(dq)
+            comp_arg = (
+                self._clip_kv_compressor
+                if (
+                    use_clip_ctx
+                    and self._clip_kv_compressor is not None
+                    and not getattr(self.model, "dry_run", False)
+                )
+                else None
+            )
             with torch.no_grad():
                 try:
-                    out = self.model([pil_img], queries=[instruction], **sp_kwargs)
+                    if use_clip_ctx and clip_snapshot is not None:
+                        out = self.model.forward_clip(
+                            [clip_snapshot],
+                            queries=[instruction],
+                            history_max_pixels=self.clip_history_max_pixels,
+                            kv_compressor=comp_arg,
+                            **sp_kwargs,
+                        )
+                    else:
+                        out = self.model([pil_img], queries=[instruction], **sp_kwargs)
                 except Exception as exc:
                     if not self._restore_eager_backbone_on_compile_error(exc):
                         raise
-                    out = self.model([pil_img], queries=[instruction], **sp_kwargs)
+                    if use_clip_ctx and clip_snapshot is not None:
+                        out = self.model.forward_clip(
+                            [clip_snapshot],
+                            queries=[instruction],
+                            history_max_pixels=self.clip_history_max_pixels,
+                            kv_compressor=comp_arg,
+                            **sp_kwargs,
+                        )
+                    else:
+                        out = self.model([pil_img], queries=[instruction], **sp_kwargs)
         else:
             # 1. Preprocess & Turbo JPEG decode
             tensor, (in_w, in_h) = self.preprocess_image(image)
@@ -1140,6 +1258,15 @@ class FastVLAInferenceEngine:
             "precision": self.precision,
             "cuda_graph": self._cuda_graph_active,
         }
+        if self.clip_frames > 1 and isinstance(out, dict) and out.get("latest_frame_anchored"):
+            counts = out.get("clip_frame_counts") or []
+            raw_kv_st = out.get("kv_stats")
+            res["clip_frame_count"] = int(counts[0]) if counts else 0
+            res["latest_frame_anchored"] = bool(out.get("latest_frame_anchored"))
+            res["total_clip_visual_token_count"] = out.get("total_clip_visual_token_count")
+            res["clip_kv_stats"] = (
+                asdict(raw_kv_st) if (raw_kv_st is not None and is_dataclass(raw_kv_st)) else None
+            )
         if isinstance(out, dict) and "compiled_devices" in out:
             res["ov_device"] = out.get("ov_device", self.ov_device)
             res["compiled_devices"] = out["compiled_devices"]
@@ -1158,6 +1285,8 @@ class FastVLAInferenceEngine:
                 self.session_memories.pop(session_id, None)
                 self._session_cursors.pop(session_id, None)
                 self._session_event_memories.pop(session_id, None)
+                self._session_clip_frames.pop(session_id, None)
+                self._session_clip_last_seq.pop(session_id, None)
         finally:
             self._release_session_inference_lock(session_id, lock)
 

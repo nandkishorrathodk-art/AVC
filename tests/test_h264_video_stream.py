@@ -208,3 +208,72 @@ def test_run_live_agent_defaults_to_h264rgb_stream_codec(monkeypatch, tmp_path) 
     )
     assert start.call_args.kwargs["stream_codec"] == "h264rgb"
     assert json.loads(report_path.read_text(encoding="utf-8"))["stream_codec"] == "h264rgb"
+
+
+def test_ws_stream_clip_ring_dedupe_and_load_fast_engine_flags() -> None:
+    from fastapi.testclient import TestClient
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.runtime import vla_server
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    # 1. Intermediate push_clip_frame dedupes matching frame_seq during act().
+    dummy = MSGUIActorSinglePassVLA(dry_run=True, query_dim=32, backbone_hidden_dim=64)
+    eng = FastVLAInferenceEngine(model=dummy, precision="fp32", clip_frames=3)
+    f1 = _synthetic_desktop_frame(1, 64, 64)
+    f2 = _synthetic_desktop_frame(2, 64, 64)
+    f3 = _synthetic_desktop_frame(3, 64, 64)
+    assert eng.push_clip_frame("s_dedupe", f1, frame_seq=1) == 1
+    assert eng.push_clip_frame("s_dedupe", f2, frame_seq=2) == 2
+    assert eng.push_clip_frame("s_dedupe", f3, frame_seq=3) == 3
+    assert eng.push_clip_frame("s_dedupe", f3, frame_seq=3) == 3  # duplicate push ignored
+    res_d = eng.act(f3, instruction="Click", session_id="s_dedupe", frame_seq=3)
+    assert res_d["clip_frame_count"] == 3
+    assert len(eng._session_clip_frames["s_dedupe"]) == 3
+    # Verify earliest pushed frame f1 was NOT evicted by a duplicate append of f3.
+    first_px = eng._session_clip_frames["s_dedupe"][0].getpixel((0, 0))
+    last_px = eng._session_clip_frames["s_dedupe"][2].getpixel((0, 0))
+    assert first_px == tuple(int(c) for c in f1[0, 0])
+    assert last_px == tuple(int(c) for c in f3[0, 0])
+
+    # 2. End-to-end /ws/stream pushes decoded H.264 frames without double-appending.
+    orig_handler = vla_server._custom_inference_handler
+    orig_engine = vla_server._fast_engine
+    vla_server.set_api_key(None)
+    vla_server._custom_inference_handler = None
+    vla_server.set_fast_engine(eng)
+    try:
+        w, h = 160, 120
+        with H264StreamEncoder(w, h, fps=30, codec="libx264rgb", gop_size=60) as enc:
+            nal1, _ = enc.encode_frame(_synthetic_desktop_frame(1, w, h))
+            nal2, _ = enc.encode_frame(_synthetic_desktop_frame(2, w, h))
+            client = TestClient(vla_server.app)
+            with client.websocket_connect("/ws/stream?session_id=ws_clip_t") as ws:
+                ws.send_bytes(pack_h264_packet(nal1, {
+                    "seq": 100, "h264_seq": 1, "width": w, "height": h, "is_keyframe": True,
+                }))
+                r1 = ws.receive_json()
+                assert r1["clip_frame_count"] == 1
+                assert r1["latest_frame_anchored"] is True
+                ws.send_bytes(pack_h264_packet(nal2, {
+                    "seq": 101, "h264_seq": 2, "width": w, "height": h, "is_keyframe": False,
+                }))
+                r2 = ws.receive_json()
+                assert r2["clip_frame_count"] == 2
+                assert len(eng._session_clip_frames["ws_clip_t"]) == 2
+
+        # 3. load_fast_vla_engine forwards clip flags cleanly.
+        loaded = vla_server.load_fast_vla_engine(
+            dry_run=True,
+            clip_frames=3,
+            clip_history_max_pixels=50176,
+            enable_clip_kv_compression=True,
+            clip_kv_keep_ratio=0.4,
+        )
+        assert loaded.clip_frames == 3
+        assert loaded.clip_history_max_pixels == 50176
+        assert loaded.enable_clip_kv_compression is True
+        assert loaded.clip_kv_keep_ratio == 0.4
+        assert loaded._clip_kv_compressor is not None
+    finally:
+        vla_server._custom_inference_handler = orig_handler
+        vla_server.set_fast_engine(orig_engine)

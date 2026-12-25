@@ -219,6 +219,10 @@ def load_fast_vla_engine(
     min_peak_probability: float = 0.75,
     enable_rolling_kv: bool = True,
     compile_backbone: bool = False,
+    clip_frames: int = 1,
+    clip_history_max_pixels: int = 0,
+    enable_clip_kv_compression: bool = False,
+    clip_kv_keep_ratio: float = 0.45,
     dry_run: bool = False,
 ) -> Any:
     """Loads single-pass FastVLAInferenceEngine and registers it with the server."""
@@ -236,6 +240,10 @@ def load_fast_vla_engine(
             enable_rolling_kv=bool(enable_rolling_kv),
             model_backend=model_backend,
             compile_backbone=bool(compile_backbone),
+            clip_frames=int(clip_frames),
+            clip_history_max_pixels=int(clip_history_max_pixels),
+            enable_clip_kv_compression=bool(enable_clip_kv_compression),
+            clip_kv_keep_ratio=float(clip_kv_keep_ratio),
         )
     else:
         engine = FastVLAInferenceEngine(
@@ -248,6 +256,10 @@ def load_fast_vla_engine(
             enable_rolling_kv=bool(enable_rolling_kv),
             model_backend=model_backend,
             compile_backbone=bool(compile_backbone),
+            clip_frames=int(clip_frames),
+            clip_history_max_pixels=int(clip_history_max_pixels),
+            enable_clip_kv_compression=bool(enable_clip_kv_compression),
+            clip_kv_keep_ratio=float(clip_kv_keep_ratio),
         )
     set_fast_engine(engine)
     return engine
@@ -264,6 +276,10 @@ def _run_startup_initialization() -> None:
         device_env = os.environ.get("VLA_DEVICE") or None
         min_peak = float(os.environ.get("VLA_MIN_PEAK_PROB", "0.75"))
         compile_env = os.environ.get("VLA_COMPILE", "0") == "1"
+        clip_frames_env = int(os.environ.get("AVCS_CLIP_FRAMES", "1"))
+        clip_hist_px_env = int(os.environ.get("AVCS_CLIP_HISTORY_MAX_PIXELS", "0"))
+        clip_kv_env = os.environ.get("AVCS_CLIP_KV_COMPRESSION", "0") == "1"
+        clip_kv_ratio_env = float(os.environ.get("AVCS_CLIP_KV_KEEP_RATIO", "0.45"))
         logger.info(
             "[STARTUP] Loading single-pass FastVLAInferenceEngine (%s)...",
             ckpt_env or "base_model_only",
@@ -276,6 +292,10 @@ def _run_startup_initialization() -> None:
             max_pixels=max_px,
             min_peak_probability=min_peak,
             compile_backbone=compile_env,
+            clip_frames=clip_frames_env,
+            clip_history_max_pixels=clip_hist_px_env,
+            enable_clip_kv_compression=clip_kv_env,
+            clip_kv_keep_ratio=clip_kv_ratio_env,
             dry_run=False,
         )
         return
@@ -358,6 +378,7 @@ def run_inference_with_prefill(
     canvas_h: int = 800,
     session_id: Optional[str] = None,
     motor_context: Optional[MotorContext] = None,
+    clip_frame_seq: Optional[Union[int, str]] = None,
 ) -> Dict[str, Any]:
     """Executes model inference using Assistant Prefill for zero syntax error and minimal latency."""
     global _custom_inference_handler, _model, _processor, _device, _cuda_graph_runner, _fast_engine
@@ -375,9 +396,12 @@ def run_inference_with_prefill(
     # 2. Fast VLA Production Inference Engine (Sub-350ms path)
     if _fast_engine is not None:
         try:
+            act_kwargs: Dict[str, Any] = {"session_id": session_id}
             if motor_context is not None:
-                return _fast_engine.act(image, instruction, canvas_w, canvas_h, session_id=session_id, motor_context=motor_context)
-            return _fast_engine.act(image, instruction, canvas_w, canvas_h, session_id=session_id)
+                act_kwargs["motor_context"] = motor_context
+            if clip_frame_seq is not None:
+                act_kwargs["frame_seq"] = clip_frame_seq
+            return _fast_engine.act(image, instruction, canvas_w, canvas_h, **act_kwargs)
         except Exception as exc:
             logger.warning(f"FastVLA engine execution error ({exc}); failing closed to WAIT.")
             latency_ms = max(0.01, (time.perf_counter() - t0) * 1000.0)
@@ -560,22 +584,38 @@ class AsyncInferencePipeline:
         t_decode_ms: float = 0.0,
         session_id: Optional[str] = None,
         motor_context: Optional[MotorContext] = None,
+        clip_frame_seq: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Executes inference off the event loop, reporting granular latency telemetry."""
         loop = asyncio.get_running_loop()
         t_queue_start = time.perf_counter()
 
-        # Run inference in worker thread pool without blocking asyncio loop
-        result = await loop.run_in_executor(
-            self.executor,
-            run_inference_with_prefill,
-            image,
-            instruction,
-            canvas_w,
-            canvas_h,
-            session_id,
-            motor_context,
-        )
+        # Run inference in worker thread pool without blocking asyncio loop.
+        # Keep the 6-argument call unchanged when clip_frame_seq is unset so
+        # legacy /act and /ws/act handlers taking positional *args stay intact.
+        if clip_frame_seq is not None:
+            result = await loop.run_in_executor(
+                self.executor,
+                run_inference_with_prefill,
+                image,
+                instruction,
+                canvas_w,
+                canvas_h,
+                session_id,
+                motor_context,
+                clip_frame_seq,
+            )
+        else:
+            result = await loop.run_in_executor(
+                self.executor,
+                run_inference_with_prefill,
+                image,
+                instruction,
+                canvas_w,
+                canvas_h,
+                session_id,
+                motor_context,
+            )
 
         queue_ms = (time.perf_counter() - t_queue_start) * 1000.0 - result.get("latency_ms", 0.0)
         queue_ms = max(0.0, queue_ms)
@@ -997,7 +1037,20 @@ async def websocket_h264_stream(
 
     latest_event = asyncio.Event()
     latest_item: Optional[
-        Tuple[Any, str, int, int, Optional[Union[int, str]], float, str, Optional[MotorContext], float, bool, int]
+        Tuple[
+            Any,
+            str,
+            int,
+            int,
+            Optional[Union[int, str]],
+            float,
+            str,
+            Optional[MotorContext],
+            float,
+            bool,
+            int,
+            Optional[Union[int, str]],
+        ]
     ] = None
     frames_coalesced = 0
     closed = False
@@ -1020,7 +1073,7 @@ async def websocket_h264_stream(
                 if closed:
                     break
                 continue
-            rgb_arr, inst, cw, ch, seq, received_at, item_sess_id, motor_ctx, dec_ms, is_key, h264_len = item
+            rgb_arr, inst, cw, ch, seq, received_at, item_sess_id, motor_ctx, dec_ms, is_key, h264_len, wire_seq = item
             resolved = motor_ctx.resolved_seq if motor_ctx is not None else None
             if pending_action is not None:
                 expected_session, expected_seq = pending_action
@@ -1050,6 +1103,7 @@ async def websocket_h264_stream(
                     t_decode_ms=dec_ms,
                     session_id=item_sess_id,
                     motor_context=motor_ctx,
+                    clip_frame_seq=wire_seq,
                 )
                 if motor_ctx is not None:
                     res["motor_context_seq"] = motor_ctx.seq
@@ -1146,6 +1200,13 @@ async def websocket_h264_stream(
                     })
                     continue
 
+                if _fast_engine is not None and getattr(_fast_engine, "clip_frames", 1) > 1:
+                    await loop.run_in_executor(
+                        decode_executor,
+                        lambda sid=req_sess_id, arr=rgb_arr, ws=wire_seq: _fast_engine.push_clip_frame(
+                            sid, arr, frame_seq=ws
+                        ),
+                    )
                 if latest_item is not None:
                     frames_coalesced += 1
                 latest_item = (
@@ -1160,6 +1221,7 @@ async def websocket_h264_stream(
                     dec_ms,
                     is_key,
                     len(nal_bytes),
+                    wire_seq,
                 )
                 latest_event.set()
             elif "text" in message and message["text"]:
@@ -1208,6 +1270,30 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--compile", action="store_true", help="Attempt torch.compile on backbone")
     parser.add_argument(
+        "--clip-frames",
+        type=int,
+        default=int(os.environ.get("AVCS_CLIP_FRAMES", "1")),
+        help="Multi-frame clip window size for forward_clip() (1 keeps single-frame default)",
+    )
+    parser.add_argument(
+        "--clip-history-max-pixels",
+        type=int,
+        default=int(os.environ.get("AVCS_CLIP_HISTORY_MAX_PIXELS", "0")),
+        help="Optional pixel cap for historical frames only (0 preserves full max_pixels)",
+    )
+    parser.add_argument(
+        "--clip-kv-compression",
+        action="store_true",
+        default=os.environ.get("AVCS_CLIP_KV_COMPRESSION", "0") == "1",
+        help="Enable eval-only GUI-KV compression on multi-frame clips (latest frame protected)",
+    )
+    parser.add_argument(
+        "--clip-kv-keep-ratio",
+        type=float,
+        default=float(os.environ.get("AVCS_CLIP_KV_KEEP_RATIO", "0.45")),
+        help="Historical-frame KV retention ratio when --clip-kv-compression is enabled",
+    )
+    parser.add_argument(
         "--base-model-only",
         action="store_true",
         help="Load untouched microsoft/GUI-Actor-3B-Qwen2.5-VL without a custom .pt checkpoint",
@@ -1239,6 +1325,10 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
             max_pixels=args.max_pixels,
             min_peak_probability=args.min_peak_prob,
             compile_backbone=bool(args.compile),
+            clip_frames=int(args.clip_frames),
+            clip_history_max_pixels=int(args.clip_history_max_pixels),
+            enable_clip_kv_compression=bool(args.clip_kv_compression),
+            clip_kv_keep_ratio=float(args.clip_kv_keep_ratio),
             dry_run=args.dry_run,
         )
 
