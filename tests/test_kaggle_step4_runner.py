@@ -178,6 +178,16 @@ def test_step4_training_options_default_to_lora_and_trainable_pointer():
         "detach_action_from_backbone": False,
         "action_focal_gamma": 0.0,
         "memory_recency_decay": 1.0,
+        "temporal_residual_decay": 1.0,
+        "normalize_masked_loss": False,
+        "enable_stp_aux": False,
+        "weight_stp_aux": 0.25,
+        "weight_verifiable_reward": 0.0,
+        "reward_distance_sigma": 0.05,
+        "exclude_mouse_move_spatial_loss": False,
+        "guard_score_mode": "macro_recall",
+        "freeze_spatial_keep_lora": False,
+        "resume_checkpoint": None,
     }
     assert options == [
         "--lora-layers", "8", "--lora-r", "16", "--lr", "0.0003",
@@ -250,6 +260,20 @@ def test_step4_training_options_reject_frozen_lora_and_zero_backbone_lr():
             "AVCS_STEP4_LORA_LAYERS": "8",
             "AVCS_STEP4_BACKBONE_LR": "0",
         })
+    with pytest.raises(ValueError, match="cannot be combined"):
+        runner.build_step4_training_options({
+            "AVCS_STEP4_FREEZE_SPATIAL_KEEP_LORA": "1",
+            "AVCS_STEP4_FREEZE_POINTER_HEAD": "1",
+            "AVCS_STEP4_LORA_LAYERS": "0",
+        })
+    cfg, opts = runner.build_step4_training_options({
+        "AVCS_STEP4_FREEZE_SPATIAL_KEEP_LORA": "1",
+        "AVCS_STEP4_RESUME_CHECKPOINT": "/kaggle/input/job-b/gui_actor_step6_2_best.pt",
+    })
+    assert cfg["freeze_spatial_keep_lora"] is True
+    assert cfg["resume_checkpoint"] == "/kaggle/input/job-b/gui_actor_step6_2_best.pt"
+    assert "--freeze-spatial-keep-lora" in opts
+    assert "--resume-checkpoint" in opts
 
 
 def test_step4_hides_action_payload_suffix_for_training_and_heldout_eval():
@@ -320,6 +344,15 @@ def test_step4_data_options_enable_grounding_replay_by_default_and_allow_opt_out
     })
     assert custom_cache["cache_dir"] == "/tmp/avcs-cache"
     assert custom_cache_options[:2] == ["--cache-dir", "/tmp/avcs-cache"]
+
+    div_cfg, div_opts = runner.build_step4_data_options({
+        "AVCS_STEP4_GROUNDING_REPLAY_SAMPLES": "5000",
+        "AVCS_STEP4_MAX_ELEMENTS_PER_IMAGE": "3",
+    })
+    assert div_cfg["max_elements_per_image"] == 3
+    assert ["--max-elements-per-image", "3"] == div_opts[div_opts.index("--max-elements-per-image"):div_opts.index("--max-elements-per-image") + 2]
+    with pytest.raises(ValueError, match=">= 1"):
+        runner.build_step4_data_options({"AVCS_STEP4_MAX_ELEMENTS_PER_IMAGE": "0"})
 
 
 def test_step4_data_options_reject_empty_cache_directory():

@@ -1102,6 +1102,7 @@ class GroundingDataset(Dataset):
         mouse_move_cap_per_ep: int = 12,
         subgoal_dropout: float = 0.5,
         include_action_suffix: bool = True,
+        exclude_mouse_move_spatial_loss: bool = False,
     ) -> None:
         self.target_size = target_size
         self.allow_synthetic_fallback = allow_synthetic_fallback
@@ -1112,6 +1113,7 @@ class GroundingDataset(Dataset):
         self.mouse_move_cap_per_ep = max(1, int(mouse_move_cap_per_ep))
         self.subgoal_dropout = min(1.0, max(0.0, float(subgoal_dropout)))
         self.include_action_suffix = bool(include_action_suffix)
+        self.exclude_mouse_move_spatial_loss = bool(exclude_mouse_move_spatial_loss)
         self._prompt_rng = random.Random(42)
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
@@ -1570,7 +1572,8 @@ class GroundingDataset(Dataset):
                         getattr(s, "drag_trajectory_xy", ()),
                     )
                     bbox = [max(0.0, tx - 0.03), max(0.0, ty - 0.03), min(1.0, tx + 0.03), min(1.0, ty + 0.03)]
-                    is_spatial_action = int(s.action_kind) in (0, 1, 2, 3, 4)
+                    spatial_kinds = (0, 1, 2, 4) if self.exclude_mouse_move_spatial_loss else (0, 1, 2, 3, 4)
+                    is_spatial_action = int(s.action_kind) in spatial_kinds
 
                     raw_sd = denoise_scroll_delta(getattr(s, "scroll_delta", None))
                     sd_x = max(-1.0, min(1.0, float(raw_sd[0]) / 10.0))
@@ -2156,11 +2159,17 @@ class GroundingDataset(Dataset):
                     ("macos", "desktop_domain/macos_splited.json", "desktop_domain/macos_images.zip"),
                     ("linux", "desktop_domain/linux_splited.json", "desktop_domain/linux_images.zip"),
                 )
-                for split_name, json_rel, zip_rel in atlas_splits:
+                for split_idx, (split_name, json_rel, zip_rel) in enumerate(atlas_splits):
                     remaining = max_samples - len(ingested)
                     if remaining <= 0:
                         break
-                    print(f"[HF-CLEAN] Downloading OS-Atlas {split_name} desktop split (need {remaining} more)...", flush=True)
+                    splits_left = len(atlas_splits) - split_idx
+                    split_target = (
+                        math.ceil(remaining / float(splits_left))
+                        if max_samples >= 2000 and splits_left > 1
+                        else remaining
+                    )
+                    print(f"[HF-CLEAN] Downloading OS-Atlas {split_name} desktop split (target<={split_target}, remaining={remaining})...", flush=True)
                     json_local = hf_hub_download(
                         repo_id="OS-Copilot/OS-Atlas-data",
                         repo_type="dataset",
@@ -2175,7 +2184,7 @@ class GroundingDataset(Dataset):
                         json_path=json_local,
                         zip_path=zip_local,
                         split_name=split_name,
-                        max_to_add=remaining,
+                        max_to_add=split_target,
                         max_elements_per_image=max_elements_per_image,
                         elements_per_img=elements_per_img,
                     )
@@ -2906,9 +2915,11 @@ def load_checkpoint_into_model(
         expected_offset_keys = {
             key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
         }
-        model.subpixel_offset_weights_loaded = bool(
-            expected_offset_keys and expected_offset_keys.issubset(cleaned_state.keys())
-        )
+        has_offset_keys = bool(expected_offset_keys and expected_offset_keys.issubset(cleaned_state.keys()))
+        if "subpixel_offset_weights_loaded" in ckpt:
+            model.subpixel_offset_weights_loaded = bool(ckpt["subpixel_offset_weights_loaded"]) and has_offset_keys
+        else:
+            model.subpixel_offset_weights_loaded = has_offset_keys
     if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
         model.backbone.multi_patch_pointer_head.float()
     pruner_loaded = (
@@ -3641,13 +3652,32 @@ def run_ddp_training(
     detach_action_from_backbone: bool = False,
     action_focal_gamma: float = 0.0,
     memory_recency_decay: float = 1.0,
+    temporal_residual_decay: float = 1.0,
+    normalize_masked_loss: bool = False,
+    enable_stp_aux: bool = False,
+    weight_stp_aux: float = 0.25,
+    weight_verifiable_reward: float = 0.0,
+    reward_distance_sigma: float = 0.05,
+    exclude_mouse_move_spatial_loss: bool = False,
+    guard_score_mode: str = "macro_recall",
+    freeze_spatial_keep_lora: bool = False,
 ) -> None:
+    if guard_score_mode not in ("macro_recall", "balanced_wilson"):
+        raise ValueError(f"guard_score_mode must be 'macro_recall' or 'balanced_wilson', got {guard_score_mode!r}")
     if mouse_move_cap is not None and int(mouse_move_cap) < 1:
         raise ValueError("mouse_move_cap must be >= 1")
     if float(action_focal_gamma) < 0.0:
         raise ValueError("action_focal_gamma must be >= 0")
     if not 0.0 < float(memory_recency_decay) <= 1.0:
         raise ValueError("memory_recency_decay must be in (0, 1]")
+    if not 0.0 < float(temporal_residual_decay) <= 1.0:
+        raise ValueError("temporal_residual_decay must be in (0, 1]")
+    if float(weight_stp_aux) < 0.0:
+        raise ValueError("weight_stp_aux must be >= 0")
+    if float(weight_verifiable_reward) < 0.0:
+        raise ValueError("weight_verifiable_reward must be >= 0")
+    if float(reward_distance_sigma) < 0.0:
+        raise ValueError("reward_distance_sigma must be >= 0")
     pinned_validation_ids = None
     if windows_validation_ids is not None:
         pinned_validation_ids = json.loads(Path(windows_validation_ids).read_text(encoding="utf-8"))
@@ -3691,6 +3721,7 @@ def run_ddp_training(
         ),
         subgoal_dropout=subgoal_dropout,
         include_action_suffix=include_action_suffix,
+        exclude_mouse_move_spatial_loss=exclude_mouse_move_spatial_loss,
     )
     if int(min_grounding_replay_samples) > 0:
         min_images = max(1, math.ceil(int(min_grounding_replay_samples) / max(1, max_elements_per_image)))
@@ -3808,6 +3839,7 @@ def run_ddp_training(
             enable_action_context_fusion=enable_action_context_fusion,
             detach_action_from_backbone=detach_action_from_backbone,
             memory_recency_decay=float(memory_recency_decay),
+            temporal_residual_decay=float(temporal_residual_decay),
         )
     else:
         model = QwenGUIActorModel(
@@ -3829,6 +3861,30 @@ def run_ddp_training(
             print(
                 f"[RESUME] Restored {resume_meta['loaded_tensors']} tensors from {resume_checkpoint} "
                 f"(source_epoch={resumed_epoch}, head_missing={len(resume_meta['head_missing'])}, unexpected={len(resume_meta['unexpected'])})",
+                flush=True,
+            )
+
+    if freeze_spatial_keep_lora:
+        frozen_spatial_prefixes = (
+            "backbone.multi_patch_pointer_head.",
+            "subpixel_offset_head.",
+            "temporal_residual_head.",
+        )
+        frozen_cnt = 0
+        for p_name, param in model.named_parameters():
+            if ".lora_" in p_name or p_name.startswith(frozen_spatial_prefixes):
+                param.requires_grad = False
+                frozen_cnt += param.numel()
+        if hasattr(model, "backbone") and hasattr(model.backbone, "multi_patch_pointer_head"):
+            model.backbone.multi_patch_pointer_head.eval()
+        if hasattr(model, "subpixel_offset_head"):
+            model.subpixel_offset_head.eval()
+        if hasattr(model, "temporal_residual_head") and model.temporal_residual_head is not None:
+            model.temporal_residual_head.eval()
+        if rank == 0:
+            print(
+                f"[FREEZE-SPATIAL-KEEP-LORA] Froze {frozen_cnt:,} pointer/LoRA/subpixel/temporal_residual params "
+                "while preserving loaded LoRA projections for exact grounding parity.",
                 flush=True,
             )
 
@@ -3988,7 +4044,7 @@ def run_ddp_training(
     # When RollingKVMemory is active with frozen pointer head, temporal_residual_head
     # stays trainable and must still receive spatial supervision (multi_patch_pointer_head
     # parameters stay frozen via requires_grad=False).
-    supervise_pointer_path = (not freeze_pointer_head) or use_rolling_kv
+    supervise_pointer_path = (not freeze_pointer_head and not freeze_spatial_keep_lora) or (use_rolling_kv and not freeze_spatial_keep_lora)
     eff_weight_action = (
         float(weight_action)
         if weight_action is not None
@@ -4006,6 +4062,34 @@ def run_ddp_training(
         enable_key_payload=enable_key_payload,
         action_focal_gamma=float(action_focal_gamma),
     )
+    stp_aux_model: Optional[nn.Module] = None
+    if enable_stp_aux and float(weight_stp_aux) > 0.0:
+        from avcs.models.stp_gui import STPTransitionModel
+        qdim_stp = int(getattr(model.module if hasattr(model, "module") else model, "query_dim", 512))
+        stp_aux_model = STPTransitionModel(
+            state_dim=qdim_stp, ctx_dim=0, num_actions=10, latent_dim=128, hidden_dim=256
+        ).to(device)
+        optimizer.add_param_group({"params": list(stp_aux_model.parameters()), "lr": learning_rate})
+        if rank == 0:
+            logger.info(
+                "[STP-AUX] Enabled joint forward+inverse transition head (state_dim=%d, weight=%.3f)",
+                qdim_stp,
+                float(weight_stp_aux),
+            )
+    verifiable_reward_fn: Optional[nn.Module] = None
+    if float(weight_verifiable_reward) > 0.0:
+        from avcs.models.vla_cortex import VerifiableGUIRewardLoss
+        verifiable_reward_fn = VerifiableGUIRewardLoss(
+            group_size=4,
+            distance_sigma=float(reward_distance_sigma),
+            kl_beta=0.0,
+        ).to(device)
+        if rank == 0:
+            logger.info(
+                "[SE-GUI-REWARD] Enabled VerifiableGUIRewardLoss (weight=%.3f, sigma=%.3f)",
+                float(weight_verifiable_reward),
+                float(reward_distance_sigma),
+            )
 
     save_path = Path(save_dir)
     if rank == 0:
@@ -4021,6 +4105,22 @@ def run_ddp_training(
     )
     total_batches_per_epoch = len(dataloader)
     total_steps_per_epoch = max(1, math.ceil(max(1, total_batches_per_epoch) / accum_batches))
+    action_mask_norm_factor = 1.0
+    spatial_mask_norm_factor = 1.0
+    if normalize_masked_loss and len(train_dataset.samples) > 0:
+        n_tot = float(len(train_dataset.samples))
+        n_act_on = sum(1 for smp in train_dataset.samples if float(smp.get("action_loss_mask", 1.0)) > 0.0)
+        n_sp_on = sum(1 for smp in train_dataset.samples if float(smp.get("spatial_loss_mask", 1.0)) > 0.0)
+        if n_act_on > 0:
+            action_mask_norm_factor = min(5.0, max(1.0, n_tot / float(n_act_on)))
+        if n_sp_on > 0:
+            spatial_mask_norm_factor = min(5.0, max(1.0, n_tot / float(n_sp_on)))
+        if rank == 0:
+            logger.info(
+                "[MASKED-LOSS-NORM] Enabled: action_active=%d/%d (scale=%.3fx), spatial_active=%d/%d (scale=%.3fx)",
+                n_act_on, int(n_tot), action_mask_norm_factor,
+                n_sp_on, int(n_tot), spatial_mask_norm_factor,
+            )
     for epoch in range(1, epochs + 1):
         if sampler is not None:
             sampler.set_epoch(epoch)
@@ -4035,10 +4135,12 @@ def run_ddp_training(
         epoch_w_coord_l2 = 0.0
         epoch_w_action = 0.0
         epoch_patch_acc = 0.0
+        epoch_sp_steps = 0
         win_loss = 0.0
         win_patch_ce = 0.0
         win_coord_l1 = 0.0
         win_patch_acc = 0.0
+        win_sp_steps = 0
         win_steps = 0
         step_count = 0
         valid_step_count = 0
@@ -4047,6 +4149,9 @@ def run_ddp_training(
         data_t0 = time.time()
 
         optimizer.zero_grad()
+        stp_prev_ep_id: Optional[str] = None
+        stp_prev_ctx: Optional[torch.Tensor] = None
+        stp_prev_act: Optional[int] = None
         acc_loss = 0.0
         acc_patch_ce = 0.0
         acc_coord_l1 = 0.0
@@ -4055,6 +4160,7 @@ def run_ddp_training(
         acc_w_coord_l2 = 0.0
         acc_w_action = 0.0
         acc_patch_acc = 0.0
+        acc_sp_cnt = 0
         acc_micro_cnt = 0
         acc_ok_local = True
         acc_overflow_any = False
@@ -4189,9 +4295,67 @@ def run_ddp_training(
                     loss = loss_dict["loss"]
                     loss_finite = bool(torch.isfinite(loss).item())
                     micro_ok_local = (not step_overflow) and loss_finite
+                    if stp_aux_model is not None:
+                        cur_ctx_t = outputs.get("context") if isinstance(outputs, dict) else None
+                        ep_key_stp = (
+                            str(ep_ids[s]) if (ep_ids is not None and s < len(ep_ids) and (e - s) == 1) else None
+                        )
+                        is_win_row = (sub_act_mask is None) or bool((sub_act_mask.reshape(-1) > 0.0).all().item())
+                        if (
+                            micro_ok_local
+                            and is_win_row
+                            and ep_key_stp is not None
+                            and cur_ctx_t is not None
+                            and cur_ctx_t.shape[0] == 1
+                        ):
+                            cur_ctx_f = cur_ctx_t.float()
+                            if (
+                                stp_prev_ep_id == ep_key_stp
+                                and stp_prev_ctx is not None
+                                and stp_prev_act is not None
+                                and 0 <= stp_prev_act < 10
+                            ):
+                                diff_norm = float((cur_ctx_f.detach() - stp_prev_ctx).abs().mean().item())
+                                chg_t = torch.tensor([1.0 if diff_norm > 0.01 else 0.0], device=device)
+                                act_prev_t = torch.tensor([stp_prev_act], device=device, dtype=torch.long)
+                                stp_out = stp_aux_model.compute_loss(
+                                    stp_prev_ctx,
+                                    cur_ctx_f,
+                                    act_prev_t,
+                                    chg_t,
+                                    w_policy=0.0,
+                                    w_inverse=0.6,
+                                    w_forward=0.5,
+                                    w_change=0.5,
+                                )
+                                loss = loss + float(weight_stp_aux) * stp_out.total_loss
+                            else:
+                                loss = loss + 0.0 * sum(p.sum() for p in stp_aux_model.parameters())
+                            stp_prev_ep_id = ep_key_stp
+                            stp_prev_ctx = cur_ctx_f.detach()
+                            stp_prev_act = int(sub_actions[0].item())
+                        else:
+                            loss = loss + 0.0 * sum(p.sum() for p in stp_aux_model.parameters())
+                            if ep_key_stp != stp_prev_ep_id:
+                                stp_prev_ep_id = None
+                                stp_prev_ctx = None
+                                stp_prev_act = None
+                    if verifiable_reward_fn is not None and micro_ok_local:
+                        vr_out = verifiable_reward_fn(
+                            outputs["action_logits"],
+                            sub_actions,
+                            pred_coords=outputs.get("subpixel_coords", outputs.get("target_coords")),
+                            target_coords=sub_coords,
+                            target_bboxes=sub_bboxes,
+                            spatial_mask=sub_sp_mask,
+                            action_loss_mask=sub_act_mask,
+                        )
+                        loss = loss + float(weight_verifiable_reward) * vr_out["loss"]
                     local_offset_frac = loss_dict.get("subpixel_local_supervision_frac")
                     if (
                         micro_ok_local
+                        and supervise_pointer_path
+                        and float(criterion.weight_subpixel_offset) > 0.0
                         and torch.is_tensor(local_offset_frac)
                         and float(local_offset_frac.detach().item()) > 0.0
                     ):
@@ -4199,15 +4363,27 @@ def run_ddp_training(
 
                     # Always run backward through sanitized zeroed forward outputs on overflow
                     # (avoid IEEE 754 NaN * 0.0 = NaN while satisfying DDP graph tracking).
-                    backward_loss = (
-                        loss * loss_scale
-                        if micro_ok_local
-                        else (
+                    if micro_ok_local:
+                        if normalize_masked_loss:
+                            sp_part = (
+                                loss_dict.get("weighted_patch_ce", 0.0)
+                                + loss_dict.get("weighted_coord", 0.0)
+                                + loss_dict.get("weighted_subpixel_offset", 0.0)
+                                + (float(criterion.weight_pruner) * loss_dict.get("loss_pruner", 0.0))
+                            )
+                            act_part = loss - sp_part
+                            backward_loss = (
+                                act_part * (loss_scale * action_mask_norm_factor)
+                                + sp_part * (loss_scale * spatial_mask_norm_factor)
+                            )
+                        else:
+                            backward_loss = loss * loss_scale
+                    else:
+                        backward_loss = (
                             (torch.nan_to_num(outputs["action_logits"], nan=0.0, posinf=0.0, neginf=0.0) * 0.0).sum()
                             + (torch.nan_to_num(outputs["target_coords"], nan=0.0, posinf=0.0, neginf=0.0) * 0.0).sum()
                             + (torch.nan_to_num(outputs["attn_logits"], nan=0.0, posinf=0.0, neginf=0.0) * 0.0).sum()
                         )
-                    )
                     backward_loss.backward()
 
                 if micro_ok_local:
@@ -4218,7 +4394,9 @@ def run_ddp_training(
                     acc_w_coord_l1 += loss_dict.get("weighted_coord_l1", torch.tensor(0.0)).item()
                     acc_w_coord_l2 += loss_dict.get("weighted_coord_l2", torch.tensor(0.0)).item()
                     acc_w_action += loss_dict.get("weighted_action", torch.tensor(0.0)).item()
-                    acc_patch_acc += loss_dict.get("patch_top1_acc", torch.tensor(0.0)).item()
+                    if sub_sp_mask is None or bool((sub_sp_mask.reshape(-1) > 0.0).any().item()):
+                        acc_patch_acc += loss_dict.get("patch_top1_acc", torch.tensor(0.0)).item()
+                        acc_sp_cnt += 1
                     acc_micro_cnt += 1
                 else:
                     acc_ok_local = False
@@ -4257,8 +4435,6 @@ def run_ddp_training(
                 step_loss = acc_loss / m_div
                 step_patch_ce = acc_patch_ce / m_div
                 step_coord_l1 = acc_coord_l1 / m_div
-                step_patch_acc = acc_patch_acc / m_div
-
                 epoch_loss += step_loss
                 epoch_patch_ce += step_patch_ce
                 epoch_coord_l1 += step_coord_l1
@@ -4266,11 +4442,13 @@ def run_ddp_training(
                 epoch_w_coord_l1 += acc_w_coord_l1 / m_div
                 epoch_w_coord_l2 += acc_w_coord_l2 / m_div
                 epoch_w_action += acc_w_action / m_div
-                epoch_patch_acc += step_patch_acc
+                epoch_patch_acc += acc_patch_acc
+                epoch_sp_steps += acc_sp_cnt
                 win_loss += step_loss
                 win_patch_ce += step_patch_ce
                 win_coord_l1 += step_coord_l1
-                win_patch_acc += step_patch_acc
+                win_patch_acc += acc_patch_acc
+                win_sp_steps += acc_sp_cnt
                 win_steps += 1
                 valid_step_count += 1
             else:
@@ -4296,6 +4474,7 @@ def run_ddp_training(
             acc_w_coord_l2 = 0.0
             acc_w_action = 0.0
             acc_patch_acc = 0.0
+            acc_sp_cnt = 0
             acc_micro_cnt = 0
             acc_ok_local = True
             acc_overflow_any = False
@@ -4317,7 +4496,7 @@ def run_ddp_training(
                 print(
                     f"[{ts}] [Epoch {epoch}/{epochs} | Step {step_count}/{total_steps_per_epoch}] "
                     f"Loss: {win_loss / w_denom:.4f} (ep {epoch_loss / denom:.4f}) | "
-                    f"Patch CE: {win_patch_ce / w_denom:.4f} (Acc: {(win_patch_acc / w_denom) * 100:.1f}%, ep {(epoch_patch_acc / denom) * 100:.1f}%) | "
+                    f"Patch CE: {win_patch_ce / w_denom:.4f} (Acc: {(win_patch_acc / max(1, win_sp_steps)) * 100:.1f}%, ep {(epoch_patch_acc / max(1, epoch_sp_steps)) * 100:.1f}%) | "
                     f"Coord L1: {win_coord_l1 / w_denom:.4f} | "
                     f"NaN_skips: {nan_skip_count} | {sec_per_step:.2f}s/step (data={data_time:.2f}s){vram_suffix} | ETA: {eta_min:.1f}m",
                     flush=True,
@@ -4326,6 +4505,7 @@ def run_ddp_training(
                 win_patch_ce = 0.0
                 win_coord_l1 = 0.0
                 win_patch_acc = 0.0
+                win_sp_steps = 0
                 win_steps = 0
 
             data_t0 = time.time()
@@ -4342,7 +4522,7 @@ def run_ddp_training(
         avg_w_action = epoch_w_action / denom
         w_sum = avg_w_patch_ce + avg_w_coord_l1 + avg_w_coord_l2 + avg_w_action
         patch_pct = (avg_w_patch_ce / max(avg_loss, 1e-6)) * 100.0
-        avg_patch_acc = (epoch_patch_acc / denom) * 100.0
+        avg_patch_acc = (epoch_patch_acc / max(1, epoch_sp_steps)) * 100.0
         elapsed = time.time() - t0
         if rank == 0:
             print(
@@ -4370,6 +4550,7 @@ def run_ddp_training(
             local_sharp_hits = 0
             local_sub_hits = 0
             local_patch_hits = 0
+            local_sp_total = 0
             local_total = 0
             local_loss_acc = 0.0
             local_batches = 0
@@ -4427,7 +4608,16 @@ def run_ddp_training(
                         sharp_coords = v_out["target_coords"]
 
                     b_cnt = sub_coords.shape[0]
+                    sp_flags = (
+                        (v_sp_mask.reshape(-1) > 0.0).tolist()
+                        if (v_sp_mask is not None and v_sp_mask.numel() == b_cnt)
+                        else [True] * b_cnt
+                    )
+                    sp_cnt_b = 0
                     for b_i in range(b_cnt):
+                        if not sp_flags[b_i]:
+                            continue
+                        sp_cnt_b += 1
                         bx1, by1, bx2, by2 = (
                             v_bboxes[b_i, 0].item(),
                             v_bboxes[b_i, 1].item(),
@@ -4443,12 +4633,14 @@ def run_ddp_training(
                         if (x_min <= px <= x_max) and (y_min <= py <= y_max):
                             local_sub_hits += 1
 
-                    local_patch_hits += int((v_loss_dict.get("patch_top1_acc", 0.0) * b_cnt).round().item())
+                    if sp_cnt_b > 0:
+                        local_patch_hits += int((v_loss_dict.get("patch_top1_acc", 0.0) * sp_cnt_b).round().item())
+                        local_sp_total += sp_cnt_b
                     local_total += b_cnt
 
             if is_distributed:
                 stats_tensor = torch.tensor(
-                    [local_sharp_hits, local_sub_hits, local_patch_hits, local_total, local_loss_acc, local_batches],
+                    [local_sharp_hits, local_sub_hits, local_patch_hits, local_sp_total, local_total, local_loss_acc, local_batches],
                     device=device,
                     dtype=torch.float64,
                 )
@@ -4456,29 +4648,32 @@ def run_ddp_training(
                 val_sharp_hits = int(stats_tensor[0].item())
                 val_sub_hits = int(stats_tensor[1].item())
                 val_patch_hits = int(stats_tensor[2].item())
-                val_total = int(stats_tensor[3].item())
-                val_loss_acc = stats_tensor[4].item()
-                val_batches_total = max(1, int(stats_tensor[5].item()))
+                val_sp_total = int(stats_tensor[3].item())
+                val_total = int(stats_tensor[4].item())
+                val_loss_acc = stats_tensor[5].item()
+                val_batches_total = max(1, int(stats_tensor[6].item()))
                 dist.barrier()
             else:
                 val_sharp_hits = local_sharp_hits
                 val_sub_hits = local_sub_hits
                 val_patch_hits = local_patch_hits
+                val_sp_total = local_sp_total
                 val_total = local_total
                 val_loss_acc = local_loss_acc
                 val_batches_total = max(1, local_batches)
 
-            val_sharp_acc = val_sharp_hits / max(1, val_total)
-            val_sub_acc = val_sub_hits / max(1, val_total)
+            sp_denom = max(1, val_sp_total)
+            val_sharp_acc = val_sharp_hits / sp_denom
+            val_sub_acc = val_sub_hits / sp_denom
             val_strict_acc = max(val_sharp_acc, val_sub_acc)
-            val_patch_acc = (val_patch_hits / max(1, val_total)) * 100.0
+            val_patch_acc = (val_patch_hits / sp_denom) * 100.0
             avg_val_loss = val_loss_acc / val_batches_total
             if rank == 0:
                 print(
                     f"[VAL] Epoch [{resumed_epoch + epoch}/{resumed_epoch + epochs}] "
-                    f"Val Strict (0px) Acc: {val_sharp_acc * 100:.2f}% ({val_sharp_hits}/{val_total}) [Sharp T=0.05] | "
-                    f"Val Subpixel (0px): {val_sub_acc * 100:.2f}% ({val_sub_hits}/{val_total}) | "
-                    f"Val Patch Acc: {val_patch_acc:.1f}% | Val Loss: {avg_val_loss:.4f}",
+                    f"Val Strict (0px) Acc: {val_sharp_acc * 100:.2f}% ({val_sharp_hits}/{val_sp_total}) [Sharp T=0.05] | "
+                    f"Val Subpixel (0px): {val_sub_acc * 100:.2f}% ({val_sub_hits}/{val_sp_total}) | "
+                    f"Val Patch Acc: {val_patch_acc:.1f}% (sp={val_sp_total}/{val_total}) | Val Loss: {avg_val_loss:.4f}",
                     flush=True,
                 )
             unwrapped.train()
@@ -4499,7 +4694,7 @@ def run_ddp_training(
                 k: v
                 for k, v in unwrapped.state_dict().items()
                 if (
-                    not k.startswith("backbone.")
+                    (not k.startswith("backbone.") and (subpixel_offset_supervision_seen or not k.startswith("subpixel_offset_head.")))
                     or ".lora_" in k
                     or (not freeze_pointer_head and "multi_patch_pointer_head." in k)
                 )
@@ -4538,6 +4733,8 @@ def run_ddp_training(
                     flush=True,
                 )
 
+            per_tot: Counter[int] = Counter()
+            per_ok: Counter[int] = Counter()
             if has_windows_mix and dataset_paths and not dry_run:
                 try:
                     # Score only held-out Windows episodes. The previous code
@@ -4615,7 +4812,22 @@ def run_ddp_training(
 
             # Showdown-Clicks-Dev is for development reporting only; it must
             # never influence per-epoch checkpoint selection.
-            if ep_win_macro_recall >= 0.0:
+            ep_win_wilson_lb = -1.0
+            if per_tot:
+                def _wilson_lb_pct(hits: int, total: int, z: float = 1.0) -> float:
+                    if total <= 0:
+                        return 0.0
+                    p = hits / float(total)
+                    denom = 1.0 + (z * z) / float(total)
+                    center = p + (z * z) / (2.0 * float(total))
+                    spread = z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * float(total))) / float(total))
+                    return max(0.0, (center - spread) / denom) * 100.0
+                ep_win_wilson_lb = sum(
+                    _wilson_lb_pct(per_ok[c], t, z=1.0) for c, t in per_tot.items() if t > 0
+                ) / float(max(1, len(per_tot)))
+            if guard_score_mode == "balanced_wilson" and ep_win_wilson_lb >= 0.0:
+                guard_score = 0.5 * ep_win_wilson_lb + 0.5 * (val_sub_acc * 100.0)
+            elif ep_win_macro_recall >= 0.0:
                 guard_score = ep_win_macro_recall
             elif ep_win_action_acc >= 0.0:
                 guard_score = ep_win_action_acc
@@ -4626,11 +4838,23 @@ def run_ddp_training(
                 "resumed_from_epoch": resumed_epoch,
                 "model_backend": model_backend,
                 "pointer_frozen": bool(freeze_pointer_head),
+                "subpixel_offset_weights_loaded": bool(subpixel_offset_supervision_seen),
                 "rolling_kv_enabled": bool(use_rolling_kv),
                 "action_context_fusion_enabled": bool(enable_action_context_fusion),
                 "detach_action_from_backbone": bool(detach_action_from_backbone),
                 "action_focal_gamma": float(action_focal_gamma),
                 "memory_recency_decay": float(memory_recency_decay),
+                "temporal_residual_decay": float(temporal_residual_decay),
+                "normalize_masked_loss": bool(normalize_masked_loss),
+                "stp_aux_enabled": bool(stp_aux_model is not None),
+                "weight_stp_aux": float(weight_stp_aux),
+                "stp_aux_state_dict": (stp_aux_model.state_dict() if stp_aux_model is not None else None),
+                "weight_verifiable_reward": float(weight_verifiable_reward),
+                "reward_distance_sigma": float(reward_distance_sigma),
+                "exclude_mouse_move_spatial_loss": bool(exclude_mouse_move_spatial_loss),
+                "freeze_spatial_keep_lora": bool(freeze_spatial_keep_lora),
+                "guard_score_mode": str(guard_score_mode),
+                "guard_windows_wilson_lb_pct": ep_win_wilson_lb,
                 "token_pruner_trained": bool(use_token_pruning and getattr(unwrapped, "token_pruner_weights_loaded", False)),
                 "scroll_head_trained": bool(enable_scroll),
                 "flow_drag_trained": bool(enable_flow_drag),
@@ -4784,6 +5008,15 @@ def main():
     parser.add_argument("--detach-action-from-backbone", action="store_true", help="Detach pointer/visual features before action heads so noisy Action CE never degrades grounding")
     parser.add_argument("--action-focal-gamma", type=float, default=0.0, help="Focal loss gamma for action head CE (0.0 disables focal weighting)")
     parser.add_argument("--memory-recency-decay", type=float, default=1.0, help="Exponential recency decay in (0, 1] for RollingKVMemory (1.0 = uniform mean)")
+    parser.add_argument("--temporal-residual-decay", type=float, default=1.0, help="Exponential recency decay in (0, 1] for temporal_residual_head (1.0 = uniform mean)")
+    parser.add_argument("--normalize-masked-loss", action="store_true", help="Scale action/spatial loss terms by inverse active mask fraction (clamped [1.0, 5.0]) so mixed replay never under-scales Action CE")
+    parser.add_argument("--enable-stp-aux", action="store_true", help="Enable opt-in STP-GUI joint forward+inverse dynamics auxiliary head on sequential Windows transitions")
+    parser.add_argument("--weight-stp-aux", type=float, default=0.25, help="Weight for STP-GUI auxiliary loss (default: 0.25)")
+    parser.add_argument("--weight-verifiable-reward", type=float, default=0.0, help="Optional weight for VerifiableGUIRewardLoss (SE-GUI dense reward)")
+    parser.add_argument("--reward-distance-sigma", type=float, default=0.05, help="Exponential distance sigma for SE-GUI dense point reward")
+    parser.add_argument("--exclude-mouse-move-spatial-loss", action="store_true", help="Exclude mid-air mouse_move (action 3) from pointer/subpixel spatial_loss_mask while keeping action_loss_mask=1.0")
+    parser.add_argument("--guard-score-mode", type=str, default="macro_recall", choices=["macro_recall", "balanced_wilson"], help="Checkpoint selection metric (balanced_wilson reduces tiny-class noise and anchors on val subpixel)")
+    parser.add_argument("--freeze-spatial-keep-lora", action="store_true", help="Keep loaded LoRA/pointer/subpixel/temporal_residual modules instantiated and frozen while training only action/fusion/memory/payload heads")
     args = parser.parse_args()
 
     # 0. Pre-cache dataset only mode (CPU-only, zero GPU/DDP overhead)
@@ -4896,6 +5129,15 @@ def main():
         detach_action_from_backbone=args.detach_action_from_backbone,
         action_focal_gamma=args.action_focal_gamma,
         memory_recency_decay=args.memory_recency_decay,
+        temporal_residual_decay=args.temporal_residual_decay,
+        normalize_masked_loss=args.normalize_masked_loss,
+        enable_stp_aux=args.enable_stp_aux,
+        weight_stp_aux=args.weight_stp_aux,
+        weight_verifiable_reward=args.weight_verifiable_reward,
+        reward_distance_sigma=args.reward_distance_sigma,
+        exclude_mouse_move_spatial_loss=args.exclude_mouse_move_spatial_loss,
+        guard_score_mode=args.guard_score_mode,
+        freeze_spatial_keep_lora=args.freeze_spatial_keep_lora,
     )
 
 

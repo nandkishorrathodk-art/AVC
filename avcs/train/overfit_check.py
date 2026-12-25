@@ -537,6 +537,10 @@ def run_phase3_overfit_check(
                     "windows_split_disjoint", "windows_episode_split_disjoint",
                     "windows_train_episode_ids", "windows_val_episode_ids",
                     "training_max_pixels", "windows_prior_context",
+                    "exclude_mouse_move_spatial_loss", "guard_score_mode",
+                    "guard_windows_wilson_lb_pct", "freeze_spatial_keep_lora",
+                    "pointer_frozen", "subpixel_offset_weights_loaded",
+                    "temporal_residual_decay", "normalize_masked_loss",
                 )
                 if raw_meta.get(key) is not None
             }
@@ -562,6 +566,7 @@ def run_phase3_overfit_check(
                 or (isinstance(sd_keys, dict) and any(str(k).startswith("action_context_fusion.") for k in sd_keys))
             )
             ckpt_memory_recency_decay = float(raw_meta.get("memory_recency_decay", 1.0))
+            ckpt_temporal_residual_decay = float(raw_meta.get("temporal_residual_decay", 1.0))
             ckpt_flow_drag = bool(
                 raw_meta.get("flow_drag_trained")
                 or (isinstance(sd_keys, dict) and any(str(k).startswith("drag_expert.") for k in sd_keys))
@@ -620,6 +625,7 @@ def run_phase3_overfit_check(
             enable_token_pruning=False,
             enable_action_context_fusion=ckpt_action_ctx_fusion,
             memory_recency_decay=ckpt_memory_recency_decay,
+            temporal_residual_decay=ckpt_temporal_residual_decay,
         )
         if checkpoint_path and not use_dry:
             load_checkpoint_into_model(model, checkpoint_path)

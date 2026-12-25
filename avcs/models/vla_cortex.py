@@ -3103,6 +3103,7 @@ class VerifiableGUIRewardLoss(nn.Module):
         action_reward_weight: float = 1.0,
         spatial_reward_weight: float = 1.0,
         distance_shaping_weight: float = 0.25,
+        distance_sigma: float = 0.0,
         kl_beta: float = 0.05,
         temperature: float = 1.0,
         spatial_action_ids: Tuple[int, ...] = (0, 1, 2, 3, 4),
@@ -3113,6 +3114,9 @@ class VerifiableGUIRewardLoss(nn.Module):
         self.action_reward_weight = float(action_reward_weight)
         self.spatial_reward_weight = float(spatial_reward_weight)
         self.distance_shaping_weight = float(distance_shaping_weight)
+        self.distance_sigma = float(distance_sigma)
+        if self.distance_sigma < 0.0:
+            raise ValueError(f"distance_sigma must be >= 0, got {distance_sigma}")
         self.kl_beta = max(0.0, float(kl_beta))
         self.temperature = max(1e-3, float(temperature))
         self.spatial_action_ids = tuple(int(i) for i in spatial_action_ids)
@@ -3159,7 +3163,11 @@ class VerifiableGUIRewardLoss(nn.Module):
         if target_coords is not None and target_coords.shape == (b, 2):
             tc = target_coords.to(device=dev, dtype=torch.float32)
             dist = torch.sqrt(((px - tc[:, 0]) ** 2 + (py - tc[:, 1]) ** 2).clamp_min(1e-12))
-            r_dist = (1.0 - dist.clamp(0.0, 1.0))
+            if self.distance_sigma > 0.0:
+                # SE-GUI-style dense exponential point reward: sharp gradient inside target zone.
+                r_dist = torch.exp(-dist / self.distance_sigma)
+            else:
+                r_dist = (1.0 - dist.clamp(0.0, 1.0))
 
         sp_f = is_sp.float()
         return r_bbox * sp_f, r_dist * sp_f

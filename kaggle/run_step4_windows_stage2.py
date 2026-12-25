@@ -366,10 +366,38 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
     action_focal_gamma = float(focal_gamma_raw) if focal_gamma_raw else 0.0
     recency_decay_raw = source.get("AVCS_STEP4_MEMORY_RECENCY_DECAY", "").strip()
     memory_recency_decay = float(recency_decay_raw) if recency_decay_raw else 1.0
+    residual_decay_raw = source.get("AVCS_STEP4_TEMPORAL_RESIDUAL_DECAY", "").strip()
+    temporal_residual_decay = float(residual_decay_raw) if residual_decay_raw else 1.0
+    normalize_masked_loss = source.get("AVCS_STEP4_NORMALIZE_MASKED_LOSS", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    enable_stp_aux = source.get("AVCS_STEP4_ENABLE_STP_AUX", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    weight_stp_aux_raw = source.get("AVCS_STEP4_WEIGHT_STP_AUX", "").strip()
+    weight_stp_aux = float(weight_stp_aux_raw) if weight_stp_aux_raw else 0.25
+    weight_vr_raw = source.get("AVCS_STEP4_WEIGHT_VERIFIABLE_REWARD", "").strip()
+    weight_verifiable_reward = float(weight_vr_raw) if weight_vr_raw else 0.0
+    sigma_raw = source.get("AVCS_STEP4_REWARD_DISTANCE_SIGMA", "").strip()
+    reward_distance_sigma = float(sigma_raw) if sigma_raw else 0.05
+    exclude_mouse_move_spatial = source.get("AVCS_STEP4_EXCLUDE_MOUSE_MOVE_SPATIAL_LOSS", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    guard_score_mode = source.get("AVCS_STEP4_GUARD_SCORE_MODE", "macro_recall").strip().lower()
+    if guard_score_mode not in {"macro_recall", "balanced_wilson"}:
+        raise ValueError(
+            f"Invalid AVCS_STEP4_GUARD_SCORE_MODE={guard_score_mode!r} (expected 'macro_recall' or 'balanced_wilson')"
+        )
+    freeze_spatial_keep_lora = source.get("AVCS_STEP4_FREEZE_SPATIAL_KEEP_LORA", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    resume_checkpoint = source.get("AVCS_STEP4_RESUME_CHECKPOINT", "").strip() or None
     if lora_layers < 0 or lora_r <= 0 or learning_rate <= 0 or head_warmup_steps < 0:
         raise ValueError("Step 4 training config requires nonnegative LoRA layers and positive rank/LR")
     if freeze_pointer_head and lora_layers > 0:
         raise ValueError("LoRA cannot be enabled while AVCS_STEP4_FREEZE_POINTER_HEAD=1")
+    if freeze_spatial_keep_lora and freeze_pointer_head:
+        raise ValueError("AVCS_STEP4_FREEZE_SPATIAL_KEEP_LORA cannot be combined with AVCS_STEP4_FREEZE_POINTER_HEAD=1")
     if lora_layers > 0 and backbone_lr is not None and backbone_lr <= 0:
         raise ValueError("LoRA is enabled but AVCS_STEP4_BACKBONE_LR is not positive")
     if mouse_move_cap is not None and mouse_move_cap < 1:
@@ -384,6 +412,14 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         raise ValueError("AVCS_STEP4_ACTION_FOCAL_GAMMA must be >= 0")
     if not 0.0 < memory_recency_decay <= 1.0:
         raise ValueError("AVCS_STEP4_MEMORY_RECENCY_DECAY must be in (0, 1]")
+    if not 0.0 < temporal_residual_decay <= 1.0:
+        raise ValueError("AVCS_STEP4_TEMPORAL_RESIDUAL_DECAY must be in (0, 1]")
+    if weight_stp_aux < 0.0:
+        raise ValueError("AVCS_STEP4_WEIGHT_STP_AUX must be >= 0")
+    if weight_verifiable_reward < 0.0:
+        raise ValueError("AVCS_STEP4_WEIGHT_VERIFIABLE_REWARD must be >= 0")
+    if reward_distance_sigma < 0.0:
+        raise ValueError("AVCS_STEP4_REWARD_DISTANCE_SIGMA must be >= 0")
 
     options = [
         "--lora-layers", str(lora_layers),
@@ -409,6 +445,25 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         options.extend(["--action-focal-gamma", str(action_focal_gamma)])
     if memory_recency_decay < 1.0:
         options.extend(["--memory-recency-decay", str(memory_recency_decay)])
+    if temporal_residual_decay < 1.0:
+        options.extend(["--temporal-residual-decay", str(temporal_residual_decay)])
+    if normalize_masked_loss:
+        options.append("--normalize-masked-loss")
+    if enable_stp_aux:
+        options.extend(["--enable-stp-aux", "--weight-stp-aux", str(weight_stp_aux)])
+    if weight_verifiable_reward > 0.0:
+        options.extend([
+            "--weight-verifiable-reward", str(weight_verifiable_reward),
+            "--reward-distance-sigma", str(reward_distance_sigma),
+        ])
+    if exclude_mouse_move_spatial:
+        options.append("--exclude-mouse-move-spatial-loss")
+    if guard_score_mode != "macro_recall":
+        options.extend(["--guard-score-mode", guard_score_mode])
+    if freeze_spatial_keep_lora:
+        options.append("--freeze-spatial-keep-lora")
+    if resume_checkpoint:
+        options.extend(["--resume-checkpoint", resume_checkpoint])
     validation_ids = source.get("AVCS_STEP4_VALIDATION_IDS", "").strip()
     if validation_ids:
         options.extend(["--windows-validation-ids", validation_ids])
@@ -426,6 +481,16 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         "detach_action_from_backbone": detach_action,
         "action_focal_gamma": action_focal_gamma,
         "memory_recency_decay": memory_recency_decay,
+        "temporal_residual_decay": temporal_residual_decay,
+        "normalize_masked_loss": normalize_masked_loss,
+        "enable_stp_aux": enable_stp_aux,
+        "weight_stp_aux": weight_stp_aux,
+        "weight_verifiable_reward": weight_verifiable_reward,
+        "reward_distance_sigma": reward_distance_sigma,
+        "exclude_mouse_move_spatial_loss": exclude_mouse_move_spatial,
+        "guard_score_mode": guard_score_mode,
+        "freeze_spatial_keep_lora": freeze_spatial_keep_lora,
+        "resume_checkpoint": resume_checkpoint,
     }
     return config, options
 
@@ -438,6 +503,10 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
     cache_dir = source.get(
         "AVCS_STEP4_CACHE_DIR", "/kaggle/working/avcs_step4_cache"
     ).strip()
+    max_elements_raw = source.get("AVCS_STEP4_MAX_ELEMENTS_PER_IMAGE", "").strip()
+    max_elements_per_image = int(max_elements_raw) if max_elements_raw else None
+    if max_elements_per_image is not None and max_elements_per_image < 1:
+        raise ValueError("AVCS_STEP4_MAX_ELEMENTS_PER_IMAGE must be >= 1")
     if replay_samples < 0:
         raise ValueError("Grounding replay sample count must be nonnegative")
     if not 0.05 <= windows_mix_ratio <= 0.45:
@@ -446,6 +515,8 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
         raise ValueError("Step 4 cache directory must be a non-empty writable path")
     dataset_source = "mixed" if replay_samples else "lerobot_v3"
     options = ["--cache-dir", cache_dir]
+    if max_elements_per_image is not None:
+        options.extend(["--max-elements-per-image", str(max_elements_per_image)])
     min_replay_samples = min(600, replay_samples)
     if replay_samples:
         options.extend([
@@ -453,13 +524,16 @@ def build_step4_data_options(env: dict[str, str] | None = None) -> tuple[dict, l
             "--windows-mix-ratio", str(windows_mix_ratio),
             "--min-grounding-replay-samples", str(min_replay_samples),
         ])
-    return {
+    cfg = {
         "dataset_source": dataset_source,
         "grounding_replay_samples": replay_samples,
         "windows_mix_ratio": windows_mix_ratio,
         "min_grounding_replay_samples": min_replay_samples,
         "cache_dir": cache_dir,
-    }, options
+    }
+    if max_elements_per_image is not None:
+        cfg["max_elements_per_image"] = max_elements_per_image
+    return cfg, options
 
 
 def build_step4_output_paths(

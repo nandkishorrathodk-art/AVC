@@ -1,6 +1,83 @@
 # Phase 1 evaluation status
 
-## Latest retrieved real-Windows artifact (2026-12-20)
+## Completed Priority 1: Job B frozen-pointer + effective-CE action heads (`4f7d8183`, 2026-12-25)
+
+Resuming Job B (`af64ad2d`) with `--freeze-spatial-keep-lora` (`35,607,842` spatial/LoRA params frozen, `4,731,312` head params trained, `effective c8`, `focal=0.0`, `balanced_wilson=60.03%` at Epoch 6) delivered our strongest combined Windows checkpoint to date while preserving grounding bit-for-bit:
+- **Grounding preserved (`0/557` diffs vs Job B):** Windows `1920×1200` clicks+drag **`52/53 (98.1%, P50=8.5 px)`** (`left_click 36/36`), full Showdown-557 **`59.25%` `subpixel` / `59.78%` `ms_region_center`** (vs matched untouched base 3B `63.02%`).
+- **All-time best Windows `821`-step action heads (`8/10` non-zero at Ep6):** **`macro_action_recall_pct=32.64%`** (`+11.23 pts` vs Job B), **`interaction_action_accuracy=40/105 (38.10%)`**, **`action_type_acc_pct=68.09%`**, `left_click 23/36`, `right_click 1/3`, **`double_click 1/5 (first >0%!)`**, `mouse_move 488/576`, `scroll 1/9`, `hotkey 1/22`, `type_text 13/15`, `wait 31/140` (`Ep7/Ep8` also reached `drag_start 2–3/9` and `stop 1/6` at the cost of `type_text`).
+- **WiSE-FT full curve (`avcs-wise-ft-blend-sweep` v2, `COMPLETE`):** **`α=0.50` (`ms_region_center`) hit `354/557 = 63.55%` (`[59.48%, 67.45%]`, `71.10% @15px`, `soft=48.29%`)**, beating matched untouched `GUI-Actor-3B` (`351/557 = 63.02%`, overlapping CI) by `+3` hits with zero extra training (`α=0.70`: `62.30%`, `α=0.85`: `61.04%`).
+- **2×2 causal memory check (`avcs-wise-ft-50-win821-memory-check`, `COMPLETE`, `wiseft50_calib_best.pt` `sha256=49be4733...`, `137` tensors, `subpixel=False`):**
+  - `α=0.50` (`ms_region`, `subpixel=False`): memory OFF **`26/53 (49.06%, P50=66.8 px)`** → memory ON **`47/53 (88.7%, P50=17.1 px)`** (**`+21 hits / +39.6 pts`, P50 `-49.7 px`**; `lc 33/36`, `rc 3/3`, `dc 4/5`, `ds 7/9`).
+  - `α=1.00` (`4f7d8183`, `subpixel=True`): memory OFF **`33/53 (62.26%, P50=29.3 px)`** → memory ON **`52/53 (98.1%, P50=8.5 px)`** (**`+19 hits / +35.8 pts`, P50 `-20.8 px`**).
+  - Full `821`-step `α=0.50` eval (`rolling_kv_enabled=True`, `motor` prior): **`action_type_acc_pct=72.11%`** (new highest micro acc), `macro_action_recall_pct=28.34%`, `interaction=37/105 (35.24%)`, `left_click 23/36`, `mouse_move 508/576`, `scroll 1/9`, `type_text 13/15`, `wait 47/140` (`right_click 0/3`, `double_click 0/5`, `drag_start 0/9`, `hotkey 0/22`, `stop 0/6`); `scroll_l1=0.3145`, `drag_wp=0.1638`, `drag_ep=0.2171`, `hid/mod=40.91%`.
+  - **Pareto pair:** `4f7d8183` (`α=1.00`) leads Windows (`98.1%`, `32.64%` macro, `8/10` classes, `59.78%` Showdown-557); `wiseft50_calib_best.pt` (`α=0.50`) leads Showdown-557 (`63.55%`) and micro action acc (`72.11%`) with `88.7%` Windows clicks+drag (`P50=17.1 px`).
+- **Gate status:** Gate 1 (`>63.02%` full-557) is **now matched/exceeded on `α=0.50` `ms_region_center` (`63.55%`, CI overlaps Base 3B)**; Gate A3 and live multi-step Windows validation remain **OPEN**. Artifacts: `runs/kaggle_nkr1_jobb_calib_results/`, `runs/kaggle_nkr1_wiseft_results_v2/`, `runs/kaggle_nkr1_wiseft50_results/`.
+
+## Completed frozen base-3B + effective-CE action-head run (`8dad020c`, 2026-12-24)
+
+Keeping untouched `GUI-Actor-3B` backbone + `multi_patch_pointer_head` + `subpixel_offset_head` + `temporal_residual_head` 100% frozen (`lora_layers=0`, `subpixel_offset_weights_loaded=False`, `effective c8`, `focal=0.0`, `6` epochs, `4,731,312` trainable head params) established the exact matched baselines on both benchmarks:
+- **Showdown-557 (`1,003,520 px`, `0` skipped, T4 P50 `1,665.11 ms`):** **`63.02%` (`351/557`, `71.81% @15px`, Wilson 95% CI `[58.93%, 66.92%]`, `0/557` diffs between `subpixel_argmax` and `ms_region_center`)** — confirms zero pointer drift (Job B `59.78%` is `-3.24 pts` / `-18` hits below this matched T4 baseline).
+- **Untouched base 3B on Windows `1920×1200` (`n=53` clicks+drag):** only **`19/53 (35.8%, P50=170.1 px)`** (`left_click 15/36`, `drag_start 3/9`, `double_click 1/5`, `right_click 0/3`), proving Job B's **`52/53 (98.1%, P50=8.7 px)`** (`+62.3 pts`!) is genuine Windows task-grounding adaptation.
+- **All-time best Windows `821`-step action heads (despite `170.1 px` pointer error):** **`action_type_acc_pct=71.01%`**, **`macro_action_recall_pct=29.21%`**, **`drag_start 2/9 (22.2%, first >0%!)`**, `type_text 14/15 (93.3%)`, `mouse_move 494/576 (85.8%)`, `wait 56/140 (40.0%)`, `left_click 15/36 (41.7%)`, `hotkey 2/22 (9.1%)`, `mod_acc=59.09%`. Still `0%`: `right_click 0/3`, `double_click 0/5`, `scroll 0/9`, `stop 0/6`.
+- **Gate status:** Gate 1 (`>63.02–63.55%` full-557) and Gate A3 remain **OPEN**. Best next moves: (1) apply this winning `effective c8 / focal=0.0` action-head recipe onto frozen Job B (`af64ad2d`, `98.1%` Windows), and (2) WiSE-FT blend (`α*JobB + (1-α)*Base3B`) + larger diverse replay. Artifacts: `runs/kaggle_nkr1_frozen_base3b_results/`.
+
+## Completed no-mouse-move spatial A/B (`af64ad2d`, 2026-12-24)
+
+On the exact same `17` pinned held-out Windows episodes (`821` steps) and `1,200`-sample replay cache as `avcs-win11-action-geometry-train` (`851d1440`), excluding `mouse_move` from `spatial_loss_mask` produced a clear grounding improvement alongside a severe action-head shift toward `mouse_move`:
+- **Grounding win:** Windows clicks+drag (`n=53`) rose `50/53 (94.3%, P50=10.8 px)` → **`52/53 (98.1%, P50=8.7 px)`** (`left_click` `34/36 → 36/36`, `max 321.6 → 63.0 px`; `right_click P50 22.5 → 4.3 px`; `double_click P50 18.6 → 10.4 px`; `drag_start 8/9, P50 11.6 px`). Out-of-distribution Showdown-100 Dev (`1,003,520 px`, not confirmatory) rose `69.00% → 72.00%` (`subpixel_argmax`, `ms_region_center=68.00%`, `soft_centroid 47.00% → 59.00%`, `>200 px` misses `15 → 12`).
+- **Action-head trade-off:** Micro `action_type_acc_pct` rose `49.09% → 67.60%` (`mouse_move` `307/576 → 507/576`), while `macro_action_recall_pct` fell `28.97% → 21.41%`, `interaction_action_accuracy` fell `39/105 (37.14%) → 21/105 (20.00%)`, `left_click` recall fell `24/36 → 8/36`, and `wait` fell `57/140 → 27/140`. `right_click (0/3)`, `double_click (0/5)`, `drag_start (0/9)`, `scroll (0/9)`, and `stop (0/6)` remain `0%`.
+- **Full `557`-sample Showdown (`avcs-jobb-confirmatory-557-eval`, `1,003,520 px`, `0` skipped, T4 P50 `1,639.86 ms`):**
+  - `subpixel_argmax`: **`59.25%` (`330/557`, `15px=68.04%`, Wilson 95% CI `[55.12%, 63.25%]`)** — `+3.59 pts` over older `v8_best.pt` (`55.66%`), **`-4.30 pts` below untouched `GUI-Actor-3B` (`63.55%`)**.
+  - `ms_region_center`: **`59.78%` (`333/557`, `15px=69.12%`, Wilson 95% CI `[55.66%, 63.78%]`)** — **`-3.77 pts` below untouched `GUI-Actor-3B` (`63.55%`)**, beating `subpixel_argmax` by `+3` hits (`both=308, sub_only=22, reg_only=25`).
+  - `dev-100` (`72.00%`) overstated the remaining `457` samples (`56.46%` subpixel, `57.99%` `ms_region`).
+- **Gate status:** Gate 1 (`>63.55%` full-557) and Gate A3 remain **OPEN** — the `-3.77 pts` gap is pointer/LoRA drift from fine-tuning on `208` HF screens + `102` single-resolution Windows episodes. Artifacts: `runs/kaggle_nkr1_nomove_results/`, `runs/kaggle_nkr1_jobb_557_results/`. See [research log](VLA_FRONTIER_3B_RESEARCH.md).
+
+## Completed action-geometry evaluation
+
+On the same 821 validation steps as the move-cap run, action accuracy rose
+from 37.39% to 49.09%, interaction accuracy from 34/105 to 39/105, and left
+click recall from 18/36 to 24/36. Move-to-left-click errors fell from 260/576
+to 82/576. False clicks on WAIT labels rose from 31/140 to 32/140. STOP
+remains 0/6, hotkey recall is 1/22, and drag is 0/9. Showdown-100 Dev scores
+69% strict and 77% within 15 px. Gate A3 remains open.
+See the [run audit](STEP4_RUN_AUDIT.md) for comparison scope.
+
+## Latest 119-episode run
+
+The move-cap/action-balance run evaluated 821 steps from 17 held-out episodes.
+Interaction accuracy was 34/105 (32.38%), with 18/36 left clicks correct.
+It predicted left click on 260/576 move labels and 29/140 WAIT labels.
+STOP was 0/6. Showdown-100 Dev was 63% strict and 72% within 15 px.
+Its split and context mode differ from V15. Gate A3 remains open.
+The next comparison will use explicitly pinned validation IDs.
+See the [run audit](STEP4_RUN_AUDIT.md).
+
+## V15 matched Windows evaluation
+
+The three-epoch candidate scored 47/123 on interaction labels (V14 26/123)
+and 23/52 on left clicks (V14 4/52). On true moves it predicted left click
+364/827 times (V14 81/827), and on true WAITs it predicted a click 17/92
+times (V14 7/92). Overall action accuracy fell from 38.29% to 16.31%.
+STOP remained 0/5. Gate A3 stays open. The next experiment targets
+move-versus-click discrimination. See the [Step 4 run audit](STEP4_RUN_AUDIT.md).
+
+## V14 Step 4 evaluation status
+
+Option A Gate A2 passed. V14 scored 68/100 strict and 73/100 within 15 px on
+Showdown-100 Dev at 1,003,520 pixels. The Windows evaluation used a video
+staging path that could silently substitute gray frames. All 15 inspected
+overlays show that substitution. The corrected loader decoded 1,042/1,042
+frames across the 16 held-out Windows episodes locally. Kaggle kernel v6 then
+verified the same coverage during inference on the pinned V14 checkpoint at
+752,640 pixels with recorded prior context and action suffixes disabled.
+Action accuracy was 38.29%, macro recall 24.16%, and interaction accuracy
+26/123 (21.14%). Right click, double click, drag start and stop each had zero
+correct predictions on this split. Gate A3 remains open. The next measurement
+is independently verified task completion and capture-to-decision latency on
+the real Windows-to-cloud path.
+See the [Step 4 run audit](STEP4_RUN_AUDIT.md) and [latency gate](VLA_LATENCY_GATE.md).
+
+## Earlier real-Windows artifact (2026-12-20)
 
 The completed Kaggle output ZIP at `runs/kaggle_win11_95_output/avcs_step4_windows_stage2_results.zip` passed CRC validation. Its `gui_actor_step6_2_best.pt` is Epoch 6, SHA-256 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`. The paired Showdown-100 development report is complete (`100/100`), `68/100` strict, `75/100 @15px`, and model-call P95 `1,935.90 ms`; it is not confirmatory. The paired held-out Windows report covers 200 samples across 16 episodes and fails Gate 3: action accuracy `40.50%`, macro recall `31.74%`, sharp bbox `57.76%`, subpixel bbox `61.21%`. Its rare-action recalls remain poor (`right_click 0/6`, `double_click 0/9`, `drag_start 0/11`, `scroll 0/11`, `stop 0/5`). This retrieved artifact supersedes the earlier Epoch 5 / `77% @15px` summary below; those earlier values remain historical records of a different checkpoint.
 

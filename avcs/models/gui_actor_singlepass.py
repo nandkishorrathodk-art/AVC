@@ -774,6 +774,45 @@ class PatchLocalOffsetHead(nn.Module):
         return 0.5 * torch.tanh(self.proj(features))
 
 
+def _smart_resize_for_qwen25vl(
+    img: Image.Image,
+    min_pixels: int,
+    max_pixels: int,
+    factor: int = 28,
+) -> Image.Image:
+    """Resize PIL image preserving aspect ratio to satisfy [min_pixels, max_pixels] on a `factor` grid.
+
+    Protects against transformers v5 image-processor changes that ignore mutating
+    `ip.max_pixels` / `ip.size["longest_edge"]` after construction (which otherwise
+    sends full 1920x1200 = 2,967 visual tokens regardless of `max_pixels`).
+    """
+    w, h = img.size
+    if w <= 0 or h <= 0 or max_pixels <= 0:
+        return img
+    if w * h <= max_pixels and w * h >= min_pixels and (w % factor == 0) and (h % factor == 0):
+        return img
+    h_bar = max(factor, round(h / factor) * factor)
+    w_bar = max(factor, round(w / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((h * w) / float(max_pixels))
+        h_bar = max(factor, math.floor(h / beta / factor) * factor)
+        w_bar = max(factor, math.floor(w / beta / factor) * factor)
+    elif min_pixels > 0 and h_bar * w_bar < min_pixels:
+        beta = math.sqrt(float(min_pixels) / (h * w))
+        h_bar = max(factor, math.ceil(h * beta / factor) * factor)
+        w_bar = max(factor, math.ceil(w * beta / factor) * factor)
+    while h_bar * w_bar > max_pixels and (h_bar > factor or w_bar > factor):
+        if w_bar >= h_bar and w_bar > factor:
+            w_bar -= factor
+        elif h_bar > factor:
+            h_bar -= factor
+        else:
+            break
+    if (w_bar, h_bar) == (w, h):
+        return img
+    return img.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+
+
 def prepare_qwen25vl_inputs(
     processor: Any,
     pil_images: List[Image.Image],
@@ -786,6 +825,7 @@ def prepare_qwen25vl_inputs(
     except ImportError:
         process_vision_info = None
 
+    min_px = 0
     if max_pixels > 0:
         min_px = min(256 * 28 * 28, int(max_pixels))
         ip = getattr(processor, "image_processor", None)
@@ -807,12 +847,18 @@ def prepare_qwen25vl_inputs(
             if isinstance(getattr(ip, "size", None), dict):
                 ip.size["longest_edge"] = uncapped_max
 
+    sized_images = (
+        [_smart_resize_for_qwen25vl(im, min_px, int(max_pixels), factor=28) for im in pil_images]
+        if max_pixels > 0
+        else list(pil_images)
+    )
+
     texts: List[str] = []
     image_inputs_all: List[Any] = []
-    for img, instr in zip(pil_images, batch_queries):
+    for img, instr in zip(sized_images, batch_queries):
         img_entry: Dict[str, Any] = {"type": "image", "image": img}
         if max_pixels > 0:
-            img_entry["min_pixels"] = min(256 * 28 * 28, int(max_pixels))
+            img_entry["min_pixels"] = min_px
             img_entry["max_pixels"] = int(max_pixels)
         conv = [
             {"role": "system", "content": [{"type": "text", "text": MS_GUI_ACTOR_SYSTEM_PROMPT}]},
@@ -832,7 +878,7 @@ def prepare_qwen25vl_inputs(
 
     return processor(
         text=texts,
-        images=image_inputs_all if image_inputs_all else pil_images,
+        images=image_inputs_all if image_inputs_all else sized_images,
         padding=True,
         return_tensors="pt",
     )
@@ -871,6 +917,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         enable_action_context_fusion: bool = False,
         detach_action_from_backbone: bool = False,
         memory_recency_decay: float = 1.0,
+        temporal_residual_decay: float = 1.0,
         enable_fp16_guards: Optional[bool] = None,
         enable_static_prefix_cache: Optional[bool] = None,
     ) -> None:
@@ -885,6 +932,11 @@ class MSGUIActorSinglePassVLA(nn.Module):
         self.enable_action_context_fusion = bool(enable_action_context_fusion)
         self.detach_action_from_backbone = bool(detach_action_from_backbone)
         self.memory_recency_decay = float(memory_recency_decay)
+        self.temporal_residual_decay = float(temporal_residual_decay)
+        if not 0.0 < self.temporal_residual_decay <= 1.0:
+            raise ValueError(
+                f"temporal_residual_decay must be in (0, 1], got {temporal_residual_decay}"
+            )
         self.enable_fp16_guards = resolve_fp16_guards_enabled(enable_fp16_guards)
         if enable_static_prefix_cache is None:
             raw_pc = os.environ.get("AVCS_STATIC_PREFIX_CACHE", "").strip().lower()
@@ -1160,13 +1212,33 @@ class MSGUIActorSinglePassVLA(nn.Module):
 
     @staticmethod
     def _extract_legacy_kv(past_kv: Any) -> Tuple[Optional[Tuple[Tuple[torch.Tensor, torch.Tensor], ...]], bool]:
-        """Extract immutable cloned `(k, v)` pairs from a DynamicCache or legacy tuple."""
+        """Extract immutable cloned `(k, v)` pairs from transformers v4/v5 DynamicCache or legacy tuple."""
         if past_kv is None:
             return None, False
         is_dynamic = False
+        legacy: Any = None
         if hasattr(past_kv, "to_legacy_cache"):
             legacy = past_kv.to_legacy_cache()
             is_dynamic = True
+        elif hasattr(past_kv, "layers") and isinstance(getattr(past_kv, "layers"), (list, tuple)):
+            # transformers >= 5.x DynamicCache stores per-layer objects with `.keys` / `.values`
+            extracted_layers: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for layer in past_kv.layers:
+                k = getattr(layer, "keys", None)
+                v = getattr(layer, "values", None)
+                if not (torch.is_tensor(k) and torch.is_tensor(v)):
+                    return None, False
+                extracted_layers.append((k, v))
+            legacy = extracted_layers
+            is_dynamic = True
+        elif hasattr(past_kv, "key_cache") and hasattr(past_kv, "value_cache"):
+            kc = getattr(past_kv, "key_cache")
+            vc = getattr(past_kv, "value_cache")
+            if isinstance(kc, (list, tuple)) and isinstance(vc, (list, tuple)) and len(kc) == len(vc):
+                legacy = list(zip(kc, vc))
+                is_dynamic = True
+            else:
+                return None, False
         elif isinstance(past_kv, (tuple, list)):
             legacy = past_kv
         else:
@@ -1187,13 +1259,18 @@ class MSGUIActorSinglePassVLA(nn.Module):
         device: torch.device,
         use_dynamic_cache: bool,
     ) -> Any:
-        """Materialize a fresh mutable KV cache copy so cached prefix tensors stay immutable."""
+        """Materialize a fresh mutable KV cache copy compatible with transformers v4 & v5."""
         cloned = tuple((k.to(device=device).clone(), v.to(device=device).clone()) for k, v in legacy_kv)
         if use_dynamic_cache:
             try:
                 from transformers.cache_utils import DynamicCache
 
-                return DynamicCache.from_legacy_cache(cloned)
+                if hasattr(DynamicCache, "from_legacy_cache"):
+                    return DynamicCache.from_legacy_cache(cloned)
+                cache = DynamicCache()
+                for layer_idx, (k, v) in enumerate(cloned):
+                    cache.update(k, v, layer_idx)
+                return cache
             except Exception:
                 pass
         return cloned
@@ -1261,7 +1338,16 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 t = F.pad(t, (0, self.query_dim - t.shape[-1]))
             normed.append(t)
 
-        history_vec = torch.stack(normed, dim=0).mean(dim=0)
+        stacked = torch.stack(normed, dim=0)
+        res_decay = float(getattr(self, "temporal_residual_decay", 1.0))
+        if res_decay >= 1.0 or stacked.shape[0] == 1:
+            history_vec = stacked.mean(dim=0)
+        else:
+            t_len = stacked.shape[0]
+            exps = torch.arange(t_len - 1, -1, -1, device=device, dtype=torch.float32)
+            weights = torch.pow(stacked.new_tensor(res_decay), exps)
+            weights = weights / weights.sum().clamp_min(1e-8)
+            history_vec = (stacked * weights.view(t_len, 1, 1)).sum(dim=0)
         q_proj = getattr(self, "query_proj", None)
         if current_query is not None and q_proj is not None:
             cur_t = current_query.to(device=device, dtype=torch.float32)
@@ -1894,7 +1980,10 @@ class MSGUIActorSinglePassVLA(nn.Module):
                         output_hidden_states=False,
                         return_dict=True,
                     )
-                    cached_kv, is_dyn = self._extract_legacy_kv(getattr(prefix_out, "past_key_values", None))
+                    raw_prefix_kv = getattr(prefix_out, "past_key_values", None)
+                    if raw_prefix_kv is None:
+                        raw_prefix_kv = getattr(prefix_out, "cache", None)
+                    cached_kv, is_dyn = self._extract_legacy_kv(raw_prefix_kv)
                     if cached_kv is not None:
                         self._static_prefix_ids = prefix_key
                         self._static_prefix_kv = cached_kv

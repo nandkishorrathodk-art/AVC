@@ -21,6 +21,28 @@ def test_eye_stream_does_not_accept_api_key():
     assert "api_key" not in params
 
 
+def test_mss_bgra_fast_capture_matches_numpy_without_loading_optional_codec_in_fixture(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from avcs_sdk import rgb_capture
+
+    cv2 = pytest.importorskip("cv2")
+    bgra = np.arange(72, dtype=np.uint8).reshape(3, 6, 4)
+    monitor = {"width": 6, "height": 3}
+    mock_mss = SimpleNamespace(MSS=lambda: SimpleNamespace(monitors=[{}, monitor], grab=lambda _: bgra))
+    monkeypatch.setitem(sys.modules, "mss", mock_mss)
+    monkeypatch.setattr(rgb_capture, "sys", SimpleNamespace(platform="linux"))
+    with_codec = rgb_capture.PureRGBFrameCapture()
+    array = with_codec.grab_screen()
+    np.testing.assert_array_equal(array, cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB))
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    without_codec = rgb_capture.PureRGBFrameCapture()
+    np.testing.assert_array_equal(array, without_codec.grab_screen())
+    fixture = rgb_capture.PureRGBFrameCapture(fixture_frame=array)
+    np.testing.assert_array_equal(fixture.grab_screen(), array)
+
+
 def test_capture_only_eye_stream_skips_legacy_cortex_modules():
     stream = EyeStream(source="synthetic", capture_only=True)
     try:
@@ -44,6 +66,7 @@ def test_check_reports_incomplete_and_exits_two_without_a_checkpoint():
 
 
 def test_fast_vla_engine_gui_actor_3b_from_checkpoint_subpixel_and_fp32(tmp_path):
+    import hashlib
     import numpy as np
     import torch
     from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
@@ -75,6 +98,7 @@ def test_fast_vla_engine_gui_actor_3b_from_checkpoint_subpixel_and_fp32(tmp_path
 
     frame = np.random.randint(30, 220, (1200, 1920, 3), dtype=np.uint8)
     out = eng.act(frame, instruction="Click Launch button")
+    assert out["checkpoint_sha256"] == hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
     assert out["generate_calls"] == 0
     assert out["coord_strategy"] == "subpixel"
     assert out["scroll_delta"] is None  # scroll_head_trained=False -> fail-closed
@@ -175,6 +199,105 @@ def test_non_point_actions_reject_non_finite_confidence(op, confidence):
     assert "non-finite" in reason
 
 
+@pytest.mark.parametrize(
+    ("scenario", "motor_calls", "completions"),
+    [("success", 1, 1), ("stop", 0, 0), ("no_grant", 0, 0), ("refused", 0, 0), ("stale", 0, 0),
+     ("motor_failure", 1, 0), ("preview", 0, 0)],
+)
+def test_live_stream_acknowledges_only_successful_authorized_injection(
+    scenario, motor_calls, completions, monkeypatch, tmp_path,
+):
+    from collections import Counter
+    import json
+    import time
+    from unittest.mock import Mock
+    import numpy as np
+    from avcs.runtime.vla_client import VLAClient
+    from avcs_sdk.rgb_capture import PureRGBFrameCapture
+
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    frame[8:45, 15:52] = 220
+    eye = PureRGBFrameCapture(fixture_frame=frame)
+    stream = Mock(stats=Counter())
+    stream.next_result.side_effect = lambda **kw: {
+        "seq": 5, "frame": frame,
+        "capture_monotonic": time.monotonic() - (1 if scenario == "stale" else 0),
+        "response": {"action": "stop" if scenario == "stop" else "left_click",
+                     "coordinate": [16, 32], "peak_probability": 0.96,
+                     "authorized": scenario != "refused"},
+    }
+    stream.record_motor_completion.return_value = time.monotonic()
+    start = Mock(return_value=stream)
+    monkeypatch.setattr(VLAClient, "start_video_stream", start)
+    motor = Mock()
+    motor.click.return_value = scenario != "motor_failure"
+    motor.verify_ripple.return_value.surprise_magnitude = 0.1
+    monkeypatch.setattr(run_live_agent, "HandMotor", lambda: motor)
+    monkeypatch.setattr(run_live_agent, "is_kill_switch_pressed", lambda motor: (False, ""))
+    monkeypatch.setattr(run_live_agent, "PureRGBFrameCapture", lambda **kw: eye)
+    monkeypatch.setattr(run_live_agent, "ensure_windows_dpi_awareness", lambda: "fixture")
+    report_path = tmp_path / "stream.json"
+    run_live_agent.run_agent(
+        "Click the target", max_turns=1, continuous_video=True, base_url="http://localhost:8000",
+        granted_ops=[] if scenario == "no_grant" else ["click"], dry_run=scenario == "preview",
+        overlay_dir=str(tmp_path),
+        stream_report=report_path,
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["terminal_proposal"] == ("finish" if scenario == "stop" else None)
+    assert report["task_outcome"] == "unverified"
+    assert report["dry_run"] is (scenario == "preview")
+    assert "Click the target" not in report_path.read_text(encoding="utf-8")
+    assert start.call_args.kwargs["track_motor_context"] is True
+    assert start.call_args.kwargs["sync_actions"] is True
+    assert motor.click.call_count == motor_calls
+    assert stream.record_motor_completion.call_count == completions
+    if completions:
+        stream.record_motor_completion.assert_called_once_with(5, "left_click", (0.25, 0.5))
+
+
+@pytest.mark.parametrize("case", ["ok", "expired", "partial_insert", "blocked", "wrong_position", "failed_move", "corner"])
+def test_stream_pointer_rechecks_before_button_down(case, monkeypatch):
+    from types import SimpleNamespace
+    from avcs_sdk import hand_motor as hm
+
+    cursor = [(80, 80)]
+    events = []
+    monkeypatch.setattr(hm, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(hm.CornerBreakoutFailSafe, "get_screen_dimensions", staticmethod(lambda: (800, 600)))
+    monkeypatch.setattr(hm.CornerBreakoutFailSafe, "get_hardware_cursor_pos", staticmethod(lambda: cursor[-1]))
+
+    def set_pos(x, y):
+        cursor.append((x, y) if case != "wrong_position" else (x + 1, y))
+        return case != "failed_move"
+
+    def send_input(count, ptr, size):
+        assert size == hm.ctypes.sizeof(hm.INPUT)
+        fields = hm.ctypes.cast(ptr, hm.ctypes.POINTER(hm.INPUT))
+        events.append([fields[i].union.mi.dwFlags for i in range(count)])
+        if count == 2:
+            return {"partial_insert": 1, "blocked": 0}.get(case, 2)
+        return 1
+
+    monkeypatch.setattr(hm, "_SetCursorPos", set_pos)
+    monkeypatch.setattr(hm, "_SendInput", send_input)
+    motor = hm.HandMotor()
+    checks = iter([True, True, case != "expired"])
+    motor.stream_guard = lambda: next(checks)
+    if case in ("failed_move", "partial_insert", "blocked"):
+        assert not motor.click(200, 250)
+    elif case == "ok":
+        assert motor.click(200, 250)
+    else:
+        target = (1, 1) if case == "corner" else (200, 250)
+        with pytest.raises(RuntimeError):
+            motor.click(*target)
+    expected_events = {"ok": [[2, 4]], "partial_insert": [[2, 4], [4]], "blocked": [[2, 4]]}
+    assert events == expected_events.get(case, [])
+    if case == "corner":
+        assert cursor == [(80, 80)]
+
+
 def test_pr2_safety_failsafe_property_and_instance_isolation():
     """D-001 & D-006: is_kill_switch_pressed reads HandMotor property cleanly and respects instance failsafe."""
     from avcs_sdk.hand_motor import CornerBreakoutFailSafe, HandMotor
@@ -217,12 +340,15 @@ def test_pr2_payload_drag_auth_and_coordinate_alignment(tmp_path):
 
     # D-002: FastVLAInferenceEngine + LocalVLABridge unify text_payload/type_text_payload/text
     class _TypeModel(torch.nn.Module):
+        grounded = False
+
         def forward(self, images, **kwargs):
             b = images.shape[0]
             logits = torch.full((b, 10), -10.0)
             logits[:, 7] = 10.0  # type_text
             return {
                 "action_logits": logits,
+                "attn_logits": torch.tensor([[8.0, -8.0]] * b) if self.grounded else None,
                 "target_coords": torch.tensor([[0.5, 0.5]] * b),
                 "type_text_payload": "meeting notes",
                 "type_text_status": "ok",
@@ -232,6 +358,9 @@ def test_pr2_payload_drag_auth_and_coordinate_alignment(tmp_path):
     eng_t.checkpoint_loaded = True
     bridge = LocalVLABridge(in_process_only=True)
     bridge._vla_engine = eng_t
+    refused = bridge.act_from_rgb("type meeting notes", np.zeros((120, 200, 3), dtype=np.uint8))
+    assert refused.action == "wait"
+    eng_t.model.grounded = True
     cmd = bridge.act_from_rgb("type meeting notes", np.zeros((120, 200, 3), dtype=np.uint8))
     assert cmd.action == "type"
     assert cmd.text == "meeting notes"
@@ -314,3 +443,230 @@ def test_pr2_payload_drag_auth_and_coordinate_alignment(tmp_path):
     comp._last_capture_mode = "stretched_virtual"
     comp._last_stretched_bounds = (-1920, 0, 3840, 1080)
     assert comp._canonical_to_native(640, 400) == (0, 540)
+
+
+def test_action_geometry_checkpoint_restores_serving_outputs(tmp_path):
+    import torch
+    from avcs.models.gui_actor_singlepass import MSGUIActorSinglePassVLA
+    from avcs.models.vla_cortex import RollingMemoryState
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    torch.manual_seed(17)
+    model = MSGUIActorSinglePassVLA(
+        dry_run=True, query_dim=64, backbone_hidden_dim=128,
+        enable_rolling_kv=True, enable_action_context_fusion=True,
+        detach_action_from_backbone=True, memory_recency_decay=0.6,
+    )
+    with torch.no_grad():
+        model.action_context_fusion.out_proj[-1].weight.normal_(std=0.2)
+    model.subpixel_offset_weights_loaded = True
+    model.eval()
+    payload = dict(
+        model_backend="gui_actor_3b", rolling_kv_enabled=True,
+        action_context_fusion_enabled=True, detach_action_from_backbone=True,
+        memory_recency_decay=0.6, model_state_dict=model.state_dict(),
+    )
+    checkpoint = tmp_path / "geometry.pt"
+    torch.save(payload, checkpoint)
+    engine = FastVLAInferenceEngine.from_checkpoint(str(checkpoint), dry_run=True, device="cpu")
+    assert engine.model.enable_action_context_fusion
+    assert engine.model.rolling_memory.recency_decay == 0.6
+    before, after = RollingMemoryState(), RollingMemoryState()
+    for _ in range(3):
+        image = torch.rand(1, 3, 112, 168)
+        kw = dict(queries=["click save"], cursor_pre_xy=torch.tensor([[0.2, 0.3]]),
+                  prev_actions=torch.tensor([3]))
+        with torch.no_grad():
+            a = model(image, memory_state=before, **kw)
+            b = engine.model(image, memory_state=after, **kw)
+        assert torch.allclose(a["action_logits"], b["action_logits"], atol=1e-6)
+    key = next(k for k in payload["model_state_dict"] if k.startswith("action_context_fusion."))
+    del payload["model_state_dict"][key]
+    torch.save(payload, checkpoint)
+    with pytest.raises(ValueError, match="Incomplete action geometry"):
+        FastVLAInferenceEngine.from_checkpoint(str(checkpoint), dry_run=True, device="cpu")
+
+
+def test_dry_run_previews_actual_requested_grants_separately(tmp_path, monkeypatch, capsys):
+    import numpy as np
+    from PIL import Image
+    from avcs_sdk.local_vla_bridge import LocalVLABridge, VLACommand
+
+    fixture = tmp_path / "screen.png"
+    arr = np.zeros((120, 160, 3), dtype=np.uint8)
+    arr[20:80, 30:120] = [210, 210, 210]
+    Image.fromarray(arr).save(fixture)
+
+    monkeypatch.setattr(
+        LocalVLABridge,
+        "act_from_rgb",
+        lambda self, *a, **kw: VLACommand(
+            action="left_click", target="Save", coordinate=(80, 50), source="local_vla", confidence=0.92
+        ),
+    )
+    run_live_agent.run_agent(
+        "Click save", max_turns=1, dry_run=True, granted_ops=[], overlay_dir=str(tmp_path / "ov1"),
+        fixture_image=str(fixture),
+    )
+    out_none = capsys.readouterr().out
+    assert "preview_all=ALLOW" in out_none
+    assert "preview_requested=BLOCK" in out_none
+
+    run_live_agent.run_agent(
+        "Click save", max_turns=1, dry_run=True, granted_ops=["left_click"], overlay_dir=str(tmp_path / "ov2"),
+        fixture_image=str(fixture),
+    )
+    out_click = capsys.readouterr().out
+    assert "preview_all=ALLOW" in out_click
+    assert "preview_requested=ALLOW" in out_click
+
+
+def test_click_and_drag_verification_recovery_and_unverified_halt(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from avcs_sdk.local_vla_bridge import LocalVLABridge, VLACommand
+    from avcs_sdk.rgb_capture import PureRGBFrameCapture
+
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    frame[20:80, 30:120] = 220
+    monkeypatch.setattr(run_live_agent, "PureRGBFrameCapture", lambda **kw: PureRGBFrameCapture(fixture_frame=frame))
+    monkeypatch.setattr(run_live_agent, "is_kill_switch_pressed", lambda motor: (False, ""))
+    monkeypatch.setattr(run_live_agent, "ensure_windows_dpi_awareness", lambda: "fixture")
+    monkeypatch.setattr(run_live_agent.time, "sleep", lambda _: None)
+
+    # 1) Failed click -> settle recheck fails -> retries once -> still unverified -> halts on streak=2
+    motor = Mock()
+    motor.click.return_value = True
+    motor.drag.return_value = True
+    motor.verify_ripple.return_value = SimpleNamespace(verified=False, surprise_magnitude=0.001)
+    monkeypatch.setattr(run_live_agent, "HandMotor", lambda: motor)
+    cmds = iter([
+        VLACommand(action="left_click", target="Btn", coordinate=(80, 50), source="local_vla", confidence=0.95),
+        VLACommand(
+            action="drag", target="Item", start_coordinate=(40, 40), end_coordinate=(100, 60),
+            source="local_vla", confidence=0.95,
+        ),
+        VLACommand(action="left_click", target="Unreached", coordinate=(80, 50), source="local_vla", confidence=0.95),
+    ])
+    monkeypatch.setattr(LocalVLABridge, "act_from_rgb", lambda self, *a, **kw: next(cmds))
+
+    run_live_agent.run_agent(
+        "Test recovery", max_turns=3, dry_run=False, granted_ops=["left_click", "drag"],
+        max_verify_retries=1, max_unverified_streak=2,
+    )
+    out = capsys.readouterr().out
+    assert motor.click.call_count == 2  # initial + 1 bounded retry
+    assert motor.drag.call_count == 1   # never blindly re-drags
+    assert "[Ripple Verifier][drag]: Verified=False" in out
+    assert "Halting after 2 consecutive unverified actions." in out
+
+    # 2) Drag end unverified, start ROI verified -> counts as verified without halting
+    motor2 = Mock()
+    motor2.drag.return_value = True
+    motor2.verify_ripple.side_effect = [
+        SimpleNamespace(verified=False, surprise_magnitude=0.0),
+        SimpleNamespace(verified=True, surprise_magnitude=0.25),
+    ]
+    monkeypatch.setattr(run_live_agent, "HandMotor", lambda: motor2)
+    monkeypatch.setattr(
+        LocalVLABridge,
+        "act_from_rgb",
+        lambda self, *a, **kw: VLACommand(
+            action="drag", target="Item", start_coordinate=(40, 40), end_coordinate=(100, 60),
+            source="local_vla", confidence=0.95,
+        ),
+    )
+    run_live_agent.run_agent(
+        "Test drag start verify", max_turns=1, dry_run=False, granted_ops=["drag"], max_unverified_streak=1,
+    )
+    out2 = capsys.readouterr().out
+    assert "[Ripple Verifier][drag]: Verified=True" in out2
+    assert "Halting after" not in out2
+
+
+def test_scroll_handles_vertical_and_horizontal_axes_separately(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from avcs_sdk import hand_motor as hm
+    from avcs_sdk.local_vla_bridge import LocalVLABridge, VLACommand
+    from avcs_sdk.rgb_capture import PureRGBFrameCapture
+
+    events = []
+    monkeypatch.setattr(hm, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(hm, "_mouse_event", lambda flags, dx, dy, data, extra: events.append((flags, data)))
+    monkeypatch.setattr(hm.CornerBreakoutFailSafe, "get_screen_dimensions", staticmethod(lambda: (800, 600)))
+    motor = hm.HandMotor()
+    assert motor.scroll(-2, horizontal_delta=3) is True
+    assert events == [(hm.MOUSEEVENTF_WHEEL, -240), (hm.MOUSEEVENTF_HWHEEL, 360)]
+    events.clear()
+    assert motor.hscroll(-1) is True
+    assert events == [(hm.MOUSEEVENTF_HWHEEL, -120)]
+
+    # run_live_agent dispatches diagonal, horizontal-only, and vertical-only without dropping dx
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    frame[10:60, 10:60] = 200
+    mock_motor = Mock()
+    mock_motor.scroll.return_value = True
+    mock_motor.hscroll.return_value = True
+    monkeypatch.setattr(run_live_agent, "HandMotor", lambda: mock_motor)
+    monkeypatch.setattr(run_live_agent, "PureRGBFrameCapture", lambda **kw: PureRGBFrameCapture(fixture_frame=frame))
+    monkeypatch.setattr(run_live_agent, "is_kill_switch_pressed", lambda motor: (False, ""))
+    monkeypatch.setattr(run_live_agent, "ensure_windows_dpi_awareness", lambda: "fixture")
+    cmds = iter([
+        VLACommand(action="scroll", target="diag", scroll_delta=(3, -2), source="local_vla", confidence=0.9),
+        VLACommand(action="scroll", target="horiz", scroll_delta=(2, 0), source="local_vla", confidence=0.9),
+        VLACommand(action="scroll", target="vert", scroll_delta=(0, -4), source="local_vla", confidence=0.9),
+    ])
+    monkeypatch.setattr(LocalVLABridge, "act_from_rgb", lambda self, *a, **kw: next(cmds))
+    run_live_agent.run_agent("Scroll axes", max_turns=3, dry_run=False, granted_ops=["scroll"])
+    mock_motor.scroll.assert_any_call(-2, x=None, y=None, horizontal_delta=3)
+    mock_motor.hscroll.assert_called_once_with(2, x=None, y=None)
+    mock_motor.scroll.assert_any_call(-4, x=None, y=None)
+
+
+def test_run_vla_check_local_checkpoint_and_remote_health(tmp_path, monkeypatch):
+    import io
+    import json
+    import urllib.request
+    import torch
+
+    assert run_live_agent.run_vla_check() == 2
+    assert run_live_agent.run_vla_check(checkpoint_path=str(tmp_path / "missing.pt")) == 1
+
+    ckpt = tmp_path / "sample_vla.pt"
+    torch.save(
+        {
+            "model_backend": "gui_actor_3b",
+            "subpixel_offset_weights_loaded": False,
+            "model_state_dict": {"head.weight": torch.zeros(2, 2)},
+        },
+        ckpt,
+    )
+    assert run_live_agent.run_vla_check(checkpoint_path=str(ckpt)) == 0
+
+    class _Resp(io.BytesIO):
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=5.0: _Resp(json.dumps({
+            "status": "healthy", "model_backend": "gui_actor_3b", "device": "cuda",
+            "has_weights": True, "checkpoint_loaded": True, "dry_run": False,
+            "max_pixels": 752640, "checkpoint_sha256": "abc123def456",
+        }).encode("utf-8")),
+    )
+    assert run_live_agent.run_vla_check(base_url="http://127.0.0.1:8000") == 0
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=5.0: _Resp(json.dumps({
+            "status": "healthy", "has_weights": False, "checkpoint_loaded": False, "dry_run": True,
+        }).encode("utf-8")),
+    )
+    assert run_live_agent.run_vla_check(base_url="http://127.0.0.1:8000") == 2

@@ -2,14 +2,13 @@
 
 Provides low-latency communication with the AVCS VLA model server:
 1. Persistent WebSocket transport (/ws/act) with raw binary Turbo JPEG payloads.
-2. Low-latency Turbo JPEG encoding (<15ms, <35KB).
+2. Native-resolution JPEG encoding with an optional simplejpeg fast path.
 3. Automatic HTTP POST (/act) fallback.
 4. Telemetry tracking for capture, compression, network roundtrip, and server latency.
 """
 from __future__ import annotations
 
 import base64
-import io
 import json
 import logging
 import math
@@ -19,12 +18,14 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
 
-from avcs.runtime.turbo_jpeg import encode_turbo_jpeg
+from avcs.protocol.motor_context import MotorContext
+from avcs.runtime.turbo_jpeg import decode_turbo_jpeg_to_numpy, encode_turbo_jpeg
 
 try:
     import websocket
@@ -131,6 +132,23 @@ class VLAClient:
         with self._ws_lock:
             self._close_unlocked()
 
+    def _resolve_h264_ws_url(self, instruction: str = "", width: int = 1280, height: int = 800) -> str:
+        base = self._strip_endpoint_suffixes(self.server_url)
+        if base.endswith("/ws/stream"):
+            base = base[: -len("/ws/stream")].rstrip("/")
+        if base.startswith("http://"):
+            ws_base = "ws://" + base[7:]
+        elif base.startswith("https://"):
+            ws_base = "wss://" + base[8:]
+        elif base.startswith("ws://") or base.startswith("wss://"):
+            ws_base = base
+        else:
+            ws_base = "ws://" + base
+        params = {"width": str(width), "height": str(height)}
+        if instruction:
+            params["instruction"] = instruction
+        return f"{ws_base}/ws/stream?{urllib.parse.urlencode(params)}"
+
     def start_video_stream(
         self,
         frame_provider: Any,
@@ -140,12 +158,18 @@ class VLAClient:
         stream_fps: float = 8.0,
         max_action_age_ms: float = 500.0,
         metadata_capacity: int = 32,
+        track_motor_context: bool = False,
+        sync_actions: bool = False,
+        stream_codec: str = "h264rgb",
+        h264_crf: Optional[int] = None,
+        h264_gop_size: int = 60,
     ) -> "ContinuousVLAFrameStream":
-        """Start continuous RGB capture and framed WebSocket inference.
+        """Start continuous RGB capture and streamed WebSocket inference.
 
-        The stream is remote-WebSocket only: it never silently falls back to
-        turn-based HTTP. Predictions are returned with the exact decoded source
-        frame and capture age so callers can reject stale actions.
+        Defaults to ``stream_codec="h264rgb"`` (PyAV ``libx264rgb`` 4:4:4 over
+        ``/ws/stream``) for crisp UI text and lower bandwidth than Turbo JPEG;
+        ``"h264"`` selects ``libx264`` (yuv420p) and ``"jpeg"`` keeps the legacy
+        ``/ws/act`` Turbo JPEG path. Never silently falls back to HTTP or JPEG.
         """
         if not self.use_websocket:
             raise RuntimeError("Continuous RGB frame streaming requires WebSocket transport")
@@ -157,6 +181,11 @@ class VLAClient:
             stream_fps=stream_fps,
             max_action_age_ms=max_action_age_ms,
             metadata_capacity=metadata_capacity,
+            track_motor_context=track_motor_context,
+            sync_actions=sync_actions,
+            stream_codec=stream_codec,
+            h264_crf=h264_crf,
+            h264_gop_size=h264_gop_size,
         )
 
     def _close_unlocked(self) -> None:
@@ -323,7 +352,7 @@ class ContinuousVLAFrameStream:
     replaces stale unconsumed frames. JPEG bytes are retained briefly so a
     response can be paired with the exact image used by the policy without
     keeping a full-resolution raw-frame history in memory. Capture timestamps
-    mark the local monotonic time after the capture provider returns; they are
+    mark the local monotonic time before the capture provider starts; they are
     not OS presentation timestamps.
     """
 
@@ -337,6 +366,11 @@ class ContinuousVLAFrameStream:
         stream_fps: float,
         max_action_age_ms: float,
         metadata_capacity: int,
+        track_motor_context: bool = False,
+        sync_actions: bool = False,
+        stream_codec: str = "h264rgb",
+        h264_crf: Optional[int] = None,
+        h264_gop_size: int = 60,
     ) -> None:
         if not callable(frame_provider):
             raise TypeError("frame_provider must be callable and return an RGB NumPy frame")
@@ -345,8 +379,13 @@ class ContinuousVLAFrameStream:
             raise ValueError("capture_fps, stream_fps, and max_action_age_ms must be finite and positive")
         if metadata_capacity < 2:
             raise ValueError("metadata_capacity must be at least 2")
+        if sync_actions and not track_motor_context:
+            raise ValueError("sync_actions requires motor context tracking")
         if websocket is None:
             raise RuntimeError("websocket-client package is required for continuous frame streaming")
+        codec_norm = str(stream_codec or "h264rgb").strip().lower()
+        if codec_norm not in ("h264rgb", "h264", "jpeg"):
+            raise ValueError(f"Unsupported stream_codec={stream_codec!r} (expected 'h264rgb', 'h264', or 'jpeg')")
 
         self.client = client
         self.frame_provider = frame_provider
@@ -355,14 +394,37 @@ class ContinuousVLAFrameStream:
         self.stream_fps = float(stream_fps)
         self.max_action_age_ms = float(max_action_age_ms)
         self.metadata_capacity = int(metadata_capacity)
+        self.stream_codec = codec_norm
+        self._is_h264 = codec_norm in ("h264rgb", "h264")
+        self._h264_codec_name = "libx264rgb" if codec_norm == "h264rgb" else "libx264"
+        self._h264_crf = h264_crf
+        self._h264_gop_size = max(1, int(h264_gop_size))
+        self._h264_encoder: Optional[Any] = None
+        self._h264_wire_seq = 0
+        self._force_idr = threading.Event()
+        self._force_idr.set()
+        if self._is_h264:
+            # Fail fast if PyAV is absent instead of silently falling back to JPEG.
+            from avcs.runtime.video_stream import H264StreamEncoder, pack_h264_packet  # noqa: F401
+            self._h264_cls = H264StreamEncoder
+            self._pack_h264 = pack_h264_packet
+        else:
+            self._h264_cls = None
+            self._pack_h264 = None
         self._stop = threading.Event()
         self._capture_wakeup = threading.Event()
+        self._capture_now = threading.Event()
+        self._send_now = threading.Event()
         self._latest_lock = threading.Lock()
-        self._latest_capture: Optional[Tuple[int, np.ndarray, float]] = None
+        self._motor_context = MotorContext(resolved_seq=0 if sync_actions else None) if track_motor_context else None
+        self._pending_decision: Optional[Tuple[int, float]] = None
+        self._last_motor_completion = 0.0
+        self._latest_capture: Optional[Tuple[int, np.ndarray, float, Optional[MotorContext]]] = None
         self._sequence = 0
         self._last_sent_sequence = 0
         self._metadata_lock = threading.Lock()
-        self._metadata: Dict[int, Tuple[bytes, float, int, int]] = {}
+        self._metadata: Dict[int, Tuple[Any, float, int, int, Optional[MotorContext]]] = {}
+        self._metadata_cap = min(self.metadata_capacity, 8) if self._is_h264 else self.metadata_capacity
         self._result_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=1)
         self._stats_lock = threading.Lock()
         self._stats = {
@@ -371,18 +433,28 @@ class ContinuousVLAFrameStream:
             "frames_coalesced_before_send": 0,
             "responses_matched": 0,
             "responses_unmatched": 0,
+            "responses_before_motor_completion": 0,
             "results_coalesced_before_consume": 0,
             "predictions_fresh_at_decision": 0,
             "predictions_stale_at_decision": 0,
+            "server_skipped_during_action": 0,
+            "actions_completed": 0,
+            "proposals_skipped": 0,
+            "pli_requests_received": 0,
         }
         self._frame_age_samples_ms: List[float] = []
+        self._completion_samples_ms: List[float] = []
         self._error: Optional[BaseException] = None
         self._error_lock = threading.Lock()
         self._ws: Optional[Any] = None
         self._send_lock = threading.Lock()
         self._threads: List[threading.Thread] = []
 
-        ws_url = client._resolve_ws_url(self.instruction)
+        ws_url = (
+            client._resolve_h264_ws_url(self.instruction)
+            if self._is_h264
+            else client._resolve_ws_url(self.instruction)
+        )
         auth_headers = client._auth_headers()
         if auth_headers:
             ws_headers = [f"{key}: {value}" for key, value in auth_headers.items()]
@@ -414,6 +486,11 @@ class ContinuousVLAFrameStream:
         with self._stats_lock:
             result: Dict[str, Any] = dict(self._stats)
             age_samples = sorted(self._frame_age_samples_ms)
+            completions = sorted(self._completion_samples_ms)
+        for pct in (50, 95):
+            result[f"capture_to_completion_p{pct}_ms"] = (
+                round(completions[math.ceil(len(completions) * pct / 100) - 1], 2) if completions else None
+            )
         if age_samples:
             result["frame_age_p50_ms"] = round(age_samples[int(round((len(age_samples) - 1) * 0.50))], 2)
             result["frame_age_p95_ms"] = round(age_samples[int(round((len(age_samples) - 1) * 0.95))], 2)
@@ -442,11 +519,49 @@ class ContinuousVLAFrameStream:
                 self._error = exc
         self._stop.set()
         self._capture_wakeup.set()
+        self._capture_now.set()
+        self._send_now.set()
+
+    def _resume_after_decision(self) -> None:
+        """Called with _latest_lock held. Interrupt both periodic timers."""
+        self._pending_decision = None
+        self._latest_capture = None
+        self._capture_now.set()
+        self._send_now.set()
+
+    def record_motor_completion(
+        self, seq: int, action: Optional[str], cursor_xy: Optional[Tuple[float, float]] = None,
+    ) -> float:
+        """Publish successful local injection. Keyboard actions retain the last commanded cursor."""
+        with self._latest_lock:
+            previous = self._motor_context
+            if previous is None:
+                raise RuntimeError("motor context tracking is disabled")
+            if type(seq) is not int or not previous.seq < seq <= self._sequence:
+                raise ValueError("motor completion must refer to a newer captured sequence")
+            pending = self._pending_decision
+            if previous.resolved_seq is not None and (pending is None or pending[0] != seq):
+                raise ValueError("motor completion does not match the delivered decision")
+            self._motor_context = MotorContext(
+                seq, action, previous.cursor_xy if cursor_xy is None else cursor_xy,
+                resolved_seq=seq if previous.resolved_seq is not None else None,
+            )
+            self._last_motor_completion = time.monotonic()
+            self._resume_after_decision()
+            with self._stats_lock:
+                self._stats["actions_completed"] += 1
+                if pending is not None:
+                    self._completion_samples_ms.append((self._last_motor_completion - pending[1]) * 1000)
+                    del self._completion_samples_ms[:-512]
+            return self._last_motor_completion
 
     def _capture_loop(self) -> None:
         interval = 1.0 / self.capture_fps
         while not self._stop.is_set():
-            started = time.monotonic()
+            with self._latest_lock:
+                self._capture_now.clear()
+                started = time.monotonic()
+                context_at_capture = self._motor_context
             try:
                 frame = np.asarray(self.frame_provider())
                 if frame.ndim != 3 or frame.shape[2] not in (3, 4) or frame.size == 0:
@@ -455,43 +570,92 @@ class ContinuousVLAFrameStream:
                     frame = frame[:, :, :3]
                 frame = np.ascontiguousarray(frame[:, :, :3], dtype=np.uint8)
                 with self._latest_lock:
+                    if context_at_capture is not self._motor_context or started <= self._last_motor_completion:
+                        # The provider was already reading pixels during injection.
+                        continue
                     self._sequence += 1
-                    self._latest_capture = (self._sequence, frame, time.monotonic())
+                    self._latest_capture = (self._sequence, frame, started, context_at_capture)
                 with self._stats_lock:
                     self._stats["frames_captured"] += 1
                 self._capture_wakeup.set()
             except Exception as exc:
                 self._set_error(exc)
                 return
-            self._stop.wait(max(0.0, interval - (time.monotonic() - started)))
+            self._capture_now.wait(max(0.0, interval - (time.monotonic() - started)))
 
     def _sender_loop(self) -> None:
         interval = 1.0 / self.stream_fps
         while not self._stop.is_set():
             started = time.monotonic()
             with self._latest_lock:
+                self._send_now.clear()
                 captured = self._latest_capture
             if captured is None or captured[0] == self._last_sent_sequence:
                 self._capture_wakeup.wait(interval)
                 self._capture_wakeup.clear()
                 continue
 
-            seq, frame, captured_at = captured
+            seq, frame, captured_at, motor_context = captured
             try:
                 height, width = frame.shape[:2]
-                jpeg = encode_turbo_jpeg(frame, quality=self.client.jpeg_quality)
-                header = json.dumps({
+                fields = {
                     "instruction": self.instruction,
                     "width": int(width),
                     "height": int(height),
                     "seq": int(seq),
                     "session_id": self.client.session_id,
                     "capture_monotonic": captured_at,
-                }).encode("utf-8")
-                packet = len(header).to_bytes(4, byteorder="big") + header + jpeg
+                }
+                if motor_context is not None:
+                    fields["motor_context"] = {
+                        "seq": motor_context.seq, "action": motor_context.action, "cursor_xy": motor_context.cursor_xy,
+                    }
+                    if motor_context.resolved_seq is not None:
+                        fields["motor_context"]["resolved_seq"] = motor_context.resolved_seq
+                    with self._latest_lock:
+                        if motor_context is not self._motor_context:
+                            continue
+                if self._is_h264:
+                    if (
+                        self._h264_encoder is None
+                        or self._h264_encoder.orig_width != int(width)
+                        or self._h264_encoder.orig_height != int(height)
+                    ):
+                        if self._h264_encoder is not None:
+                            self._h264_encoder.close()
+                        self._h264_encoder = self._h264_cls(
+                            int(width),
+                            int(height),
+                            fps=max(1, int(round(self.stream_fps))),
+                            codec=self._h264_codec_name,
+                            crf=self._h264_crf,
+                            gop_size=self._h264_gop_size,
+                        )
+                        self._force_idr.set()
+                    want_idr = self._force_idr.is_set()
+                    if want_idr:
+                        self._force_idr.clear()
+                    nal_bytes, is_key = self._h264_encoder.encode_frame(frame, force_idr=want_idr)
+                    if not nal_bytes:
+                        continue
+                    self._h264_wire_seq += 1
+                    fields.update({
+                        "h264_seq": int(self._h264_wire_seq),
+                        "orig_w": int(width),
+                        "orig_h": int(height),
+                        "is_keyframe": bool(is_key),
+                        "codec": self._h264_codec_name,
+                    })
+                    packet = self._pack_h264(nal_bytes, fields)
+                    stored_source: Any = frame
+                else:
+                    jpeg = encode_turbo_jpeg(frame, quality=self.client.jpeg_quality)
+                    header = json.dumps(fields).encode("utf-8")
+                    packet = len(header).to_bytes(4, byteorder="big") + header + jpeg
+                    stored_source = jpeg
                 with self._metadata_lock:
-                    self._metadata[seq] = (jpeg, captured_at, int(width), int(height))
-                    while len(self._metadata) > self.metadata_capacity:
+                    self._metadata[seq] = (stored_source, captured_at, int(width), int(height), motor_context)
+                    while len(self._metadata) > self._metadata_cap:
                         oldest = min(self._metadata)
                         self._metadata.pop(oldest, None)
                 with self._send_lock:
@@ -505,22 +669,32 @@ class ContinuousVLAFrameStream:
             except Exception as exc:
                 self._set_error(exc)
                 return
-            self._stop.wait(max(0.0, interval - (time.monotonic() - started)))
+            self._send_now.wait(max(0.0, interval - (time.monotonic() - started)))
 
     def _receiver_loop(self) -> None:
+        last_matched_at = time.monotonic()
         while not self._stop.is_set():
+            if time.monotonic() - last_matched_at > self.client.timeout_s:
+                self._set_error(TimeoutError("No sequence-matched VLA response before the stream timeout"))
+                return
             try:
                 if self._ws is None:
                     return
                 raw_message = self._ws.recv()
                 if not raw_message:
-                    continue
+                    raise ConnectionError("VLA stream closed by the server")
                 response = json.loads(raw_message)
                 if not isinstance(response, dict):
                     continue
-                try:
-                    seq = int(response.get("seq"))
-                except (TypeError, ValueError):
+                if response.get("type") == "pli":
+                    self._force_idr.set()
+                    with self._stats_lock:
+                        self._stats["pli_requests_received"] += 1
+                    continue
+                seq = response.get("seq")
+                if type(seq) is not int or seq < 1:
+                    with self._stats_lock:
+                        self._stats["responses_unmatched"] += 1
                     continue
                 with self._metadata_lock:
                     metadata = self._metadata.pop(seq, None)
@@ -529,12 +703,25 @@ class ContinuousVLAFrameStream:
                     # never let an unpaired action reach the capability gate.
                     with self._stats_lock:
                         self._stats["responses_unmatched"] += 1
+                    if response.get("resolve_before_next"):
+                        raise RuntimeError("Cannot resolve an unmatched stream action")
                     continue
                 with self._stats_lock:
                     self._stats["responses_matched"] += 1
-                jpeg, captured_at, width, height = metadata
-                with Image.open(io.BytesIO(jpeg)) as image:
-                    source_frame = np.array(image.convert("RGB"), dtype=np.uint8, copy=True)
+                last_matched_at = time.monotonic()
+                jpeg, captured_at, width, height, context = metadata
+                if context is not None and not response.get("error"):
+                    echoed = response.get("motor_context_seq")
+                    if type(echoed) is not int or echoed != context.seq:
+                        raise RuntimeError("VLA server did not acknowledge the source frame's motor context")
+                    if context.resolved_seq is not None:
+                        resolved = response.get("resolved_seq")
+                        if type(resolved) is not int or resolved != context.resolved_seq:
+                            raise RuntimeError("VLA server did not acknowledge the source frame's resolved decision")
+                        if response.get("action") != "wait" and response.get("resolve_before_next") is not True:
+                            raise RuntimeError("Missing VLA action synchronization")
+                        with self._stats_lock:
+                            self._stats["server_skipped_during_action"] += response.get("stream_skipped_during_action", 0)
                 age_ms = max(0.0, (time.monotonic() - captured_at) * 1000.0)
                 response["client_frame_seq"] = seq
                 response["client_frame_age_ms"] = age_ms
@@ -543,7 +730,7 @@ class ContinuousVLAFrameStream:
                 response["client_frame_height"] = height
                 item = {
                     "response": response,
-                    "frame": source_frame,
+                    "_source_jpeg": jpeg,
                     "capture_monotonic": captured_at,
                     "frame_age_ms": age_ms,
                     "seq": seq,
@@ -569,22 +756,55 @@ class ContinuousVLAFrameStream:
                 return
 
     def next_result(self, timeout: Optional[float] = None) -> Dict[str, Any]:
-        """Return the newest sequence-matched prediction or raise on stream failure."""
-        try:
-            result = self._result_queue.get(timeout=timeout)
-        except queue.Empty as exc:
+        """One consumer. Requesting another decision skips any unexecuted proposal."""
+        with self._latest_lock:
+            if self._pending_decision is not None:
+                self._motor_context = replace(self._motor_context, resolved_seq=self._pending_decision[0])
+                self._resume_after_decision()
+                with self._stats_lock:
+                    self._stats["proposals_skipped"] += 1
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                # Even an unbounded caller needs to wake if a worker exits
+                # without a final prediction (disconnect or capture error).
+                result = self._result_queue.get(timeout=min(remaining, 0.1) if remaining is not None else 0.1)
+            except queue.Empty as exc:
+                error = self.error
+                if error is not None:
+                    raise RuntimeError(f"Continuous VLA frame stream failed: {error}") from error
+                if self._stop.is_set():
+                    raise RuntimeError("Continuous VLA frame stream stopped") from exc
+                if deadline is None or time.monotonic() < deadline:
+                    continue
+                raise TimeoutError("Timed out waiting for a continuous VLA frame result") from exc
             error = self.error
             if error is not None:
                 raise RuntimeError(f"Continuous VLA frame stream failed: {error}") from error
-            raise TimeoutError("Timed out waiting for a continuous VLA frame result") from exc
-        error = self.error
-        if error is not None:
-            raise RuntimeError(f"Continuous VLA frame stream failed: {error}") from error
+            if self._stop.is_set():
+                raise RuntimeError("Continuous VLA frame stream stopped")
+            with self._latest_lock:
+                if result["capture_monotonic"] > self._last_motor_completion or result["response"].get("error"):
+                    if result["response"].get("resolve_before_next") is True:
+                        self._pending_decision = (result["seq"], result["capture_monotonic"])
+                    break
+            with self._stats_lock:
+                self._stats["responses_before_motor_completion"] += 1
+        jpeg = result.pop("_source_jpeg")
+        age_ms = max(0.0, (time.monotonic() - result["capture_monotonic"]) * 1000.0)
+        result["frame_age_ms"] = age_ms
+        result["response"]["client_frame_age_ms"] = age_ms
+        result["frame"] = None
+        if age_ms <= self.max_action_age_ms and not result["response"].get("error"):
+            result["frame"] = jpeg if isinstance(jpeg, np.ndarray) else decode_turbo_jpeg_to_numpy(jpeg)
         return result
 
     def stop(self) -> None:
         self._stop.set()
         self._capture_wakeup.set()
+        self._capture_now.set()
+        self._send_now.set()
         with self._send_lock:
             ws = self._ws
             self._ws = None
@@ -596,6 +816,9 @@ class ContinuousVLAFrameStream:
         for thread in self._threads:
             if thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=2.0)
+        if self._h264_encoder is not None:
+            self._h264_encoder.close()
+            self._h264_encoder = None
 
     def __enter__(self) -> "ContinuousVLAFrameStream":
         return self

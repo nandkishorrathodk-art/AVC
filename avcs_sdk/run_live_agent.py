@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import math
 import os
 from pathlib import Path
@@ -204,6 +205,7 @@ def save_dry_run_overlay_png(
     allowed: bool,
     reason: str,
     turn: int,
+    requested_allowed: Optional[bool] = None,
 ) -> Path:
     """Render predicted crosshair + action + CapabilityKernel decision overlay PNG for safe dry-run review."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,14 +229,60 @@ def save_dry_run_overlay_png(
         draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=(255, 255, 0))
 
     badge = "ALLOW" if allowed else "BLOCK"
+    req_suffix = ""
+    if requested_allowed is not None:
+        req_suffix = f" | req={'ALLOW' if requested_allowed else 'BLOCK'}"
     hud = (
         f"Turn {turn} | act={action} | peak={peak_probability:.3f} | "
-        f"kernel={badge} ({reason[:64]})"
+        f"all={badge}{req_suffix} ({reason[:52]})"
     )
     draw.rectangle((0, 0, w, 28), fill=(15, 18, 24))
-    draw.text((8, 6), hud, fill=(90, 245, 140) if allowed else (255, 110, 110))
+    hud_ok = allowed and (requested_allowed is not False)
+    draw.text((8, 6), hud, fill=(90, 245, 140) if hud_ok else (255, 110, 110))
     pil_img.save(out_path, format="PNG")
     return out_path
+
+
+def _preview_action_auth(
+    preview_kernel: CapabilityKernel,
+    requested_preview_kernel: CapabilityKernel,
+    *,
+    op: str,
+    query: Optional[str],
+    source: str,
+    peak_probability: float,
+    point_norm: Optional[Tuple[float, float]],
+    frame: Optional[object],
+    arguments: Optional[Dict[str, Any]] = None,
+    label: Optional[str] = None,
+) -> Tuple[bool, str, bool, str]:
+    """Evaluate dry-run authorization against both all-mutating-ops and actual requested --grant sets."""
+    all_allowed, all_reason = _authorize_live_action(
+        preview_kernel,
+        op=op,
+        query=query,
+        source=source,
+        peak_probability=peak_probability,
+        point_norm=point_norm,
+        frame=frame,
+        arguments=arguments,
+    )
+    req_allowed, req_reason = _authorize_live_action(
+        requested_preview_kernel,
+        op=op,
+        query=query,
+        source=source,
+        peak_probability=peak_probability,
+        point_norm=point_norm,
+        frame=frame,
+        arguments=arguments,
+    )
+    display = label or op
+    print(
+        f"[DRY RUN] {display} preview_all={'ALLOW' if all_allowed else 'BLOCK'} ({all_reason}) | "
+        f"preview_requested={'ALLOW' if req_allowed else 'BLOCK'} ({req_reason}); physical actuation bypassed."
+    )
+    return all_allowed, all_reason, req_allowed, req_reason
 
 
 def _authorize_live_action(
@@ -294,6 +342,10 @@ def run_agent(
     capture_fps: float = 30.0,
     stream_fps: float = 8.0,
     max_action_age_ms: float = 500.0,
+    stream_report: Optional[Path] = None,
+    stream_codec: str = "h264rgb",
+    max_verify_retries: int = 1,
+    max_unverified_streak: int = 3,
 ) -> None:
     """Run the sovereign single-brain Pure-RGB frame/action loop.
 
@@ -306,6 +358,10 @@ def run_agent(
     """
     if fixture_image and not dry_run:
         raise ValueError("--fixture-image is restricted to --dry-run; live actuation requires a fresh desktop capture")
+    if stream_report is not None and (not continuous_video or not base_url or checkpoint_path):
+        raise ValueError("--stream-report requires the remote continuous video path")
+    if stream_report is not None and stream_report.exists():
+        raise FileExistsError(f"Stream report already exists: {stream_report}")
     if continuous_video and not all(
         math.isfinite(float(rate)) and float(rate) > 0
         for rate in (capture_fps, stream_fps, max_action_age_ms)
@@ -335,6 +391,17 @@ def run_agent(
         granted_ops=tuple(KERNEL_MUTATING_OPS),
         min_peak_probability=0.75,
     )
+    requested_preview_kernel = CapabilityKernel(
+        granted_ops=active_grants,
+        min_peak_probability=0.75,
+    )
+    if dry_run:
+        grant_label = ", ".join(active_grants) if active_grants else "none"
+        print(f"[Dry-Run Requested Grants]: {grant_label} (all-mutating-ops preview also shown)")
+    if max_verify_retries < 0:
+        raise ValueError("max_verify_retries must be >= 0")
+    if max_unverified_streak < 1:
+        raise ValueError("max_unverified_streak must be >= 1")
 
     vla_engine = None
     remote_vla_client = None
@@ -394,6 +461,9 @@ def run_agent(
         print("[Hand Motor] Non-Windows host: motor actuation is disabled (read-only perception).")
 
     remote_frame_stream = None
+    report_context: Dict[str, Any] = {}
+    terminal_proposal = None
+    run_started = time.monotonic()
     try:
         if continuous_video:
             if remote_vla_client is None:
@@ -404,11 +474,44 @@ def run_agent(
                 capture_fps=capture_fps,
                 stream_fps=stream_fps,
                 max_action_age_ms=max_action_age_ms,
+                track_motor_context=True,
+                sync_actions=True,
+                stream_codec=stream_codec,
             )
             print(
-                f"[Continuous Pure-RGB Video] capture={capture_fps:g} FPS, "
+                f"[Continuous Pure-RGB Video] codec={stream_codec}, capture={capture_fps:g} FPS, "
                 f"send<= {stream_fps:g} FPS, stale-action cutoff={max_action_age_ms:g} ms"
             )
+        last_motor_completion = 0.0
+        consecutive_unverified = 0
+
+        def record_motor_completion(result, action, cursor_xy=None) -> None:
+            nonlocal last_motor_completion
+            if remote_frame_stream is not None:
+                last_motor_completion = remote_frame_stream.record_motor_completion(result["seq"], action, cursor_xy)
+
+        def stream_result_is_current(result) -> bool:
+            if result is None:
+                return True
+            captured_at = float(result["capture_monotonic"])
+            if captured_at <= last_motor_completion:
+                print(f"[Continuous Pure-RGB Video] Dropped seq={result['seq']} captured before the last action completed.")
+                return False
+            age_ms = (time.monotonic() - captured_at) * 1000.0
+            if not math.isfinite(age_ms) or not 0 <= age_ms <= max_action_age_ms:
+                print(f"[Continuous Pure-RGB Video] Dropped stale seq={result['seq']} ({age_ms:.1f} ms).")
+                return False
+            return True
+
+        if remote_frame_stream is not None and not dry_run:
+            def guard_pointer_dispatch() -> bool:
+                return (
+                    stream_result is not None and remote_frame_stream.error is None
+                    and not is_kill_switch_pressed(motor)[0]
+                    and stream_result_is_current(stream_result)
+                )
+            motor.stream_guard = guard_pointer_dispatch
+
         for turn in range(1, max_turns + 1):
             tripped, trip_reason = is_kill_switch_pressed(motor)
             if tripped and not dry_run:
@@ -429,20 +532,20 @@ def run_agent(
                 if stream_result is None:
                     break
                 response = stream_result["response"]
+                if stream_report is not None:
+                    for key in ("model_backend", "checkpoint_loaded", "checkpoint_sha256", "max_pixels"):
+                        if key in response:
+                            report_context[key] = response[key]
                 if response.get("error"):
                     raise RuntimeError(f"Continuous VLA server error: {response['error']}")
-                eye_frame = RGBFrame(stream_result["frame"], 0.0)
                 frame_age_ms = max(
                     0.0,
                     (time.monotonic() - float(stream_result["capture_monotonic"])) * 1000.0,
                 )
                 remote_frame_stream.record_action_freshness(frame_age_ms)
-                if frame_age_ms > max_action_age_ms:
-                    print(
-                        f"[Continuous Pure-RGB Video] Dropped stale result seq={stream_result['seq']} "
-                        f"(frame age={frame_age_ms:.1f} ms > {max_action_age_ms:.1f} ms)."
-                    )
+                if not stream_result_is_current(stream_result) or stream_result["frame"] is None:
                     continue
+                eye_frame = RGBFrame(stream_result["frame"], 0.0)
                 directive = brain._command_from_vla_dict(response, goal)
             else:
                 eye_frame = eye.step()
@@ -455,6 +558,7 @@ def run_agent(
             )
 
             if act in ("finish", "stop", "abort"):
+                terminal_proposal = act
                 if dry_run:
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
@@ -481,7 +585,7 @@ def run_agent(
                         reason=directive.reason or "wait",
                         turn=turn,
                     )
-                else:
+                elif remote_frame_stream is None:
                     time.sleep(1.0)
                 if directive.failure:
                     print(f"[AVCS Agent] Halting after fail-closed WAIT: {directive.reason}")
@@ -520,14 +624,16 @@ def run_agent(
 
                 sx, sy = point
                 if dry_run:
-                    allowed, reason = _authorize_live_action(
+                    allowed, reason, req_allowed, _ = _preview_action_auth(
                         preview_kernel,
+                        requested_preview_kernel,
                         op=act,
                         query=directive.target or goal,
                         source=directive.source,
                         peak_probability=peak_prob,
                         point_norm=norm_point,
                         frame=eye_frame.raw_frame,
+                        label=act,
                     )
                     h, w = eye_frame.raw_frame.shape[:2]
                     save_dry_run_overlay_png(
@@ -537,10 +643,10 @@ def run_agent(
                         point_px=(int(round(norm_point[0] * w)), int(round(norm_point[1] * h))),
                         peak_probability=peak_prob,
                         allowed=allowed,
+                        requested_allowed=req_allowed,
                         reason=reason,
                         turn=turn,
                     )
-                    print(f"[DRY RUN] {act} preview={'ALLOW' if allowed else 'BLOCK'} ({reason}); physical actuation bypassed.")
                     continue
 
                 tripped, trip_reason = is_kill_switch_pressed(motor)
@@ -560,6 +666,8 @@ def run_agent(
                     print(f"[CapabilityKernel] Refused {act}: {reason}")
                     continue
                 before = eye_frame.raw_frame
+                if not stream_result_is_current(stream_result):
+                    continue
                 try:
                     if act in ("click", "left_click"):
                         success = motor.click(sx, sy)
@@ -575,12 +683,79 @@ def run_agent(
                     print(f"[SAFETY] Motor movement halted by fail-safe: {exc}")
                     break
                 if not success:
-                    print("[WARNING] Motor movement halted by corner breakout failsafe.")
+                    print("[WARNING] Motor movement did not complete. Halting.")
                     break
+                # Triple-click has no embedding in the ten-action checkpoint.
+                action_name = {"click": "left_click", "triple_click": None}.get(act, act)
+                record_motor_completion(stream_result, action_name, norm_point)
                 if act == "mouse_move":
                     continue
                 result = motor.verify_ripple(eye.grab_screen, norm_point, before)
-                print(f"[Ripple Verifier]: Verified={result.verified}, Energy={result.surprise_magnitude:.3f}")
+                verified = bool(result.verified)
+                print(f"[Ripple Verifier]: Verified={verified}, Energy={result.surprise_magnitude:.3f}")
+                if not verified:
+                    if remote_frame_stream is None:
+                        time.sleep(0.15)
+                    recheck = motor.verify_ripple(eye.grab_screen, norm_point, before, timeout_ms=200.0)
+                    verified = bool(recheck.verified)
+                    if verified:
+                        print(
+                            f"[Ripple Verifier][settle-recheck]: Verified=True, "
+                            f"Energy={recheck.surprise_magnitude:.3f}"
+                        )
+                    elif (
+                        max_verify_retries > 0
+                        and act != "triple_click"
+                        and remote_frame_stream is None
+                        and not is_kill_switch_pressed(motor)[0]
+                    ):
+                        retry_allowed, retry_reason = _authorize_live_action(
+                            capability_kernel,
+                            op=act,
+                            query=directive.target or goal,
+                            source=directive.source,
+                            peak_probability=peak_prob,
+                            point_norm=norm_point,
+                            frame=eye_frame.raw_frame,
+                        )
+                        if retry_allowed:
+                            print(f"[RECOVERY] Click unverified; retrying {act} once at ({sx}, {sy}).")
+                            retry_before = eye.grab_screen()
+                            try:
+                                if act in ("click", "left_click"):
+                                    retry_ok = motor.click(sx, sy)
+                                elif act == "right_click":
+                                    retry_ok = motor.right_click(sx, sy)
+                                else:
+                                    retry_ok = motor.double_click(sx, sy)
+                            except RuntimeError as exc:
+                                print(f"[SAFETY] Retry halted by fail-safe: {exc}")
+                                break
+                            if not retry_ok:
+                                print("[WARNING] Retry motor movement did not complete. Halting.")
+                                break
+                            retry_result = motor.verify_ripple(eye.grab_screen, norm_point, retry_before)
+                            verified = bool(retry_result.verified)
+                            print(
+                                f"[Ripple Verifier][retry]: Verified={verified}, "
+                                f"Energy={retry_result.surprise_magnitude:.3f}"
+                            )
+                        else:
+                            print(f"[RECOVERY] Retry skipped; capability refused ({retry_reason}).")
+                if verified:
+                    consecutive_unverified = 0
+                else:
+                    consecutive_unverified += 1
+                    print(
+                        f"[RECOVERY] Action {act} remained unverified "
+                        f"({consecutive_unverified}/{max_unverified_streak})."
+                    )
+                    if consecutive_unverified >= max_unverified_streak:
+                        print(
+                            f"[RECOVERY] Halting after {consecutive_unverified} "
+                            "consecutive unverified actions."
+                        )
+                        break
                 continue
 
             if act in ("left_click_drag", "drag", "drag_start"):
@@ -607,11 +782,17 @@ def run_agent(
                 end_norm = end_res[1]
                 drag_args = {"point2": end_norm, "peak2": peak_prob}
                 if dry_run:
-                    allowed, reason = _authorize_live_action(
-                        preview_kernel, op="drag", query=directive.target or goal,
-                        source=directive.source, peak_probability=peak_prob,
-                        point_norm=start_norm, frame=eye_frame.raw_frame,
+                    allowed, reason, req_allowed, _ = _preview_action_auth(
+                        preview_kernel,
+                        requested_preview_kernel,
+                        op="drag",
+                        query=directive.target or goal,
+                        source=directive.source,
+                        peak_probability=peak_prob,
+                        point_norm=start_norm,
+                        frame=eye_frame.raw_frame,
                         arguments=drag_args,
+                        label=act,
                     )
                     h, w = eye_frame.raw_frame.shape[:2]
                     save_dry_run_overlay_png(
@@ -621,6 +802,7 @@ def run_agent(
                         point_px=(int(round(end_norm[0] * w)), int(round(end_norm[1] * h))),
                         peak_probability=peak_prob,
                         allowed=allowed,
+                        requested_allowed=req_allowed,
                         reason=reason,
                         turn=turn,
                     )
@@ -639,13 +821,42 @@ def run_agent(
                     print(f"[CapabilityKernel] Refused drag: {reason}")
                     continue
                 before = eye_frame.raw_frame
+                if not stream_result_is_current(stream_result):
+                    continue
                 try:
                     success = motor.drag(sx, sy, ex, ey)
                 except RuntimeError as exc:
                     print(f"[SAFETY] Drag halted by fail-safe: {exc}")
                     break
                 if success:
-                    motor.verify_ripple(eye.grab_screen, end_norm, before)
+                    record_motor_completion(stream_result, "drag_start", end_norm)
+                    end_result = motor.verify_ripple(eye.grab_screen, end_norm, before)
+                    drag_verified = bool(end_result.verified)
+                    start_energy = 0.0
+                    if not drag_verified:
+                        start_result = motor.verify_ripple(
+                            eye.grab_screen, start_norm, before, timeout_ms=150.0
+                        )
+                        drag_verified = bool(start_result.verified)
+                        start_energy = float(start_result.surprise_magnitude)
+                    print(
+                        f"[Ripple Verifier][drag]: Verified={drag_verified}, "
+                        f"EndEnergy={end_result.surprise_magnitude:.3f}, StartEnergy={start_energy:.3f}"
+                    )
+                    if drag_verified:
+                        consecutive_unverified = 0
+                    else:
+                        consecutive_unverified += 1
+                        print(
+                            f"[RECOVERY] Drag remained unverified "
+                            f"({consecutive_unverified}/{max_unverified_streak}); not blindly re-dragging."
+                        )
+                        if consecutive_unverified >= max_unverified_streak:
+                            print(
+                                f"[RECOVERY] Halting after {consecutive_unverified} "
+                                "consecutive unverified actions."
+                            )
+                            break
                 else:
                     print("[WARNING] Drag halted by corner breakout failsafe.")
                     break
@@ -667,23 +878,29 @@ def run_agent(
                         )
                     print(f"[CapabilityKernel] Fail-closed NOOP for scroll: {reason}.")
                     continue
-                dx, dy = directive.scroll_delta
-                delta = dy if dy != 0 else dx
+                dx, dy = int(directive.scroll_delta[0]), int(directive.scroll_delta[1])
                 resolved = _resolve_screen_point(eye, [], directive.coordinate, directive.target, frame_size=frame_sz) if directive.coordinate else None
                 sx, sy = resolved[0] if resolved is not None else (None, None)
                 scroll_args = {"scroll_delta": directive.scroll_delta}
                 if dry_run:
-                    allowed, reason = _authorize_live_action(
-                        preview_kernel, op="scroll", query=directive.target or goal,
-                        source=directive.source, peak_probability=peak_prob,
-                        point_norm=None, frame=eye_frame.raw_frame,
+                    allowed, reason, req_allowed, _ = _preview_action_auth(
+                        preview_kernel,
+                        requested_preview_kernel,
+                        op="scroll",
+                        query=directive.target or goal,
+                        source=directive.source,
+                        peak_probability=peak_prob,
+                        point_norm=None,
+                        frame=eye_frame.raw_frame,
                         arguments=scroll_args,
+                        label=f"scroll(dx={dx}, dy={dy})",
                     )
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
                         Path(overlay_dir) / f"turn_{turn:03d}_scroll.png",
                         action=act, point_px=(sx, sy) if sx is not None else None,
                         peak_probability=peak_prob, allowed=allowed,
+                        requested_allowed=req_allowed,
                         reason=reason, turn=turn,
                     )
                     continue
@@ -700,8 +917,19 @@ def run_agent(
                 if not allowed:
                     print(f"[CapabilityKernel] Refused scroll: {reason}")
                     continue
+                if not stream_result_is_current(stream_result):
+                    continue
                 try:
-                    motor.scroll(delta, x=sx, y=sy)
+                    if dy != 0 and dx != 0:
+                        scroll_ok = motor.scroll(dy, x=sx, y=sy, horizontal_delta=dx)
+                    elif dy != 0:
+                        scroll_ok = motor.scroll(dy, x=sx, y=sy)
+                    else:
+                        scroll_ok = motor.hscroll(dx, x=sx, y=sy)
+                    if not scroll_ok:
+                        print("[Hand Motor] Scroll did not complete. Halting.")
+                        break
+                    record_motor_completion(stream_result, "scroll", resolved[1] if resolved is not None else None)
                 except RuntimeError as exc:
                     print(f"[SAFETY] Scroll halted by fail-safe: {exc}")
                     break
@@ -722,18 +950,25 @@ def run_agent(
                     continue
                 key_args = {"keys": keys}
                 if dry_run:
-                    allowed, reason = _authorize_live_action(
-                        preview_kernel, op="hotkey" if len(keys) > 1 else "press_key",
-                        query="+".join(keys), source=directive.source,
-                        peak_probability=peak_prob, point_norm=None,
+                    op_name = "hotkey" if len(keys) > 1 else "press_key"
+                    allowed, reason, req_allowed, _ = _preview_action_auth(
+                        preview_kernel,
+                        requested_preview_kernel,
+                        op=op_name,
+                        query="+".join(keys),
+                        source=directive.source,
+                        peak_probability=peak_prob,
+                        point_norm=None,
                         frame=eye_frame.raw_frame,
                         arguments=key_args,
+                        label=op_name,
                     )
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
                         Path(overlay_dir) / f"turn_{turn:03d}_hotkey.png",
                         action=act, point_px=None, peak_probability=peak_prob,
-                        allowed=allowed, reason=reason, turn=turn,
+                        allowed=allowed, requested_allowed=req_allowed,
+                        reason=reason, turn=turn,
                     )
                     continue
                 tripped, trip_reason = is_kill_switch_pressed(motor)
@@ -750,8 +985,14 @@ def run_agent(
                 if not allowed:
                     print(f"[CapabilityKernel] Refused hotkey: {reason}")
                     continue
+                if not stream_result_is_current(stream_result):
+                    continue
                 try:
-                    motor.hotkey(*keys) if len(keys) > 1 else motor.key(keys[0])
+                    success = motor.hotkey(*keys) if len(keys) > 1 else motor.key(keys[0])
+                    if not success:
+                        print("[Hand Motor] Key injection did not complete. Halting.")
+                        break
+                    record_motor_completion(stream_result, "hotkey")
                 except RuntimeError as exc:
                     print(f"[SAFETY] Keyboard injection halted by fail-safe: {exc}")
                     break
@@ -771,17 +1012,24 @@ def run_agent(
                     continue
                 type_args = {"text": directive.text}
                 if dry_run:
-                    allowed, reason = _authorize_live_action(
-                        preview_kernel, op="type_text", query=directive.target or goal,
-                        source=directive.source, peak_probability=peak_prob,
-                        point_norm=None, frame=eye_frame.raw_frame,
+                    allowed, reason, req_allowed, _ = _preview_action_auth(
+                        preview_kernel,
+                        requested_preview_kernel,
+                        op="type_text",
+                        query=directive.target or goal,
+                        source=directive.source,
+                        peak_probability=peak_prob,
+                        point_norm=None,
+                        frame=eye_frame.raw_frame,
                         arguments=type_args,
+                        label="type_text",
                     )
                     save_dry_run_overlay_png(
                         eye_frame.raw_frame,
                         Path(overlay_dir) / f"turn_{turn:03d}_type.png",
                         action=act, point_px=None, peak_probability=peak_prob,
-                        allowed=allowed, reason=reason, turn=turn,
+                        allowed=allowed, requested_allowed=req_allowed,
+                        reason=reason, turn=turn,
                     )
                     continue
                 tripped, trip_reason = is_kill_switch_pressed(motor)
@@ -797,8 +1045,13 @@ def run_agent(
                 if not allowed:
                     print(f"[CapabilityKernel] Refused type_text: {reason}")
                     continue
+                if not stream_result_is_current(stream_result):
+                    continue
                 try:
-                    motor.type_text(directive.text)
+                    if not motor.type_text(directive.text):
+                        print("[Hand Motor] Text injection did not complete. Halting.")
+                        break
+                    record_motor_completion(stream_result, "type_text")
                 except RuntimeError as exc:
                     print(f"[SAFETY] Keyboard typing halted by fail-safe: {exc}")
                     break
@@ -806,6 +1059,8 @@ def run_agent(
 
             print(f"[CapabilityKernel] Fail-closed NOOP: unsupported action '{act}'.")
     finally:
+        failed = sys.exc_info()[0] is not None
+        elapsed_ms = round((time.monotonic() - run_started) * 1000.0, 2)
         if remote_frame_stream is not None:
             remote_frame_stream.stop()
             stats = remote_frame_stream.stats
@@ -814,11 +1069,38 @@ def run_agent(
                 f"captured={stats['frames_captured']}, sent={stats['frames_sent']}, "
                 f"coalesced={stats['frames_coalesced_before_send']}, "
                 f"matched={stats['responses_matched']}, unmatched={stats['responses_unmatched']}, "
+                f"pre_action_drops={stats['responses_before_motor_completion']}, "
                 f"result_coalesced={stats['results_coalesced_before_consume']}, "
                 f"fresh={stats['predictions_fresh_at_decision']}, stale={stats['predictions_stale_at_decision']}, "
-                f"frame_age_p50/p95_ms={stats['frame_age_p50_ms']}/{stats['frame_age_p95_ms']}"
+                f"frame_age_p50/p95_ms={stats['frame_age_p50_ms']}/{stats['frame_age_p95_ms']}, "
+                f"completed={stats['actions_completed']}, skipped={stats['proposals_skipped']}, "
+                f"server_skipped={stats['server_skipped_during_action']}, "
+                f"capture_to_completion_p50/p95_ms={stats['capture_to_completion_p50_ms']}/"
+                f"{stats['capture_to_completion_p95_ms']}"
             )
         eye.close()
+        if stream_report is not None:
+            stream_report.parent.mkdir(parents=True, exist_ok=True)
+            report = {
+                "schema_version": 1,
+                "session_id": eff_session_id,
+                "dry_run": dry_run,
+                "capture_source": "fixture" if fixture_image is not None else "desktop",
+                "capture_fps_requested": capture_fps,
+                "stream_fps_requested": stream_fps,
+                "stream_codec": stream_codec,
+                "max_action_age_ms": max_action_age_ms,
+                "elapsed_ms": elapsed_ms,
+                "frame_age_boundary": "decoded_result_before_local_authorization",
+                "terminal_proposal": terminal_proposal,
+                "execution_error": failed,
+                "task_outcome": "unverified",
+                "model": report_context,
+                "stream": stats if remote_frame_stream is not None else None,
+            }
+            with stream_report.open("x", encoding="utf-8") as destination:
+                json.dump(report, destination, indent=2, allow_nan=False)
+                destination.write("\n")
 
 def run_monitor(seconds: int = 10, api_key: Optional[str] = None) -> None:
     from .eye_stream import EyeStream
@@ -846,7 +1128,137 @@ def run_monitor(seconds: int = 10, api_key: Optional[str] = None) -> None:
     eye.close()
 
 
-def run_check(api_key: Optional[str] = None) -> int:
+def run_vla_check(
+    checkpoint_path: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model_backend: str = "auto",
+    max_pixels: int = 560 * 896,
+    coord_strategy: Optional[str] = None,
+    openvino_dir: Optional[str] = None,
+    ov_device: str = "CPU",
+    load_model: bool = False,
+) -> int:
+    """Dedicated health check for the active 3B Pure-RGB VLA path (remote server or local checkpoint)."""
+    import hashlib
+    import urllib.error
+    import urllib.request
+    from avcs.runtime.vla_client import VLAClient
+
+    print("[AVCS Active 3B VLA Health Check]")
+    cleaned_url = base_url.strip() if isinstance(base_url, str) and base_url.strip() else None
+    if not checkpoint_path and not cleaned_url:
+        print("[!] Active 3B VLA: NOT CONFIGURED (pass --checkpoint <path.pt> or --base-url <url>).")
+        return 2
+
+    if cleaned_url:
+        client = VLAClient(server_url=cleaned_url, api_key=api_key)
+        base = client._strip_endpoint_suffixes(cleaned_url)
+        if base.startswith("ws://"):
+            base = "http://" + base[5:]
+        elif base.startswith("wss://"):
+            base = "https://" + base[6:]
+        elif not (base.startswith("http://") or base.startswith("https://")):
+            base = "http://" + base
+        health_url = f"{base}/health"
+        req = urllib.request.Request(health_url, headers=client._auth_headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                status_code = int(getattr(resp, "status", 200))
+                payload = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            print(f"[!] Remote VLA /health ({health_url}): FAILED ({exc})")
+            return 1
+        has_weights = bool(payload.get("has_weights") or payload.get("checkpoint_loaded"))
+        is_dry = bool(payload.get("dry_run"))
+        print(
+            f"[*] Remote VLA /health: HTTP {status_code} | status={payload.get('status')} "
+            f"| backend={payload.get('model_backend')} | device={payload.get('device')} "
+            f"| checkpoint_loaded={payload.get('checkpoint_loaded')} | max_pixels={payload.get('max_pixels')} "
+            f"| sha256={str(payload.get('checkpoint_sha256') or '')[:12] or 'none'} | dry_run={payload.get('dry_run')}"
+        )
+        if status_code != 200 or payload.get("status") != "healthy":
+            return 1
+        if not has_weights or is_dry:
+            print("[!] Remote VLA reachable but not serving trained non-dry-run weights.")
+            return 2
+        return 0
+
+    ckpt = Path(str(checkpoint_path))
+    if not ckpt.is_file():
+        print(f"[!] Active 3B VLA Checkpoint: NOT FOUND ({ckpt})")
+        return 1
+    try:
+        digest = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+        import torch
+
+        try:
+            raw_obj = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+            load_mode = "weights_only"
+        except Exception:
+            raw_obj = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+            load_mode = "legacy_pickle"
+    except Exception as exc:
+        print(f"[!] Active 3B VLA Checkpoint: UNREADABLE ({exc})")
+        return 1
+
+    if isinstance(raw_obj, dict) and isinstance(raw_obj.get("model_state_dict"), dict):
+        state = raw_obj["model_state_dict"]
+        meta = raw_obj.get("run_metadata") if isinstance(raw_obj.get("run_metadata"), dict) else {}
+        backend = raw_obj.get("model_backend") or meta.get("model_backend") or model_backend
+        subpixel = raw_obj.get("subpixel_offset_weights_loaded")
+        print(
+            f"[*] Active 3B VLA Checkpoint: OK ({ckpt.name}, tensors={len(state)}, "
+            f"backend={backend}, subpixel_loaded={subpixel}, sha256={digest[:12]}, load={load_mode})"
+        )
+    elif isinstance(raw_obj, dict):
+        print(
+            f"[*] Active 3B VLA Checkpoint: OK ({ckpt.name}, keys={len(raw_obj)}, "
+            f"sha256={digest[:12]}, load={load_mode})"
+        )
+    else:
+        print(f"[!] Active 3B VLA Checkpoint: UNEXPECTED FORMAT ({type(raw_obj).__name__})")
+        return 1
+
+    if load_model:
+        try:
+            from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+            eng = FastVLAInferenceEngine.from_checkpoint(
+                str(ckpt),
+                dry_run=False,
+                max_pixels=int(max_pixels),
+                coord_strategy=coord_strategy or "subpixel",
+                min_peak_probability=0.75,
+                fail_closed_wait=True,
+                model_backend=model_backend,
+                openvino_dir=openvino_dir,
+                ov_device=ov_device,
+            )
+            print(
+                f"[*] Active 3B VLA Engine Load: OK (backend={eng.model_backend}, "
+                f"ckpt_loaded={eng.checkpoint_loaded}, max_pixels={eng.max_pixels})"
+            )
+            if not eng.checkpoint_loaded:
+                return 2
+        except Exception as exc:
+            print(f"[!] Active 3B VLA Engine Load: FAILED ({exc})")
+            return 1
+    return 0
+
+
+def run_check(
+    api_key: Optional[str] = None,
+    *,
+    checkpoint_path: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model_backend: str = "auto",
+    max_pixels: int = 560 * 896,
+    coord_strategy: Optional[str] = None,
+    openvino_dir: Optional[str] = None,
+    ov_device: str = "CPU",
+    load_model: bool = False,
+) -> int:
     from .cognitive import CognitivePlanner
     from .eye_stream import EyeStream
     from .fovea_reader import FoveaReader
@@ -855,28 +1267,28 @@ def run_check(api_key: Optional[str] = None) -> int:
     print("Version: 0.2.0")
     print(f"Host OS: {sys.platform}")
 
-    # 1. System 1 EyeStream & Retina
+    # 1. [Legacy] System 1 EyeStream & Retina
     weights_loaded = False
     try:
         eye = EyeStream()
         frame = eye.step()
-        print(f"[*] System 1 Retina: OK ({frame.raw_frame.shape[1]}x{frame.raw_frame.shape[0]} px, latency={frame.latency_ms:.2f}ms)")
+        print(f"[*] [legacy] System 1 Retina: OK ({frame.raw_frame.shape[1]}x{frame.raw_frame.shape[0]} px, latency={frame.latency_ms:.2f}ms)")
         weights_loaded = bool(eye.weights_loaded)
         if weights_loaded:
-            print(f"[*] Model Weights: OK ({eye.weights_status})")
+            print(f"[*] [legacy] Model Weights: OK ({eye.weights_status})")
         else:
-            print(f"[!] Model Weights: NOT LOADED ({eye.weights_status})")
+            print(f"[!] [legacy] Model Weights: NOT LOADED ({eye.weights_status})")
         eye.close()
     except Exception as e:
-        print(f"[!] System 1 Retina: FAILED ({e})")
+        print(f"[!] [legacy] System 1 Retina: FAILED ({e})")
         return 1
 
-    # 2. Fovea Reader
+    # 2. [Legacy] Fovea Reader
     try:
         reader = FoveaReader()
-        print(f"[*] Fovea Reader (Pure-Pixel): OK (crop_size={reader.crop_size}px)")
+        print(f"[*] [legacy] Fovea Reader (Pure-Pixel): OK (crop_size={reader.crop_size}px)")
     except Exception as e:
-        print(f"[!] Fovea Reader: FAILED ({e})")
+        print(f"[!] [legacy] Fovea Reader: FAILED ({e})")
         return 1
 
     # 3. Hand Motor & Win32
@@ -888,13 +1300,13 @@ def run_check(api_key: Optional[str] = None) -> int:
         print(f"[!] Hand Motor: FAILED ({e})")
         return 1
 
-    # 4. Cognitive Planner
+    # 4. [Legacy] Cognitive Planner
     try:
         planner = CognitivePlanner()
         plan = planner.decompose_goal("Inspect test report")
-        print(f"[*] Cognitive Planner: OK (Generated {len(plan.steps)} plan steps)")
+        print(f"[*] [legacy] Cognitive Planner: OK (Generated {len(plan.steps)} plan steps)")
     except Exception as e:
-        print(f"[!] Cognitive Planner: FAILED ({e})")
+        print(f"[!] [legacy] Cognitive Planner: FAILED ({e})")
         return 1
 
     # 5. Local VLA Bridge
@@ -905,22 +1317,38 @@ def run_check(api_key: Optional[str] = None) -> int:
         print(f"[!] Local VLA Bridge: FAILED ({e})")
         return 1
 
-    if not weights_loaded:
+    # 6. Active 3B VLA (separate from legacy System 1 modules above)
+    vla_rc = run_vla_check(
+        checkpoint_path=checkpoint_path,
+        base_url=base_url,
+        api_key=api_key,
+        model_backend=model_backend,
+        max_pixels=max_pixels,
+        coord_strategy=coord_strategy,
+        openvino_dir=openvino_dir,
+        ov_device=ov_device,
+        load_model=load_model,
+    )
+    if vla_rc == 1:
+        return 1
+
+    if not weights_loaded or vla_rc != 0:
         print(
-            "\n[CHECKS INCOMPLETE] Plumbing is wired, but no trained checkpoint was "
-            "loaded, so perception is untrained. This is not a passing perception "
-            "check. See 'Model Weights' above."
+            "\n[CHECKS INCOMPLETE] Plumbing is wired, but legacy perception or active "
+            "3B VLA checkpoint/endpoint is not ready. See diagnostics above."
         )
         return 2
 
-    print("\n[ALL CHECKS PASSED] AVCS is operational with a loaded checkpoint.")
+    print("\n[ALL CHECKS PASSED] AVCS is operational with loaded legacy and active 3B VLA checks.")
     return 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pure-RGB single-brain local VLA desktop agent")
     parser.add_argument("--version", action="version", version="AVCS-SDK v0.2.0 (Parth Labs)")
-    parser.add_argument("--check", action="store_true", help="Run system diagnostic health check")
+    parser.add_argument("--check", action="store_true", help="Run legacy + active 3B VLA diagnostic health check")
+    parser.add_argument("--check-vla", action="store_true", help="Run dedicated active 3B VLA health check only")
+    parser.add_argument("--load-vla", action="store_true", help="With --check/--check-vla, instantiate FastVLAInferenceEngine to verify loading")
     parser.add_argument("--goal", type=str, default="Inspect screen and summarize active window state", help="Goal for the agent")
     parser.add_argument("--monitor", action="store_true", help="Run live commentary monitor")
     parser.add_argument("--seconds", type=int, default=8, help="Duration for monitor mode")
@@ -947,16 +1375,53 @@ def main() -> None:
     parser.add_argument("--screenshot-loop", action="store_true", help="Use the legacy one-frame/one-action loop with --base-url")
     parser.add_argument("--capture-fps", type=float, default=30.0, help="Desktop capture rate for --continuous-video")
     parser.add_argument("--stream-fps", type=float, default=8.0, help="Maximum RGB frame send rate for --continuous-video")
+    parser.add_argument(
+        "--stream-codec",
+        type=str,
+        default="h264rgb",
+        choices=["h264rgb", "h264", "jpeg"],
+        help="Continuous video transport codec (default: h264rgb 4:4:4 over /ws/stream; jpeg keeps legacy /ws/act)",
+    )
     parser.add_argument("--max-action-age-ms", type=float, default=500.0, help="Fail-closed freshness limit for a streamed frame prediction")
+    parser.add_argument("--stream-report", type=Path, default=None,
+                        help="Save local continuous-stream timing and terminal proposal as JSON")
     args = parser.parse_args()
     if args.continuous_video and args.screenshot_loop:
         parser.error("--continuous-video and --screenshot-loop are mutually exclusive")
 
     ensure_windows_dpi_awareness()
-    if args.check:
+    if args.check_vla:
         if args.api_key:
             os.environ["AVCS_API_KEY"] = args.api_key
-        sys.exit(run_check(api_key=args.api_key))
+        sys.exit(
+            run_vla_check(
+                checkpoint_path=args.checkpoint,
+                base_url=args.base_url,
+                api_key=args.api_key,
+                model_backend=args.model_backend,
+                max_pixels=args.max_pixels,
+                coord_strategy=args.coord_strategy,
+                openvino_dir=args.openvino_dir,
+                ov_device=args.ov_device,
+                load_model=args.load_vla,
+            )
+        )
+    elif args.check:
+        if args.api_key:
+            os.environ["AVCS_API_KEY"] = args.api_key
+        sys.exit(
+            run_check(
+                api_key=args.api_key,
+                checkpoint_path=args.checkpoint,
+                base_url=args.base_url,
+                model_backend=args.model_backend,
+                max_pixels=args.max_pixels,
+                coord_strategy=args.coord_strategy,
+                openvino_dir=args.openvino_dir,
+                ov_device=args.ov_device,
+                load_model=args.load_vla,
+            )
+        )
     elif args.monitor:
         if args.api_key:
             os.environ["AVCS_API_KEY"] = args.api_key
@@ -985,6 +1450,8 @@ def main() -> None:
             capture_fps=args.capture_fps,
             stream_fps=args.stream_fps,
             max_action_age_ms=args.max_action_age_ms,
+            stream_report=args.stream_report,
+            stream_codec=args.stream_codec,
         )
 
 

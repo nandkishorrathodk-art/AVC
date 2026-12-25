@@ -96,6 +96,10 @@ class FastVLAInferenceEngine:
         collect_stage_timings: bool = False,
         backbone_dtype: Optional[str] = None,
         compile_backbone: bool = False,
+        enable_topological_consensus: bool = False,
+        reject_ambiguous_pointer: bool = False,
+        enable_event_memory: bool = False,
+        event_memory_max_events: int = 32,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -132,6 +136,15 @@ class FastVLAInferenceEngine:
         if not 0.75 <= self.min_peak_probability <= 1.0:
             raise ValueError("min_peak_probability must be finite and in [0.75, 1]")
         self.fail_closed_wait = bool(fail_closed_wait)
+        self.enable_topological_consensus = bool(enable_topological_consensus)
+        self.reject_ambiguous_pointer = bool(reject_ambiguous_pointer)
+        self._topological_consensus_gate: Optional[Any] = None
+        if self.enable_topological_consensus:
+            from avcs.models.predictive_action_cortex import TopologicalPointerConsensus
+            self._topological_consensus_gate = TopologicalPointerConsensus()
+        self.enable_event_memory = bool(enable_event_memory)
+        self.event_memory_max_events = max(2, int(event_memory_max_events))
+        self._session_event_memories: OrderedDict[str, Any] = OrderedDict()
 
         self.session_memories: OrderedDict[str, RollingMemoryState] = OrderedDict()
         self._session_cursors: Dict[str, Tuple[int, Tuple[float, float]]] = {}
@@ -430,6 +443,7 @@ class FastVLAInferenceEngine:
             if (ckpt_blob and (
                     ckpt_blob.get("action_context_fusion_enabled")
                     or float(ckpt_blob.get("memory_recency_decay", 1.0)) != 1.0
+                    or float(ckpt_blob.get("temporal_residual_decay", 1.0)) != 1.0
                     or any(k.startswith("action_context_fusion.") for k in (cleaned_state or {})))):
                 raise ValueError("This checkpoint requires the gui_actor_3b backend for action geometry and memory parity.")
             from avcs.runtime.openvino_vla import OpenVINOGUIActorSinglePassVLA
@@ -515,6 +529,7 @@ class FastVLAInferenceEngine:
                 ),
                 detach_action_from_backbone=bool((ckpt_blob or {}).get("detach_action_from_backbone", False)),
                 memory_recency_decay=float((ckpt_blob or {}).get("memory_recency_decay", 1.0)),
+                temporal_residual_decay=float((ckpt_blob or {}).get("temporal_residual_decay", 1.0)),
             )
             if ckpt_blob is not None and cleaned_state is not None:
                 ckpt_lora = ckpt_blob.get("lora_config")
@@ -690,6 +705,7 @@ class FastVLAInferenceEngine:
                         )
                     self.session_memories.pop(evicted)
                     self._session_cursors.pop(evicted, None)
+                    self._session_event_memories.pop(evicted, None)
                     if self._session_lock_users.get(evicted, 0) == 0:
                         self._session_inference_locks.pop(evicted, None)
                 self.session_memories[session_id] = RollingMemoryState(
@@ -853,6 +869,7 @@ class FastVLAInferenceEngine:
         sharpened_peak_probability: Optional[float] = None
         cluster_3x3_probability: Optional[float] = None
         entropy_certainty: Optional[float] = None
+        topological_consensus_info: Optional[Dict[str, Any]] = None
         sharpened_coords = None
         if attn_logits is not None:
             logits_2d = attn_logits.squeeze(1) if (attn_logits.dim() == 3 and attn_logits.shape[1] == 1) else attn_logits.view(attn_logits.shape[0], -1)
@@ -906,6 +923,28 @@ class FastVLAInferenceEngine:
             if cluster and math.isfinite(cluster[0]):
                 cluster_3x3_probability = max(0.0, min(1.0, cluster[0]))
 
+            if (
+                self._topological_consensus_gate is not None
+                and isinstance(grid_hw_out, (tuple, list))
+                and len(grid_hw_out) == 2
+            ):
+                g_h, g_w = int(grid_hw_out[0]), int(grid_hw_out[1])
+                if g_h > 0 and g_w > 0 and g_h * g_w == n_patches:
+                    tc_out = self._topological_consensus_gate(unsharpened_probs[:1], grid_hw=(g_h, g_w))
+                    topological_consensus_info = {
+                        "consensus_xy": [
+                            round(float(tc_out.consensus_coords[0, 0].item()), 6),
+                            round(float(tc_out.consensus_coords[0, 1].item()), 6),
+                        ],
+                        "mode_mass": round(float(tc_out.mode_mass[0].item()), 6),
+                        "secondary_mass": round(float(tc_out.secondary_mass[0].item()), 6),
+                        "ambiguity_margin": round(float(tc_out.ambiguity_margin[0].item()), 6),
+                        "spatial_spread": round(float(tc_out.spatial_spread[0].item()), 6),
+                        "effective_confidence": round(float(tc_out.effective_confidence[0].item()), 6),
+                        "is_ambiguous": bool(tc_out.is_ambiguous[0].item()),
+                        "is_degenerate": bool(tc_out.is_degenerate[0].item()),
+                    }
+
             if patch_coords is not None and not (
                 (self.coord_strategy == "subpixel" and subpixel_coords is not None)
                 or (self.coord_strategy == "soft" and soft_coords is not None)
@@ -939,6 +978,13 @@ class FastVLAInferenceEngine:
             (act_name in point_ops or act_name in ("scroll", "hotkey", "type_text"))
             and peak_probability >= self.min_peak_probability
         )
+        if (
+            self.reject_ambiguous_pointer
+            and topological_consensus_info is not None
+            and act_name in point_ops
+            and (topological_consensus_info["is_ambiguous"] or topological_consensus_info["is_degenerate"])
+        ):
+            authorized = False
         if overflow:
             # Discard any temporal state updated with sanitized hidden vectors.
             authorized = False
@@ -1036,6 +1082,29 @@ class FastVLAInferenceEngine:
 
         text_payload_val = out.get("type_text_payload") if isinstance(out, dict) else None
         dt_ms = (time.perf_counter() - t0) * 1000.0
+        event_memory_stats: Optional[Dict[str, int]] = None
+        if self.enable_event_memory and session_id:
+            ctx_t = out.get("context") if isinstance(out, dict) else getattr(out, "context", None)
+            if torch.is_tensor(ctx_t) and ctx_t.numel() > 0:
+                vec = ctx_t.detach().float().reshape(ctx_t.shape[0], -1)[0].cpu()
+                if torch.isfinite(vec).all():
+                    from avcs.models.event_memory import EventMemoryForest
+                    act_idx_em = ACTION_VOCAB_10.index(act_name) if act_name in ACTION_VOCAB_10 else 8
+                    with self._memory_lock:
+                        em = self._session_event_memories.get(session_id)
+                        if em is None:
+                            while len(self._session_event_memories) >= self._max_sessions:
+                                self._session_event_memories.popitem(last=False)
+                            em = EventMemoryForest(
+                                window_size=self.max_history_steps,
+                                max_events=self.event_memory_max_events,
+                            )
+                            self._session_event_memories[session_id] = em
+                        else:
+                            self._session_event_memories.move_to_end(session_id)
+                        em.push(vec, action_idx=act_idx_em)
+                        event_memory_stats = em.stats()
+
         res = {
             "action": act_name,
             "coordinate": coord,
@@ -1048,6 +1117,8 @@ class FastVLAInferenceEngine:
             "sharpened_peak_probability": round(sharpened_peak_probability, 6) if sharpened_peak_probability is not None else None,
             "cluster_3x3_probability": round(cluster_3x3_probability, 6) if cluster_3x3_probability is not None else None,
             "entropy_certainty": round(entropy_certainty, 6) if entropy_certainty is not None else None,
+            "topological_consensus": topological_consensus_info,
+            "event_memory": event_memory_stats,
             "authorized": authorized,
             "backbone_overflow": overflow,
             "coord_strategy": self.coord_strategy,
@@ -1086,6 +1157,7 @@ class FastVLAInferenceEngine:
             with self._memory_lock:
                 self.session_memories.pop(session_id, None)
                 self._session_cursors.pop(session_id, None)
+                self._session_event_memories.pop(session_id, None)
         finally:
             self._release_session_inference_lock(session_id, lock)
 
