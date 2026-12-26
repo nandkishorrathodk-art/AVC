@@ -19,7 +19,23 @@ This document records **verified engineering facts, local code upgrades, literat
 - **Dedup 109-ep run** (`move_cap=3`, `sqrt`, `w_action=2.5`, 3 epochs): `action_acc=16.31%`, `macro=24.64%`, `left_click=23/52`, `mouse_move=85/827` (`364` predicted as `left_click`), Showdown-100 `65%` strict / `73% @15px` (`1,912.03 ms` P50). Flipped collapse from `wait` → `left_click`.
 - **Move-cap + inverse-weight 119-ep run** (`move_cap=8`, `inverse max=15`, `w_action=4.0`, 4 epochs, `821` held-out steps): `action_acc=37.39%`, `mouse_move=214/576 (37.1%)`, `left_click=18/36 (50.0%)`, **all 4 rare classes still `0%`**, `Val Subpixel` dropped `47.5% → 40.0%`, Showdown-100 `63%` strict / `72% @15px` (`1,657.01 ms` P50). **Takeaway:** raw `15×` inverse CE weighting degrades pointer grounding without lifting scarce classes.
 
-### Latest Completed Kaggle Run (Priority 1: Job B Frozen-Pointer + Effective-CE Action Heads)
+### Latest Completed Kaggle Run (Priority 4: `5,000`-Row Balanced OS-Atlas + ShowUI Replay, `v5` Control)
+- Kernel: `nandkishorrathod1/avcs-priority4-replay5k-train` (`2× T4`, private, **`COMPLETE`**, `25,822 s / 7h 10m`, `checkpoint sha256=2d8a8d06703252b84b29020a396853dba9bdfa5e66765aef3e51bc8e66c39c45`, `145` tensors, Epoch 3 selected by `balanced_wilson=37.12%`).
+- Source bundle: `avcs-v2-source` `v5` (`c5ed2bef...`). Replay gate: `5,000` samples across **`1,853` unique screens** (`+303` `ShowUI-desktop`, `+2,349` `OS-Atlas macOS`, `+2,348` `OS-Atlas Linux`, `max_elements_per_image=3`; `exact_sha256=0`, `dhash_exact=49`, `dhash_near_val=155`), `windows_mix_ratio=0.35` (`2,793/7,293 = 38.3%` Windows train), `3` epochs (`1,829` steps/ep, `3.70 s/step`, `NaN_skips=0`, Peak VRAM `8.24 GiB`, `/kaggle/working` free `18.34 GiB`). `--normalize-masked-loss` was **OFF** (clean control for `v6`).
+- **Windows `1920×1200` clicks+drag (`n=53`, `rolling_kv=True`, `motor` prior):** **`52/53 (98.1%, P50=9.6 px)`** (`left_click 36/36, P50=8.9 px`, `right_click 3/3, P50=9.6 px`, `double_click 5/5, P50=13.7 px`, `drag_start 8/9, P50=12.9 px, max=1,101.7 px`; excluded `mouse_move 107/576 = 18.6%, P50=104.9 px`).
+- **Showdown-100 Dev (`1,003,520 px`, `1,762.56 ms` P50, NOT confirmatory):** **`73.00%`** (`subpixel_argmax` = `ms_region_center`, `81.00% @15px`, matches Base 3B — **again overstated remaining `457` samples: `259/457 = 56.67%`!**).
+- **Full Showdown-557 (`1,003,520 px`, `0` skipped, T4 P50 `1,761.35 ms`):**
+  - `subpixel_argmax`: **`332/557 (59.61%, [55.48%, 63.60%], 67.15% @15px)`** (`+2` hits vs Job B `59.25%`).
+  - `ms_region_center`: **`331/557 (59.43%, [55.30%, 63.43%], 67.86% @15px)`** (`-2` hits vs Job B `59.78%`, **`-23` hits vs WiSE-FT `α=0.50` `63.55%`**).
+  - `sharpened (T=0.05)`: `302/557 (54.22%, 68.76% @15px)` · `soft (T=1.0)`: `286/557 (51.35%, 58.89% @15px)`.
+- **Windows `821`-step action heads (collapsed — unnormalized mixed-batch `Action CE`!):**
+  - `action_type_acc_pct=66.99%`, `macro_action_recall_pct=20.73%`, `interaction=17/105 (16.19%, predicted_wait=25)`.
+  - `left_click 3/36`, `right_click 0/3`, `double_click 0/5`, `mouse_move 501/576`, `drag_start 0/9`, `scroll 0/9`, `hotkey 2/22`, `type_text 12/15`, `wait 32/140`, `stop 0/6`.
+  - Best payload L1 so far: `scroll_delta_l1=0.2603`, **`drag_waypoint_l1=0.1528`**, **`drag_endpoint_l1=0.2085`**, `hid/mod=45.45%`.
+- **Two decisive takeaways:** (1) Scaling replay `208 → 1,853` screens alone did **not** close the Showdown-557 drift while unfrozen LoRA+pointer train on Windows episodes (`59.43%` vs WiSE-FT `α=0.50` `63.55%`); (2) Unnormalized masked loss starved `Action CE` (`19.6–21.3%` of total loss, `17/105` interaction) — making staged `v6` Priority 5 (`--normalize-masked-loss` + `--enable-stp-aux` + `--temporal-residual-decay 0.6`) the exact causal test.
+- Artifacts: `runs/kaggle_nkr1_priority4_replay5k_results/` (`gui_actor_step6_2_best.pt`, JSONs, logs; huge replay cache `.pt` & `.webp` left on Kaggle).
+
+### Prior Completed Kaggle Run (Priority 1: Job B Frozen-Pointer + Effective-CE Action Heads)
 - Kernel: `nandkishorrathod1/avcs-jobb-frozen-pointer-action-calib` (`2× T4`, private, **`COMPLETE`**, `checkpoint sha256=4f7d8183e314ddfd656a43ee8da0ec6b6d7c46a9cd648aba2efe5e6b51872bcc`, Epoch 6 selected by `balanced_wilson=60.03%`).
 - Resumed Job B (`af64ad2d`, `145` tensors) with `--freeze-spatial-keep-lora` (`35,607,842` pointer/LoRA/subpixel/`temporal_residual_head` params frozen; **`4,731,312`** action/fusion/memory/payload params trained), `replay=0`, `effective (cap=8.0)`, `focal_gamma=0.0`, `4` epochs (`Ep5..Ep8`).
 - **Bit-for-bit grounding preservation verified:**

@@ -1,5 +1,13 @@
 # Phase 1 evaluation status
 
+## Completed Priority 4: `5,000`-row balanced OS-Atlas + ShowUI replay (`2d8a8d06`, 2026-12-26)
+
+Fresh Stage 2 run on `avcs-v2-source` `v5` (`5,000` HF replay across **`1,853` unique screens**, `windows_mix_ratio=0.35`, `3` epochs, `25,822 s`, `NaN_skips=0`, Peak VRAM `8.24 GiB`, `--normalize-masked-loss` OFF):
+- **Windows `1920×1200` clicks+drag (`n=53`, `rolling_kv=True`):** **`52/53 (98.1%, P50=9.6 px)`** (`lc 36/36, rc 3/3, dc 5/5, ds 8/9`). Best drag payloads yet (`drag_wp=0.1528`, `drag_ep=0.2085`, `scroll_l1=0.2603`, `hid/mod=45.45%`).
+- **Showdown-557 (`1,003,520 px`, `0` skipped, T4 P50 `1,761.35 ms`):** `subpixel_argmax` **`332/557 (59.61%, [55.48%, 63.60%])`**, `ms_region_center` **`331/557 (59.43%, [55.30%, 63.43%])`** (overlapping CIs with Job B `59.78%`, **`-23` hits below WiSE-FT `α=0.50` `63.55%`**). Showdown-100 Dev (`73.00%`) again overstated the remaining `457` samples (`56.67%`).
+- **Windows `821`-step action heads (unnormalized mixed-batch collapse):** `action_type_acc_pct=66.99%`, `macro=20.73%`, `interaction=17/105 (16.19%)` (`lc 3/36`, `rc/dc/ds/sc/stop=0`, `hk 2/22`, `type 12/15`, `move 501/576`, `wait 32/140`).
+- **Takeaway:** Scaling replay `208 → 1,853` screens alone did not fix Showdown-557 drift under unfrozen LoRA+pointer, and unnormalized masked loss starved `Action CE`. Next: audit/launch staged `v6` Priority 5 (`--normalize-masked-loss`, `--enable-stp-aux`, `--temporal-residual-decay 0.6`). Artifacts: `runs/kaggle_nkr1_priority4_replay5k_results/`.
+
 ## Completed Priority 1: Job B frozen-pointer + effective-CE action heads (`4f7d8183`, 2026-12-25)
 
 Resuming Job B (`af64ad2d`) with `--freeze-spatial-keep-lora` (`35,607,842` spatial/LoRA params frozen, `4,731,312` head params trained, `effective c8`, `focal=0.0`, `balanced_wilson=60.03%` at Epoch 6) delivered our strongest combined Windows checkpoint to date while preserving grounding bit-for-bit:

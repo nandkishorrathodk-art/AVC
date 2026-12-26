@@ -34,6 +34,30 @@ and checkpoint status are summarized in `README.md` and `docs/VLA_MODEL_GUIDE.md
 - **Fail-Closed Capability Kernel:** No mouse/keyboard action can execute
   without an explicit capability grant, a finite
   `peak_probability >= 0.75`, and local `WAIT`/`STOP` fallback on uncertainty.
+  Note: `"click"` and `"left_click"` are intentionally distinct grant names in
+  `CapabilityKernel` (do not weaken or silently alias them).
+
+### Current Active 3B VLA Status (Updated `2026-12-26`, branch `option-a-p0-fixes` at `f3550d1`)
+
+Remote moved to `https://github.com/nandkishorrathodk-art/AVC.git`. Authoritative
+run details live in `docs/VLA_FRONTIER_3B_RESEARCH.md` and `docs/PHASE1_EVAL_STATUS.md`.
+
+- **Measured checkpoint Pareto pair (`1920x1200` Win53, full `Showdown-557` @ `1,003,520 px`):**
+  - Untouched Base 3B (`8dad020c`): Win53 `19/53 (35.8%, P50=170.1 px)`, Showdown-557 `351/557 (63.02%)`, Win821 `action_acc=71.01%`, `macro=29.21%`, `interaction=33/105`.
+  - Job B + frozen-pointer calib (`4f7d8183`, `effective c8`, `focal=0.0`): Win53 **`52/53 (98.1%, P50=8.5 px)`**, Showdown-557 `59.25%` subpixel / `59.78%` `ms_region`, Win821 **`macro=32.64%`**, **`interaction=40/105 (38.10%)`**, `8/10` classes non-zero.
+  - WiSE-FT `alpha=0.50` (`49be4733`, no extra train): Win53 `47/53 (88.7%, P50=17.1 px, mem ON)` vs `26/53 (49.06%, mem OFF)` (`+39.6 pts` causal `RollingKVMemory` gain; `subpixel=False`), Showdown-557 **`354/557 (63.55% ms_region, +3 hits vs Base 3B, overlapping CIs)`**, Win821 **`action_acc=72.11%`**, `macro=28.34%`, `interaction=37/105`.
+  - Priority 4 (`2d8a8d06`, `v5`, `5,000` HF replay across `1,853` unique screens, `--normalize-masked-loss` OFF): Win53 **`52/53 (98.1%, P50=9.6 px)`**, Showdown-557 `332/557 (59.61% subpixel)` / `331/557 (59.43% ms_region)` (`dev-100` `73.00%` overstated tail `56.67%`), Win821 `action_acc=66.99%`, `macro=20.73%`, `interaction=17/105` (best payloads: `drag_wp=0.1528`, `drag_ep=0.2085`, `scroll_l1=0.2603`, `hid/mod=45.45%`). Scaling replay alone did not fix Showdown-557 drift under unfrozen LoRA+pointer, and unnormalized mixed-batch loss starved `Action CE`.
+  - Priority 5 (`avcs-v6-stp-norm-ab-train`, `avcs-v2-source` `v6`, queued/running on Kaggle `2x T4`): exact matched `5k`/3-ep A/B adding `--normalize-masked-loss`, `--temporal-residual-decay 0.6`, and `--enable-stp-aux --weight-stp-aux 0.25`.
+- **Active streaming & frontier modules on `option-a-p0-fixes` (`f3550d1`):**
+  - Default continuous stream is PyAV `libx264rgb` (`h264rgb`, `bf=0`) at `/ws/stream` (`avcs/runtime/video_stream.py`, `vla_server.py`, `vla_client.py`, `--stream-codec`); 5-ep `1920x1200` real benchmark (`175` frames) beat JPEG q68 (`1.49x` smaller, `12.0x` sharper UI edges). `/act` and `/ws/act` JPEG remain intact.
+  - Opt-in Phase C2 multi-frame clip pipeline (`extract_visual_token_ranges`, `prepare_qwen25vl_video_inputs`, `select_latest_frame_patches`, `compress_multiframe_context_kv`, `MSGUIActorSinglePassVLA.forward_clip()`), plus `FastVLAInferenceEngine.push_clip_frame(..., frame_seq=...)` and `AVCS_CLIP_*` / `--clip-*` flags (default `clip_frames=1`, single-frame path untouched).
+  - Opt-in prototypes: `avcs/models/gui_kv.py` (`GUIKVCompressor`), `event_memory.py` (`EventMemoryForest`), `stp_gui.py` (`STPTransitionModel`, 119-ep MP4 A/B `+6.52 pts` causal macro recall), and `incremental_patch_cache.py` (standalone, 4 bugs fixed; 17-ep/804-step MP4 `29.73%` static `0%`, `11.45-17.62%` dirty `4x4` ViT windows — theoretical only, not yet wired to ViT).
+  - Problem 4 live-agent fixes (`avcs_sdk/run_live_agent.py`, `hand_motor.py`): dual dry-run grant preview, click/drag verification recovery + halt, separate H/V scroll, `--check-vla`.
+- **Known open gaps & audit targets:**
+  - `<350 ms` latency target unmet (`~1.66-1.77 s` P50 single-pass inference on T4; `4.58-5.06 s` in earlier full-loop T4 sweep).
+  - Real T4 GPU verification still pending for `forward_clip()` + `GUIKVCompressor`, `h264rgb` vs PNG/JPEG grounding parity on `Showdown-557`, `AVCS_STATIC_PREFIX_CACHE=1`, and ViT patch-cache wall-clock feasibility.
+  - `kaggle/train_vla_gui_actor.py`: `ShowUI-desktop` yielded `+303` samples in `9.2 min` with silent exception catches and no `unique_screens` print after ShowUI; `find_unused_parameters=True` warning observed on DDP.
+  - Human Windows 11 rare-action recordings (`win11_144..158`) remain in progress (do not substitute automated Linux episodes into the golden corpus or validation splits).
 
 ## Setup and commands
 
