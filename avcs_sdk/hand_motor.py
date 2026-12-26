@@ -356,14 +356,19 @@ class HandMotor:
         # are wired. The callback checks the exact frame again at dispatch.
         self.stream_guard: Optional[Callable[[], bool]] = None
 
-    def _check_stream_pointer(self, expected: Optional[Tuple[int, int]] = None) -> None:
+    def _check_stream_dispatch(self) -> None:
         if self.stream_guard is None:
             return
         if self.failsafe.poll_hardware() or self.is_latched:
             self._latched = True
-            raise SafetyBreakoutException("Corner breakout during streamed motion")
+            raise SafetyBreakoutException("Corner breakout during streamed input")
         if not self.stream_guard():
-            raise RuntimeError("Stream stopped or source frame expired before pointer dispatch")
+            raise RuntimeError("Stream stopped or source frame expired before input dispatch")
+
+    def _check_stream_pointer(self, expected: Optional[Tuple[int, int]] = None) -> None:
+        self._check_stream_dispatch()
+        if self.stream_guard is None:
+            return
         position = self.failsafe.get_hardware_cursor_pos()
         if position is None or (expected is not None and position != expected):
             raise RuntimeError("Cannot confirm streamed cursor position")
@@ -600,8 +605,10 @@ class HandMotor:
                 if self.failsafe.poll_hardware() or self._latched or self.failsafe.is_latched:
                     self._latched = True
                     return False
+                self._check_stream_pointer()
                 self.set_cursor_pos(pt[0], pt[1])
                 time.sleep(self.step_duration_ms / 1000.0)
+            self._check_stream_pointer()
             self.set_cursor_pos(end_x, end_y)
             time.sleep(0.04)
         finally:
@@ -642,6 +649,7 @@ class HandMotor:
         if vert_delta != 0:
             _mouse_event(MOUSEEVENTF_WHEEL, 0, 0, vert_delta, 0)
         if horiz_delta != 0:
+            self._check_stream_pointer(check_pt)
             _mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, horiz_delta, 0)
         return True
 
@@ -695,16 +703,23 @@ class HandMotor:
         if vk is None:
             return False
 
-        if needs_shift:
-            _keybd_event(0x10, 0, 0, 0)
-        try:
-            _keybd_event(vk, 0, 0, 0)
-            time.sleep(0.02)
-            _keybd_event(vk, 0, 0x0002, 0)
-        finally:
-            if needs_shift:
-                _keybd_event(0x10, 0, 0x0002, 0)
+        self._press_stream_keys(([0x10] if needs_shift else []) + [vk])
         return True
+
+    def _press_stream_keys(self, keys: Sequence[int], key_delay: float = 0.0) -> None:
+        """Check before each key-down; cancellation must never suppress key-up."""
+        held: List[int] = []
+        try:
+            for vk in keys:
+                self._check_stream_dispatch()
+                _keybd_event(vk, 0, 0, 0)
+                held.append(vk)
+                if key_delay:
+                    time.sleep(key_delay)
+            time.sleep(0.02)
+        finally:
+            for vk in reversed(held):
+                _keybd_event(vk, 0, 0x0002, 0)
 
     def hotkey(self, *keys: Union[str, Sequence[str]]) -> bool:
         """Presses a simultaneous key chord (e.g. hotkey('ctrl', 's') or hotkey(['ctrl', 's']))."""
@@ -730,16 +745,7 @@ class HandMotor:
                 resolved.append(0x10)
             resolved.append(vk)
 
-        held: List[int] = []
-        try:
-            for vk in resolved:
-                _keybd_event(vk, 0, 0, 0)
-                held.append(vk)
-                time.sleep(0.01)
-            time.sleep(0.02)
-        finally:
-            for vk in reversed(held):
-                _keybd_event(vk, 0, 0x0002, 0)
+        self._press_stream_keys(resolved, key_delay=0.01)
         return True
 
     def type_text(self, text: str, typing_speed_cps: float = 25.0) -> bool:
@@ -752,17 +758,12 @@ class HandMotor:
 
         for char in text:
             self._check_failsafe()
+            self._check_stream_dispatch()
             vk = _VkKeyScanW(ord(char))
             if vk != -1:
                 key_code = vk & 0xFF
                 shift = (vk >> 8) & 1
-                if shift:
-                    _keybd_event(0x10, 0, 0, 0)
-                _keybd_event(key_code, 0, 0, 0)
-                time.sleep(0.02)
-                _keybd_event(key_code, 0, 2, 0)
-                if shift:
-                    _keybd_event(0x10, 0, 2, 0)
+                self._press_stream_keys(([0x10] if shift else []) + [key_code])
             time.sleep(np.random.uniform(0.7, 1.3) * base_delay)
         return True
 
