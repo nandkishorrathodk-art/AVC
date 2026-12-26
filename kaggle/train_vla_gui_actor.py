@@ -2118,23 +2118,33 @@ class GroundingDataset(Dataset):
             from datasets import load_dataset
             print(f"[HF-CLEAN] Streaming showlab/ShowUI-desktop (target<={showui_target})...", flush=True)
             ds = load_dataset("showlab/ShowUI-desktop", split="train", streaming=True)
+            showui_skip_missing = 0
+            showui_skip_aspect = 0
+            showui_skip_err = 0
+            showui_skip_cap = 0
+            showui_skip_encode = 0
+            showui_screens_seen = set()
             for item in ds:
                 if len(ingested) >= showui_target:
                     break
                 img = item.get("image") or item.get("img")
                 if img is None:
+                    showui_skip_missing += 1
                     continue
                 try:
                     w, h = img.size
                     if w <= 0 or h <= 0 or h > w * 1.15:
+                        showui_skip_aspect += 1
                         continue
                     rgb_img = img.convert("RGB")
                     thumb = rgb_img.resize((32, 32), Image.Resampling.NEAREST).convert("L").tobytes()
                     img_hash = hashlib.md5(thumb).hexdigest()[:16]
                     img_key = f"showlab/ShowUI-desktop:{item.get('image_id') or img_hash}"
                 except Exception:
+                    showui_skip_err += 1
                     continue
                 if elements_per_img[img_key] >= max_elements_per_image:
+                    showui_skip_cap += 1
                     continue
                 packed = self._encode_pil_grounding_sample(
                     rgb_img=rgb_img,
@@ -2146,8 +2156,17 @@ class GroundingDataset(Dataset):
                 if packed is not None:
                     packed["source"] = "showlab/ShowUI-desktop"
                     elements_per_img[img_key] += 1
+                    showui_screens_seen.add(img_key)
                     ingested.append(packed)
-            print(f"[HF-CLEAN] Finished showlab/ShowUI-desktop: +{len(ingested)} samples", flush=True)
+                else:
+                    showui_skip_encode += 1
+            print(
+                f"[HF-CLEAN] Finished showlab/ShowUI-desktop: +{len(ingested)} samples "
+                f"(unique_screens={len(showui_screens_seen)}, skipped_missing={showui_skip_missing}, "
+                f"skipped_aspect={showui_skip_aspect}, skipped_err={showui_skip_err}, "
+                f"skipped_cap={showui_skip_cap}, skipped_encode={showui_skip_encode})",
+                flush=True,
+            )
         except Exception as e:
             logger.warning(f"[HF-CLEAN] showlab/ShowUI-desktop stream skipped/failed: {e}")
 
@@ -4024,6 +4043,29 @@ def run_ddp_training(
             flush=True,
         )
 
+    stp_aux_model: Optional[nn.Module] = None
+    stp_aux_params: List[nn.Parameter] = []
+    if enable_stp_aux and float(weight_stp_aux) > 0.0:
+        from avcs.models.stp_gui import STPTransitionModel
+        qdim_stp = int(getattr(model.module if hasattr(model, "module") else model, "query_dim", 512))
+        stp_aux_model = STPTransitionModel(
+            state_dim=qdim_stp, ctx_dim=0, num_actions=10, latent_dim=128, hidden_dim=256
+        ).to(device)
+        if is_distributed:
+            with torch.no_grad():
+                for p_stp in stp_aux_model.parameters():
+                    dist.broadcast(p_stp.data, src=0)
+        stp_aux_params = list(stp_aux_model.parameters())
+        param_groups.append({"params": stp_aux_params, "lr": learning_rate})
+        lr_lambdas.append(_head_lambda)
+        if rank == 0:
+            logger.info(
+                "[STP-AUX] Enabled joint forward+inverse transition head (state_dim=%d, weight=%.3f, ddp_synced=%s)",
+                qdim_stp,
+                float(weight_stp_aux),
+                bool(is_distributed),
+            )
+
     trainable_params = new_head_params + pretrained_params
     optimizer = torch.optim.AdamW(param_groups, lr=learning_rate, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambdas)
@@ -4062,20 +4104,6 @@ def run_ddp_training(
         enable_key_payload=enable_key_payload,
         action_focal_gamma=float(action_focal_gamma),
     )
-    stp_aux_model: Optional[nn.Module] = None
-    if enable_stp_aux and float(weight_stp_aux) > 0.0:
-        from avcs.models.stp_gui import STPTransitionModel
-        qdim_stp = int(getattr(model.module if hasattr(model, "module") else model, "query_dim", 512))
-        stp_aux_model = STPTransitionModel(
-            state_dim=qdim_stp, ctx_dim=0, num_actions=10, latent_dim=128, hidden_dim=256
-        ).to(device)
-        optimizer.add_param_group({"params": list(stp_aux_model.parameters()), "lr": learning_rate})
-        if rank == 0:
-            logger.info(
-                "[STP-AUX] Enabled joint forward+inverse transition head (state_dim=%d, weight=%.3f)",
-                qdim_stp,
-                float(weight_stp_aux),
-            )
     verifiable_reward_fn: Optional[nn.Module] = None
     if float(weight_verifiable_reward) > 0.0:
         from avcs.models.vla_cortex import VerifiableGUIRewardLoss
@@ -4295,6 +4323,7 @@ def run_ddp_training(
                     loss = loss_dict["loss"]
                     loss_finite = bool(torch.isfinite(loss).item())
                     micro_ok_local = (not step_overflow) and loss_finite
+                    extra_unscaled_loss: Optional[torch.Tensor] = None
                     if stp_aux_model is not None:
                         cur_ctx_t = outputs.get("context") if isinstance(outputs, dict) else None
                         ep_key_stp = (
@@ -4328,18 +4357,19 @@ def run_ddp_training(
                                     w_forward=0.5,
                                     w_change=0.5,
                                 )
-                                loss = loss + float(weight_stp_aux) * stp_out.total_loss
+                                stp_term = float(weight_stp_aux) * stp_out.total_loss
                             else:
-                                loss = loss + 0.0 * sum(p.sum() for p in stp_aux_model.parameters())
+                                stp_term = 0.0 * sum(p.sum() for p in stp_aux_params)
                             stp_prev_ep_id = ep_key_stp
                             stp_prev_ctx = cur_ctx_f.detach()
                             stp_prev_act = int(sub_actions[0].item())
                         else:
-                            loss = loss + 0.0 * sum(p.sum() for p in stp_aux_model.parameters())
+                            stp_term = 0.0 * sum(p.sum() for p in stp_aux_params)
                             if ep_key_stp != stp_prev_ep_id:
                                 stp_prev_ep_id = None
                                 stp_prev_ctx = None
                                 stp_prev_act = None
+                        extra_unscaled_loss = stp_term if extra_unscaled_loss is None else (extra_unscaled_loss + stp_term)
                     if verifiable_reward_fn is not None and micro_ok_local:
                         vr_out = verifiable_reward_fn(
                             outputs["action_logits"],
@@ -4350,7 +4380,9 @@ def run_ddp_training(
                             spatial_mask=sub_sp_mask,
                             action_loss_mask=sub_act_mask,
                         )
-                        loss = loss + float(weight_verifiable_reward) * vr_out["loss"]
+                        vr_term = float(weight_verifiable_reward) * vr_out["loss"]
+                        extra_unscaled_loss = vr_term if extra_unscaled_loss is None else (extra_unscaled_loss + vr_term)
+                    loss_total_for_log = loss + extra_unscaled_loss if extra_unscaled_loss is not None else loss
                     local_offset_frac = loss_dict.get("subpixel_local_supervision_frac")
                     if (
                         micro_ok_local
@@ -4361,8 +4393,11 @@ def run_ddp_training(
                     ):
                         step_subpixel_offset_supervision = True
 
-                    # Always run backward through sanitized zeroed forward outputs on overflow
-                    # (avoid IEEE 754 NaN * 0.0 = NaN while satisfying DDP graph tracking).
+                    # Keep STP aux and verifiable reward outside action_mask_norm_factor
+                    # so --normalize-masked-loss only normalizes masked Action/Spatial CE terms.
+                    if micro_ok_local:
+                        if not bool(torch.isfinite(loss_total_for_log).item()):
+                            micro_ok_local = False
                     if micro_ok_local:
                         if normalize_masked_loss:
                             sp_part = (
@@ -4373,11 +4408,12 @@ def run_ddp_training(
                             )
                             act_part = loss - sp_part
                             backward_loss = (
-                                act_part * (loss_scale * action_mask_norm_factor)
-                                + sp_part * (loss_scale * spatial_mask_norm_factor)
-                            )
+                                act_part * action_mask_norm_factor
+                                + sp_part * spatial_mask_norm_factor
+                                + (extra_unscaled_loss if extra_unscaled_loss is not None else 0.0)
+                            ) * loss_scale
                         else:
-                            backward_loss = loss * loss_scale
+                            backward_loss = loss_total_for_log * loss_scale
                     else:
                         backward_loss = (
                             (torch.nan_to_num(outputs["action_logits"], nan=0.0, posinf=0.0, neginf=0.0) * 0.0).sum()
@@ -4387,7 +4423,7 @@ def run_ddp_training(
                     backward_loss.backward()
 
                 if micro_ok_local:
-                    acc_loss += loss.item()
+                    acc_loss += loss_total_for_log.item()
                     acc_patch_ce += loss_dict.get("loss_patch_ce", torch.tensor(0.0)).item()
                     acc_coord_l1 += loss_dict.get("loss_coord_l1", torch.tensor(0.0)).item()
                     acc_w_patch_ce += loss_dict.get("weighted_patch_ce", torch.tensor(0.0)).item()
@@ -4411,9 +4447,17 @@ def run_ddp_training(
                 data_t0 = time.time()
                 continue
 
+            if is_distributed and stp_aux_params:
+                for p_stp in stp_aux_params:
+                    if p_stp.grad is None:
+                        p_stp.grad = torch.zeros_like(p_stp)
+                    dist.all_reduce(p_stp.grad, op=dist.ReduceOp.SUM)
+                    p_stp.grad.div_(float(world_size))
+
+            clip_params = trainable_params + stp_aux_params if stp_aux_params else trainable_params
             grad_finite = all(
                 torch.isfinite(p.grad).all().item()
-                for p in trainable_params
+                for p in clip_params
                 if p.grad is not None
             )
             step_valid = 1 if (acc_ok_local and grad_finite) else 0
@@ -4423,7 +4467,7 @@ def run_ddp_training(
                 step_valid = int(valid_t.item())
 
             if step_valid == 1:
-                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                torch.nn.utils.clip_grad_norm_(clip_params, max_norm=1.0)
                 optimizer.step()
                 scheduler.step()
                 if step_subpixel_offset_supervision:

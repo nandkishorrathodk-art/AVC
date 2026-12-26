@@ -277,3 +277,29 @@ def test_ws_stream_clip_ring_dedupe_and_load_fast_engine_flags() -> None:
     finally:
         vla_server._custom_inference_handler = orig_handler
         vla_server.set_fast_engine(orig_engine)
+
+
+def test_ws_stream_malformed_config_returns_wait_without_closing_socket() -> None:
+    from fastapi.testclient import TestClient
+    from avcs.runtime import vla_server
+
+    vla_server.set_api_key(None)
+    client = TestClient(vla_server.app)
+    with client.websocket_connect("/ws/stream") as ws:
+        for bad in (
+            "[1, 2, 3]",
+            '{"type": "config", "width": "abc"}',
+            '{"type": "config", "width": true}',
+            '{"type": "config", "height": -5}',
+        ):
+            ws.send_text(bad)
+            resp = ws.receive_json()
+            assert resp["action"] == "wait"
+            assert resp["authorized"] is False
+            assert resp["stream_codec"] == "h264"
+            assert "error" in resp
+
+        # Socket stays alive and accepts valid config afterwards.
+        ws.send_text('{"type": "config", "width": 1280, "height": 720, "instruction": "ok"}')
+        ok = ws.receive_json()
+        assert ok == {"status": "configured", "stream_codec": "h264"}

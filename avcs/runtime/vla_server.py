@@ -1227,17 +1227,32 @@ async def websocket_h264_stream(
             elif "text" in message and message["text"]:
                 try:
                     payload = json.loads(message["text"])
+                    if not isinstance(payload, dict):
+                        raise ValueError("JSON control message must be an object")
+                    if payload.get("type") == "config":
+                        new_inst = str(payload["instruction"]) if payload.get("instruction") is not None else session_instruction
+                        new_w = session_width
+                        new_h = session_height
+                        if payload.get("width") is not None:
+                            new_w = int(payload["width"])
+                            if isinstance(payload["width"], bool) or new_w <= 0:
+                                raise ValueError("width must be a positive integer")
+                        if payload.get("height") is not None:
+                            new_h = int(payload["height"])
+                            if isinstance(payload["height"], bool) or new_h <= 0:
+                                raise ValueError("height must be a positive integer")
+                        session_instruction = new_inst
+                        session_width = new_w
+                        session_height = new_h
+                        await _send_json_safe({"status": "configured", "stream_codec": "h264"})
                 except Exception as exc:
-                    await _send_json_safe({"error": f"Invalid JSON control message: {exc}"})
+                    await _send_json_safe({
+                        "error": f"Invalid JSON control message: {exc}",
+                        "action": "wait",
+                        "authorized": False,
+                        "stream_codec": "h264",
+                    })
                     continue
-                if payload.get("type") == "config":
-                    if payload.get("instruction") is not None:
-                        session_instruction = str(payload["instruction"])
-                    if payload.get("width") is not None and int(payload["width"]) > 0:
-                        session_width = int(payload["width"])
-                    if payload.get("height") is not None and int(payload["height"]) > 0:
-                        session_height = int(payload["height"])
-                    await _send_json_safe({"status": "configured", "stream_codec": "h264"})
     except (WebSocketDisconnect, RuntimeError):
         logger.info("WebSocket client disconnected from /ws/stream.")
     except Exception as exc:

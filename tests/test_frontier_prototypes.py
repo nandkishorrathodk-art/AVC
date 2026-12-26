@@ -189,3 +189,38 @@ def test_engine_event_memory_forest_and_step4_stp_se_flags() -> None:
     assert cfg["enable_stp_aux"] is True and cfg["weight_stp_aux"] == 0.3
     assert cfg["weight_verifiable_reward"] == 0.1 and cfg["reward_distance_sigma"] == 0.04
     assert "--enable-stp-aux" in opts and "--weight-verifiable-reward" in opts
+
+
+def test_run_ddp_training_stp_aux_scheduler_and_norm_end_to_end(tmp_path) -> None:
+    """Regression test for LambdaLR strict=True crash when STP aux adds a param group."""
+    import sys
+    from pathlib import Path
+    kdir = str(Path(__file__).resolve().parents[1] / "kaggle")
+    if kdir not in sys.path:
+        sys.path.insert(0, kdir)
+    import train_vla_gui_actor as trainer
+
+    save_dir = tmp_path / "stp_norm_e2e"
+    trainer.run_ddp_training(
+        epochs=1,
+        batch_size=1,
+        micro_batch_size=1,
+        grad_accum_steps=2,
+        dataset_source="synthetic",
+        max_samples=4,
+        save_dir=str(save_dir),
+        dry_run=True,
+        use_rolling_kv=True,
+        normalize_masked_loss=True,
+        enable_stp_aux=True,
+        weight_stp_aux=0.25,
+        weight_verifiable_reward=0.05,
+        reward_distance_sigma=0.05,
+        model_backend="gui_actor_3b",
+    )
+    ckpts = list(save_dir.glob("*.pt"))
+    assert ckpts, "expected saved checkpoint"
+    payload = torch.load(ckpts[0], weights_only=False)
+    assert payload["stp_aux_enabled"] is True
+    assert payload["stp_aux_state_dict"] is not None
+    assert payload["normalize_masked_loss"] is True
