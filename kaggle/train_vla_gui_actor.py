@@ -3617,6 +3617,14 @@ def build_mixed_train_val(
     return train_ds, val_ds, balanced_win
 
 
+def _checkpoint_prompt_metadata(include_action_suffix: bool) -> Dict[str, Any]:
+    """Record prompt settings required to reproduce checkpoint evaluation."""
+    return {
+        "windows_prior_context": "motor",
+        "windows_action_suffix_enabled": bool(include_action_suffix),
+    }
+
+
 def run_ddp_training(
     epochs: int = 5,
     batch_size: int = 8,
@@ -4919,7 +4927,7 @@ def run_ddp_training(
                 "windows_validation_split_pinned": pinned_validation_ids is not None,
                 "windows_episode_split_disjoint": windows_episode_split_disjoint,
                 "windows_context_dropout": float(windows_context_dropout),
-                "windows_prior_context": "motor",
+                **_checkpoint_prompt_metadata(include_action_suffix),
                 "training_max_pixels": int(max_pixels),
                 "windows_train_sample_count": sum(bool(s.get("is_windows", False)) for s in train_dataset.samples),
                 "windows_train_duplicate_waits_removed": duplicate_waits_removed,

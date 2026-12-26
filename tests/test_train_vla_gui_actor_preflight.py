@@ -42,6 +42,15 @@ setup_distributed = train_vla_module.setup_distributed
 run_overfit_sanity = train_vla_module.run_overfit_sanity
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_checkpoint_metadata_records_windows_prompt_context(enabled):
+    metadata = train_vla_module._checkpoint_prompt_metadata(enabled)
+    assert metadata == {
+        "windows_prior_context": "motor",
+        "windows_action_suffix_enabled": enabled,
+    }
+
+
 def test_windows_guard_evaluates_all_held_out_steps_in_temporal_order():
     samples = [
         {"is_windows": True, "episode_id": "ep_b", "step_index": 1},
