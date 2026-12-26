@@ -1020,6 +1020,8 @@ async def websocket_h264_stream(
 
     await websocket.accept()
     session_instruction = instruction
+    session_revision = 0
+    session_paused = False
     session_width = width
     session_height = height
     ws_session_id = session_id or f"ws_h264_{id(websocket)}"
@@ -1050,19 +1052,26 @@ async def websocket_h264_stream(
             bool,
             int,
             Optional[Union[int, str]],
+            int,
         ]
     ] = None
     frames_coalesced = 0
     closed = False
     send_lock = asyncio.Lock()
 
-    async def _send_json_safe(payload: Dict[str, Any]) -> None:
+    async def _send_json_safe(payload: Dict[str, Any], expected_revision: Optional[int] = None) -> None:
         async with send_lock:
+            if expected_revision is not None and expected_revision != session_revision:
+                # Recheck at the send boundary, after acquiring the shared lock.
+                payload = dict(payload)
+                payload.update(action="wait", coordinate=None, authorized=False,
+                               reason="Instruction superseded", goal_revision=expected_revision)
+                payload.pop("resolve_before_next", None)
             await websocket.send_json(payload)
 
     async def _inference_worker() -> None:
         nonlocal latest_item, frames_coalesced
-        pending_action: Optional[Tuple[str, int]] = None
+        pending_action: Optional[Tuple[str, int, int]] = None
         skipped_during_action = 0
         while True:
             await latest_event.wait()
@@ -1073,10 +1082,14 @@ async def websocket_h264_stream(
                 if closed:
                     break
                 continue
-            rgb_arr, inst, cw, ch, seq, received_at, item_sess_id, motor_ctx, dec_ms, is_key, h264_len, wire_seq = item
+            rgb_arr, inst, cw, ch, seq, received_at, item_sess_id, motor_ctx, dec_ms, is_key, h264_len, wire_seq, revision = item
+            if revision != session_revision or session_paused:
+                continue
+            if pending_action is not None and pending_action[2] != session_revision:
+                pending_action = None
             resolved = motor_ctx.resolved_seq if motor_ctx is not None else None
             if pending_action is not None:
-                expected_session, expected_seq = pending_action
+                expected_session, expected_seq, _ = pending_action
                 if item_sess_id != expected_session or resolved is None or resolved > expected_seq:
                     await _send_json_safe({
                         "error": "Invalid action resolution for this stream",
@@ -1105,12 +1118,17 @@ async def websocket_h264_stream(
                     motor_context=motor_ctx,
                     clip_frame_seq=wire_seq,
                 )
+                if revision != session_revision or session_paused:
+                    res = {"action": "wait", "authorized": False, "coordinate": None,
+                           "reason": "Instruction superseded", "seq": seq,
+                           "total_server_ms": res.get("total_server_ms", 0.0)}
+                res["goal_revision"] = revision
                 if motor_ctx is not None:
                     res["motor_context_seq"] = motor_ctx.seq
                 if resolved is not None:
                     res["resolved_seq"] = resolved
                     if res.get("action") != "wait" and not res.get("error"):
-                        pending_action = (item_sess_id, seq)
+                        pending_action = (item_sess_id, seq, revision)
                         res["resolve_before_next"] = True
                     res["stream_skipped_during_action"] = skipped_during_action
                     skipped_during_action = 0
@@ -1121,7 +1139,7 @@ async def websocket_h264_stream(
                 res["stream_pending_ms"] = round(pending_ms, 2)
                 res["stream_frames_coalesced"] = dropped
                 res["total_server_ms"] = round(res["total_server_ms"] + pending_ms, 2)
-                await _send_json_safe(res)
+                await _send_json_safe(res, expected_revision=revision)
             except WebSocketDisconnect:
                 break
             except Exception as exc:
@@ -1155,8 +1173,7 @@ async def websocket_h264_stream(
                     req_seq = header.get("seq")
                     wire_seq = header.get("h264_seq", req_seq)
                     motor_ctx = MotorContext.from_frame(header)
-                    if header.get("instruction") is not None:
-                        session_instruction = str(header["instruction"])
+                    new_inst = str(header["instruction"]) if header.get("instruction") is not None else session_instruction
                     if header.get("width") is not None:
                         w_int = int(header["width"])
                         if w_int <= 0:
@@ -1182,6 +1199,11 @@ async def websocket_h264_stream(
                     })
                     continue
 
+                if new_inst != session_instruction and not session_paused:
+                    session_instruction = new_inst
+                    session_revision += 1
+                    latest_item = None
+                frame_revision = session_revision
                 t_dec0 = time.perf_counter()
                 rgb_arr, needs_keyframe = await loop.run_in_executor(
                     decode_executor,
@@ -1200,6 +1222,10 @@ async def websocket_h264_stream(
                     })
                     continue
 
+                if session_paused:
+                    await _send_json_safe({"action": "wait", "authorized": False,
+                                           "seq": req_seq, "status": "stopped"})
+                    continue
                 if _fast_engine is not None and getattr(_fast_engine, "clip_frames", 1) > 1:
                     await loop.run_in_executor(
                         decode_executor,
@@ -1222,6 +1248,7 @@ async def websocket_h264_stream(
                     is_key,
                     len(nal_bytes),
                     wire_seq,
+                    frame_revision,
                 )
                 latest_event.set()
             elif "text" in message and message["text"]:
@@ -1229,7 +1256,13 @@ async def websocket_h264_stream(
                     payload = json.loads(message["text"])
                     if not isinstance(payload, dict):
                         raise ValueError("JSON control message must be an object")
-                    if payload.get("type") == "config":
+                    if payload.get("type") == "stop":
+                        session_revision += 1
+                        session_paused = True
+                        latest_item = None
+                        await _send_json_safe({"status": "stopped", "action": "wait",
+                                               "authorized": False, "goal_revision": session_revision})
+                    elif payload.get("type") == "config":
                         new_inst = str(payload["instruction"]) if payload.get("instruction") is not None else session_instruction
                         new_w = session_width
                         new_h = session_height
@@ -1241,6 +1274,12 @@ async def websocket_h264_stream(
                             new_h = int(payload["height"])
                             if isinstance(payload["height"], bool) or new_h <= 0:
                                 raise ValueError("height must be a positive integer")
+                        explicit_goal = payload.get("instruction") is not None
+                        if new_inst != session_instruction or (session_paused and explicit_goal):
+                            session_revision += 1
+                            latest_item = None
+                        if explicit_goal:
+                            session_paused = False
                         session_instruction = new_inst
                         session_width = new_w
                         session_height = new_h
