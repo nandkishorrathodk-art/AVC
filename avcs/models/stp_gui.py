@@ -92,7 +92,39 @@ class STPTransitionModel(nn.Module):
         )
 
     def encode(self, state_t: torch.Tensor) -> torch.Tensor:
-        return self.encoder(state_t)
+        p = next(self.encoder.parameters())
+        return self.encoder(state_t.to(device=p.device, dtype=p.dtype))
+
+    def _encode_no_dropout(self, state_t: torch.Tensor) -> torch.Tensor:
+        """Encode without stochastic dropout masks so target deltas are noise-free."""
+        dropouts = [m for m in self.encoder.modules() if isinstance(m, nn.Dropout)]
+        prev_modes = [m.training for m in dropouts]
+        try:
+            for m in dropouts:
+                m.eval()
+            with torch.no_grad():
+                return self.encode(state_t)
+        finally:
+            for m, mode in zip(dropouts, prev_modes):
+                m.train(mode)
+
+    def _validate_ctx(self, ctx_t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if self.ctx_dim > 0:
+            if ctx_t is None:
+                raise ValueError(f"ctx_t is required when ctx_dim={self.ctx_dim}")
+            if ctx_t.ndim != 2 or ctx_t.shape[-1] != self.ctx_dim:
+                raise ValueError(f"Expected ctx_t shape (B, {self.ctx_dim}), got {tuple(ctx_t.shape)}")
+            p = next(self.policy_head.parameters())
+            return ctx_t.to(device=p.device, dtype=p.dtype)
+        if ctx_t is not None:
+            raise ValueError("ctx_t was provided but STPTransitionModel was constructed with ctx_dim=0")
+        return None
+
+    def _validate_actions(self, action_targets: torch.Tensor) -> torch.Tensor:
+        act = action_targets.long()
+        if act.numel() > 0 and bool(((act < 0) | (act >= self.num_actions)).any().item()):
+            raise ValueError(f"action_targets out of range [0, {self.num_actions})")
+        return act
 
     def predict_causal_action(
         self,
@@ -101,7 +133,8 @@ class STPTransitionModel(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         """Strictly causal inference: never touches ``state_next``."""
         z_t = self.encode(state_t)
-        inp = torch.cat([z_t, ctx_t], dim=-1) if (ctx_t is not None and self.ctx_dim > 0) else z_t
+        ctx = self._validate_ctx(ctx_t)
+        inp = torch.cat([z_t, ctx], dim=-1) if ctx is not None else z_t
         logits = self.policy_head(inp)
         return {"z_t": z_t, "policy_logits": logits}
 
@@ -119,13 +152,15 @@ class STPTransitionModel(nn.Module):
             z_next = self.encode(state_next)
             dz_true = z_next - z_t
             inv_parts = [z_t, z_next, dz_true]
-            if ctx_t is not None and self.ctx_dim > 0:
-                inv_parts.append(ctx_t)
+            ctx = self._validate_ctx(ctx_t)
+            if ctx is not None:
+                inv_parts.append(ctx)
             out["z_next"] = z_next
             out["delta_z_true"] = dz_true
             out["inverse_logits"] = self.inverse_head(torch.cat(inv_parts, dim=-1))
         if action_targets is not None:
-            a_emb = self.action_embed(action_targets.clamp(0, self.num_actions - 1))
+            act_valid = self._validate_actions(action_targets).to(device=z_t.device)
+            a_emb = self.action_embed(act_valid).to(dtype=z_t.dtype)
             fa_in = torch.cat([z_t, a_emb], dim=-1)
             out["pred_delta_z"] = self.forward_head(fa_in)
             out["pred_change_logit"] = self.change_head(fa_in).squeeze(-1)
@@ -145,13 +180,37 @@ class STPTransitionModel(nn.Module):
         w_forward: float = 0.0,
         w_change: float = 0.0,
     ) -> STPLossOutput:
-        out = self.forward(state_t, state_next=state_next, action_targets=action_targets, ctx_t=ctx_t)
-        policy_ce = F.cross_entropy(out["policy_logits"], action_targets, weight=class_weights)
-        inverse_ce = F.cross_entropy(out["inverse_logits"], action_targets, weight=class_weights)
-        # Detach target z_next to prevent representation collapse on forward MSE.
-        forward_mse = F.smooth_l1_loss(out["pred_delta_z"], out["delta_z_true"].detach())
-        change_bce = F.binary_cross_entropy_with_logits(
-            out["pred_change_logit"], changed_targets.float()
+        act_valid = self._validate_actions(action_targets)
+        out = self.forward(state_t, state_next=state_next, action_targets=act_valid, ctx_t=ctx_t)
+        dev = out["policy_logits"].device
+        zero = out["z_t"].float().sum() * 0.0
+        cw = class_weights.to(device=dev, dtype=torch.float32) if class_weights is not None else None
+        act_dev = act_valid.to(device=dev)
+
+        policy_ce = (
+            F.cross_entropy(out["policy_logits"].float(), act_dev, weight=cw)
+            if float(w_policy) > 0.0
+            else zero
+        )
+        inverse_ce = (
+            F.cross_entropy(out["inverse_logits"].float(), act_dev, weight=cw)
+            if float(w_inverse) > 0.0
+            else zero
+        )
+        if float(w_forward) > 0.0:
+            # No-dropout target encoding prevents independent dropout noise on static frames.
+            z_t_tgt = self._encode_no_dropout(state_t).float()
+            z_next_tgt = self._encode_no_dropout(state_next).float()
+            forward_mse = F.smooth_l1_loss(out["pred_delta_z"].float(), (z_next_tgt - z_t_tgt).detach())
+        else:
+            forward_mse = zero
+        change_bce = (
+            F.binary_cross_entropy_with_logits(
+                out["pred_change_logit"].float(),
+                changed_targets.to(device=dev, dtype=torch.float32),
+            )
+            if float(w_change) > 0.0
+            else zero
         )
         total = (
             float(w_policy) * policy_ce

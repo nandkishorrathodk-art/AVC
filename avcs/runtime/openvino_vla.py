@@ -328,41 +328,44 @@ def compute_qwen25vl_text_rope_index(
     spatial_merge_size: int = 2,
     tokens_per_second: int = 2,
 ) -> torch.Tensor:
-    """Computes ``(3, B, S)`` MRoPE position_ids matching ``Qwen2_5_VLModel.get_rope_index``."""
-    from types import MethodType, SimpleNamespace
+    """Qwen2.5-VL image MRoPE for the OpenVINO RGB path, including padded batches.
 
-    try:
-        from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLModel
-
-        stub = SimpleNamespace(
-            config=SimpleNamespace(
-                vision_config=SimpleNamespace(
-                    spatial_merge_size=int(spatial_merge_size),
-                    tokens_per_second=int(tokens_per_second),
-                )
-            )
-        )
-        # Bind the method to `stub` so `self` is passed before `start_position`.
-        stub.get_vision_position_ids = MethodType(Qwen2_5_VLModel.get_vision_position_ids, stub)
-        mm_tok = torch.zeros_like(input_ids, dtype=torch.int32)
-        mm_tok[input_ids == int(image_token_id)] = 1
-        mm_tok[input_ids == int(video_token_id)] = 2
-        if image_grid_thw is not None and not torch.is_tensor(image_grid_thw):
-            image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long, device=input_ids.device)
-        if torch.is_tensor(image_grid_thw) and image_grid_thw.ndim == 1:
-            image_grid_thw = image_grid_thw.unsqueeze(0)
-        pos_ids, _ = Qwen2_5_VLModel.get_rope_index(
-            stub,
-            input_ids=input_ids,
-            mm_token_type_ids=mm_tok,
-            image_grid_thw=image_grid_thw,
-            attention_mask=attention_mask,
-        )
-        return pos_ids.long()
-    except Exception:
-        b, s = input_ids.shape
-        pos_1d = torch.arange(s, dtype=torch.long, device=input_ids.device).view(1, 1, s).expand(3, b, s).clone()
-        return pos_1d
+    Transformers 4.51 keeps get_rope_index on the generation wrapper. Later
+    releases moved it to the model and changed its inputs. Derive positions
+    from the actual image-token runs so both use the same spatial layout.
+    """
+    mask = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
+    if (input_ids[mask] == video_token_id).any():
+        raise ValueError("OpenVINO RGB inference requires image grids for individual desktop frames")
+    grids = [] if image_grid_thw is None else torch.as_tensor(image_grid_thw).reshape(-1, 3).tolist()
+    positions = torch.ones((3, *input_ids.shape), dtype=torch.long, device=input_ids.device)
+    grid_index = 0
+    for row, ids in enumerate(input_ids):
+        valid = mask[row].nonzero().flatten()
+        image_mask = ids[valid] == image_token_id
+        starts = (image_mask & ~F.pad(image_mask[:-1], (1, 0))).nonzero().flatten().tolist() if valid.numel() else []
+        pos = torch.arange(valid.numel(), device=ids.device).expand(3, -1).clone()
+        for start in starts:
+            if grid_index >= len(grids):
+                raise ValueError("Missing grid for Qwen image tokens")
+            t, h, w = grids[grid_index]
+            grid_index += 1
+            if min(t, h, w, spatial_merge_size) <= 0 or h % spatial_merge_size or w % spatial_merge_size:
+                raise ValueError("Invalid merged Qwen image grid")
+            h, w = h // spatial_merge_size, w // spatial_merge_size
+            end = start + t * h * w
+            if end > valid.numel() or not image_mask[start:end].all() or (end < valid.numel() and image_mask[end]):
+                raise ValueError("Qwen image token count does not match its grid")
+            offset = pos[0, start].clone()
+            patches = torch.arange(end - start, device=ids.device)
+            pos[0, start:end] = offset
+            pos[1, start:end] = offset + (patches // w) % h
+            pos[2, start:end] = offset + patches % w
+            pos[:, end:] += max(h, w) - (end - start)
+        positions[:, row, valid] = pos
+    if grid_index != len(grids):
+        raise ValueError("Unused Qwen image grid")
+    return positions
 
 
 class OpenVINOGUIActorSinglePassVLA(nn.Module):
@@ -404,6 +407,10 @@ class OpenVINOGUIActorSinglePassVLA(nn.Module):
         self.max_pixels = int(max_pixels)
         self.collect_stage_timings = bool(collect_stage_timings)
         self.enable_rolling_kv = bool(enable_rolling_kv)
+        self.enable_action_context_fusion = False
+        self.action_context_fusion = None
+        self.detach_action_from_backbone = False
+        self.temporal_residual_decay = 1.0
         self.enable_flow_drag = bool(enable_flow_drag)
         self.max_history_steps = int(max_history_steps)
         self.generate_calls = 0

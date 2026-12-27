@@ -81,7 +81,7 @@ class GroundingSample(dict):
             c = self["target_centroid"]
             cx, cy = float(c[0]), float(c[1])
             has_t = bool(self["has_target"].item() > 0.5)
-            hm_h, hm_w = (64, 64)
+            hm_h, hm_w = self.get("_heatmap_size", (64, 64))
             if not has_t:
                 self["target_heatmap"] = torch.zeros((hm_h, hm_w), dtype=torch.float32)
             else:
@@ -210,7 +210,7 @@ class UIGroundingDataset(Dataset):
             cy = float(pt.get("y", 0.5))
             centroid_norm = torch.tensor([cx, cy], dtype=torch.float32)
 
-            bb = pt.get("bbox", [cy - 0.05, cx - 0.05, cy + 0.05, cx + 0.05])
+            bb = pt.get("bbox", [cx - 0.05, cy - 0.05, cx + 0.05, cy + 0.05])
             bbox_norm = torch.tensor(bb, dtype=torch.float32)
 
             act = pt.get("action_type", "clickable")
@@ -225,6 +225,7 @@ class UIGroundingDataset(Dataset):
 
         data: Dict[str, Any] = {
             "_img_rel": img_rel,
+            "_heatmap_size": self.heatmap_size,
             "query_str": query_str,
             "target_centroid": centroid_norm,
             "target_bbox": bbox_norm,
@@ -296,10 +297,10 @@ def ui_grounding_collate_fn(
 
     px = target_centroid[:, 0].view(B, 1, 1)
     py = target_centroid[:, 1].view(B, 1, 1)
-    inv_2_sigma_sq = (Wm * Hm) / (2.0 * sigma_cells**2)
+    inv_2_sigma_sq = 1.0 / (2.0 * sigma_cells**2)
 
-    dx = grid_x - px
-    dy = grid_y - py
+    dx = (grid_x - px).mul(float(Wm))
+    dy = (grid_y - py).mul(float(Hm))
     dx.square_()
     dy.square_()
     dx.add_(dy).mul_(-inv_2_sigma_sq)
@@ -484,15 +485,16 @@ class TrajectoryCleaner:
         if not steps:
             return []
         cleaned: List[LeRobotV3TrajectoryEpisode] = []
-        min_norm_dist_sq = (min_distance_px / max(1, screen_w)) ** 2 + (min_distance_px / max(1, screen_h)) ** 2
+        min_dist_px_sq = float(min_distance_px) ** 2
         for i, step in enumerate(steps):
             if step.action_kind == 3:  # MOVE
-                next_is_click = (i + 1 < len(steps)) and steps[i + 1].action_kind in (0, 1, 2, 4)
+                next_is_click = (i + 1 < len(steps)) and steps[i + 1].action_kind in (0, 1, 2, 4, 5)
                 if not next_is_click:
-                    dx = step.target_xy[0] - step.cursor_pre_xy[0]
-                    dy = step.target_xy[1] - step.cursor_pre_xy[1]
-                    dist_sq = dx * dx + dy * dy
-                    if dist_sq < min_norm_dist_sq:
+                    eff_w = max(1, int(getattr(step, "screen_width", 0) or screen_w))
+                    eff_h = max(1, int(getattr(step, "screen_height", 0) or screen_h))
+                    dx_px = (step.target_xy[0] - step.cursor_pre_xy[0]) * eff_w
+                    dy_px = (step.target_xy[1] - step.cursor_pre_xy[1]) * eff_h
+                    if (dx_px * dx_px + dy_px * dy_px) < min_dist_px_sq:
                         continue
             cleaned.append(step)
         return cleaned
@@ -508,7 +510,12 @@ class TrajectoryCleaner:
         cleaned: List[LeRobotV3TrajectoryEpisode] = []
         last_burst_key_ns: Optional[int] = None
         for step in steps:
-            if step.action_kind == 7 and cleaned and cleaned[-1].action_kind == 7:  # TYPE
+            if (
+                step.action_kind == 7
+                and cleaned
+                and cleaned[-1].action_kind == 7
+                and step.episode_id == cleaned[-1].episode_id
+            ):  # TYPE
                 prev = cleaned[-1]
                 ref_ns = last_burst_key_ns if last_burst_key_ns is not None else prev.action_event_ns
                 time_delta = step.action_event_ns - ref_ns
@@ -610,11 +617,20 @@ class TrajectoryCleaner:
         cleaned: List[LeRobotV3TrajectoryEpisode] = []
         last_burst_scroll_ns: Optional[int] = None
         for step in steps:
-            if step.action_kind == 5 and cleaned and cleaned[-1].action_kind == 5:
+            if (
+                step.action_kind == 5
+                and cleaned
+                and cleaned[-1].action_kind == 5
+                and step.episode_id == cleaned[-1].episode_id
+            ):
                 prev = cleaned[-1]
+                same_dir = (
+                    (prev.scroll_delta[0] * step.scroll_delta[0] >= 0)
+                    and (prev.scroll_delta[1] * step.scroll_delta[1] >= 0)
+                )
                 ref_ns = last_burst_scroll_ns if last_burst_scroll_ns is not None else prev.action_event_ns
                 time_delta = step.action_event_ns - ref_ns
-                if 0 <= time_delta <= max_scroll_gap_ns:
+                if same_dir and 0 <= time_delta <= max_scroll_gap_ns:
                     dx = prev.scroll_delta[0] + step.scroll_delta[0]
                     dy = prev.scroll_delta[1] + step.scroll_delta[1]
                     last_burst_scroll_ns = step.action_event_ns
@@ -1158,7 +1174,6 @@ ACTION_NAME_TO_INDEX: Dict[str, int] = {
     "cursor_move": 3,
     "triple_click": 0,
     "drag_start": 4,
-    "drag_end": 4,
     "drag": 4,
     "left_click_drag": 4,
     "scroll": 5,
@@ -1167,12 +1182,12 @@ ACTION_NAME_TO_INDEX: Dict[str, int] = {
     "hotkey": 6,
     "key": 6,
     "press": 6,
+    "press_key": 6,
     "shortcut": 6,
     "type_text": 7,
     "type": 7,
     "input_text": 7,
     "write": 7,
-    "press_key": 7,
     "wait": 8,
     "sleep": 8,
     "delay": 8,
@@ -1361,7 +1376,8 @@ class Phase4DataMixtureDataset(Dataset):
         else:
             scroll_tensor = torch.tensor(list(s_delta)[:2], dtype=torch.float32)
         if scroll_tensor.numel() > 0 and scroll_tensor.abs().max() > 1.5:
-            scroll_tensor = (scroll_tensor / 120.0).clamp(-1.0, 1.0)
+            scale = 120.0 if scroll_tensor.abs().max() >= 60.0 else 10.0
+            scroll_tensor = (scroll_tensor / scale).clamp(-1.0, 1.0)
 
         return {
             "image": img_tensor,
@@ -1668,7 +1684,7 @@ def load_lerobot_v3_shards(
             )
         ep_step = LeRobotV3TrajectoryEpisode.from_dict(row)
         grouped.setdefault(ep_step.episode_id, []).append(ep_step)
-    return list(grouped.values())
+    return [sorted(steps_list, key=lambda s: int(s.step_index)) for steps_list in grouped.values()]
 
 
 def resolve_pointer_target_xy(
@@ -1748,6 +1764,17 @@ class ContiguousEpisodeShardSampler(Sampler[int]):
             if n > 0:
                 ep_groups = [list(range(n))]
 
+        self._ep_groups: List[List[int]] = ep_groups
+        self._rebuild_indices()
+
+    def _rebuild_indices(self) -> None:
+        import random
+
+        ep_groups = list(self._ep_groups)
+        if self.epoch > 0 and len(ep_groups) > 1:
+            rng = random.Random(self.epoch)
+            rng.shuffle(ep_groups)
+
         # Greedy load-balance whole episodes across ranks by step count.
         shards: List[List[int]] = [[] for _ in range(self.num_replicas)]
         loads = [0] * self.num_replicas
@@ -1763,7 +1790,7 @@ class ContiguousEpisodeShardSampler(Sampler[int]):
             pad_pool = my_shard if my_shard else flat_all
             if ep_groups and pad_pool:
                 # Pad with intact episodes (truncated cleanly only at exact DDP tail boundary)
-                pos = 0
+                pos = (self.rank + self.epoch) % len(ep_groups)
                 while len(my_shard) < max_len:
                     ep_src = ep_groups[pos % len(ep_groups)]
                     need = max_len - len(my_shard)
@@ -1780,6 +1807,7 @@ class ContiguousEpisodeShardSampler(Sampler[int]):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
+        self._rebuild_indices()
 
 
 _DEMO_DIR_RE = re.compile(r"^demo_(\d+)$")

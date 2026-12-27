@@ -493,6 +493,9 @@ def run_agent(
         def stream_result_is_current(result) -> bool:
             if result is None:
                 return True
+            if remote_frame_stream is not None and not remote_frame_stream.is_sequence_current(result["seq"]):
+                print(f"[Continuous Pure-RGB Video] Dropped cancelled seq={result['seq']}.")
+                return False
             captured_at = float(result["capture_monotonic"])
             if captured_at <= last_motor_completion:
                 print(f"[Continuous Pure-RGB Video] Dropped seq={result['seq']} captured before the last action completed.")
@@ -703,45 +706,11 @@ def run_agent(
                             f"[Ripple Verifier][settle-recheck]: Verified=True, "
                             f"Energy={recheck.surprise_magnitude:.3f}"
                         )
-                    elif (
-                        max_verify_retries > 0
-                        and act != "triple_click"
-                        and remote_frame_stream is None
-                        and not is_kill_switch_pressed(motor)[0]
-                    ):
-                        retry_allowed, retry_reason = _authorize_live_action(
-                            capability_kernel,
-                            op=act,
-                            query=directive.target or goal,
-                            source=directive.source,
-                            peak_probability=peak_prob,
-                            point_norm=norm_point,
-                            frame=eye_frame.raw_frame,
+                    elif max_verify_retries > 0 and act != "triple_click" and remote_frame_stream is None:
+                        print(
+                            f"[RECOVERY] Click {act} unverified; blind stale retry disabled "
+                            "(will re-observe a fresh screenshot on the next turn)."
                         )
-                        if retry_allowed:
-                            print(f"[RECOVERY] Click unverified; retrying {act} once at ({sx}, {sy}).")
-                            retry_before = eye.grab_screen()
-                            try:
-                                if act in ("click", "left_click"):
-                                    retry_ok = motor.click(sx, sy)
-                                elif act == "right_click":
-                                    retry_ok = motor.right_click(sx, sy)
-                                else:
-                                    retry_ok = motor.double_click(sx, sy)
-                            except RuntimeError as exc:
-                                print(f"[SAFETY] Retry halted by fail-safe: {exc}")
-                                break
-                            if not retry_ok:
-                                print("[WARNING] Retry motor movement did not complete. Halting.")
-                                break
-                            retry_result = motor.verify_ripple(eye.grab_screen, norm_point, retry_before)
-                            verified = bool(retry_result.verified)
-                            print(
-                                f"[Ripple Verifier][retry]: Verified={verified}, "
-                                f"Energy={retry_result.surprise_magnitude:.3f}"
-                            )
-                        else:
-                            print(f"[RECOVERY] Retry skipped; capability refused ({retry_reason}).")
                 if verified:
                     consecutive_unverified = 0
                 else:
@@ -1078,6 +1047,10 @@ def run_agent(
                 f"capture_to_completion_p50/p95_ms={stats['capture_to_completion_p50_ms']}/"
                 f"{stats['capture_to_completion_p95_ms']}"
             )
+        if remote_vla_client is not None:
+            close_fn = getattr(remote_vla_client, "close", None)
+            if callable(close_fn):
+                close_fn()
         eye.close()
         if stream_report is not None:
             stream_report.parent.mkdir(parents=True, exist_ok=True)
@@ -1189,15 +1162,15 @@ def run_vla_check(
         print(f"[!] Active 3B VLA Checkpoint: NOT FOUND ({ckpt})")
         return 1
     try:
-        digest = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+        h = hashlib.sha256()
+        with ckpt.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
         import torch
 
-        try:
-            raw_obj = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-            load_mode = "weights_only"
-        except Exception:
-            raw_obj = torch.load(str(ckpt), map_location="cpu", weights_only=False)
-            load_mode = "legacy_pickle"
+        raw_obj = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+        load_mode = "weights_only"
     except Exception as exc:
         print(f"[!] Active 3B VLA Checkpoint: UNREADABLE ({exc})")
         return 1
@@ -1354,7 +1327,7 @@ def main() -> None:
     parser.add_argument("--seconds", type=int, default=8, help="Duration for monitor mode")
     parser.add_argument("--dry-run", action="store_true", help="Bypass physical mouse clicks and keyboard typing (simulation mode; default)")
     parser.add_argument("--live", action="store_true", help="Authorize live physical Win32 mouse clicks and keyboard typing (default: disabled)")
-    parser.add_argument("--grant", nargs="*", default=None, help="Explicit CapabilityKernel ops to authorize in --live mode (e.g. --grant click type_text, or --grant all)")
+    parser.add_argument("--grant", nargs="*", default=None, help="Explicit CapabilityKernel ops to authorize in --live mode ('click' and 'left_click' are distinct grants; e.g. --grant left_click type_text, or --grant all)")
     parser.add_argument("--api-key", type=str, default=None, help="Authentication key for encrypted .avcs model vault")
     parser.add_argument(
         "--base-url",
@@ -1392,7 +1365,7 @@ def main() -> None:
     ensure_windows_dpi_awareness()
     if args.check_vla:
         if args.api_key:
-            os.environ["AVCS_API_KEY"] = args.api_key
+            os.environ["AVCS_VLA_API_KEY"] = args.api_key
         sys.exit(
             run_vla_check(
                 checkpoint_path=args.checkpoint,
@@ -1408,7 +1381,7 @@ def main() -> None:
         )
     elif args.check:
         if args.api_key:
-            os.environ["AVCS_API_KEY"] = args.api_key
+            os.environ["AVCS_VLA_API_KEY"] = args.api_key
         sys.exit(
             run_check(
                 api_key=args.api_key,
@@ -1424,7 +1397,7 @@ def main() -> None:
         )
     elif args.monitor:
         if args.api_key:
-            os.environ["AVCS_API_KEY"] = args.api_key
+            os.environ["AVCS_VLA_API_KEY"] = args.api_key
         run_monitor(args.seconds, api_key=args.api_key)
     else:
         is_dry_run = bool(args.dry_run or not args.live)

@@ -112,8 +112,30 @@ def _resample_drag_trajectory(
     ]
 
 
+def atomic_torch_save(payload: Any, target_path: Union[str, Path]) -> None:
+    """Atomically write a PyTorch checkpoint via sibling temp file + fsync + os.replace."""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _extract_key_targets(hotkey_ids: Sequence[int], typed_text: str) -> Tuple[int, List[float]]:
-    """Extracts primary HID/VK class index (<128) and `[shift, ctrl, alt, cmd]` flags."""
+    """Extracts canonical compact key ID (<128) and `[shift, ctrl, alt, cmd]` flags."""
+    from avcs.protocol.motor_context import vk_to_model_hid
+
     txt = (typed_text or "").lower()
     mods = [
         1.0 if "shift" in txt else 0.0,
@@ -123,9 +145,7 @@ def _extract_key_targets(hotkey_ids: Sequence[int], typed_text: str) -> Tuple[in
     ]
     hid_id = -1
     if hotkey_ids:
-        raw_id = int(hotkey_ids[0])
-        if 0 <= raw_id < 128:
-            hid_id = raw_id
+        hid_id = vk_to_model_hid(int(hotkey_ids[0]))
     return hid_id, mods
 
 
@@ -1101,8 +1121,10 @@ class GroundingDataset(Dataset):
         preserve_aspect: bool = False,
         mouse_move_cap_per_ep: int = 12,
         subgoal_dropout: float = 0.5,
-        include_action_suffix: bool = True,
+        include_action_suffix: bool = False,
         exclude_mouse_move_spatial_loss: bool = False,
+        windows_bbox_half_width: float = 0.015,
+        hf_preserve_native_res: bool = False,
     ) -> None:
         self.target_size = target_size
         self.allow_synthetic_fallback = allow_synthetic_fallback
@@ -1114,6 +1136,8 @@ class GroundingDataset(Dataset):
         self.subgoal_dropout = min(1.0, max(0.0, float(subgoal_dropout)))
         self.include_action_suffix = bool(include_action_suffix)
         self.exclude_mouse_move_spatial_loss = bool(exclude_mouse_move_spatial_loss)
+        self.windows_bbox_half_width = min(0.10, max(0.005, float(windows_bbox_half_width)))
+        self.hf_preserve_native_res = bool(hf_preserve_native_res)
         self._prompt_rng = random.Random(42)
         self.samples: List[Dict[str, Any]] = []
         self.leakage_filtered_count = 0
@@ -1571,7 +1595,13 @@ class GroundingDataset(Dataset):
                         (cpx, cpy),
                         getattr(s, "drag_trajectory_xy", ()),
                     )
-                    bbox = [max(0.0, tx - 0.03), max(0.0, ty - 0.03), min(1.0, tx + 0.03), min(1.0, ty + 0.03)]
+                    hw_box = float(getattr(self, "windows_bbox_half_width", 0.015))
+                    bbox = [
+                        max(0.0, tx - hw_box),
+                        max(0.0, ty - hw_box),
+                        min(1.0, tx + hw_box),
+                        min(1.0, ty + hw_box),
+                    ]
                     spatial_kinds = (0, 1, 2, 4) if self.exclude_mouse_move_spatial_loss else (0, 1, 2, 3, 4)
                     is_spatial_action = int(s.action_kind) in spatial_kinds
 
@@ -1612,6 +1642,8 @@ class GroundingDataset(Dataset):
                         "episode_id": str(s.episode_id),
                         "step_index": int(s.step_index),
                         "frame_present_ns": int(getattr(s, "frame_present_ns", 0) or 0),
+                        "pixel_diff_ratio": float(getattr(s, "pixel_diff_ratio", 0.0) or 0.0),
+                        "source": "windows_lerobot",
                         "is_windows": True,
                         "action_loss_mask": 1.0,
                         "spatial_loss_mask": 1.0 if is_spatial_action else 0.0,
@@ -1929,7 +1961,7 @@ class GroundingDataset(Dataset):
 
         if raw_bbox and len(raw_bbox) == 4:
             vals = [float(v) for v in raw_bbox]
-            is_pixel = max(abs(v) for v in vals) > 1.5
+            is_pixel = max(abs(v) for v in vals) > 1.0
             b0 = max(0.0, min(1.0, vals[0] / max(w, 1) if is_pixel else vals[0]))
             b1 = max(0.0, min(1.0, vals[1] / max(h, 1) if is_pixel else vals[1]))
             b2 = max(0.0, min(1.0, vals[2] / max(w, 1) if is_pixel else vals[2]))
@@ -1942,7 +1974,7 @@ class GroundingDataset(Dataset):
             bbox_norm = [x_min, y_min, x_max, y_max]
         elif raw_pt and len(raw_pt) == 2:
             pvals = [float(v) for v in raw_pt]
-            is_pixel = max(abs(v) for v in pvals) > 1.5
+            is_pixel = max(abs(v) for v in pvals) > 1.0
             cx = max(0.0, min(1.0, pvals[0] / max(w, 1) if is_pixel else pvals[0]))
             cy = max(0.0, min(1.0, pvals[1] / max(h, 1) if is_pixel else pvals[1]))
             bbox_norm = [max(0.0, cx - 0.03), max(0.0, cy - 0.03), min(1.0, cx + 0.03), min(1.0, cy + 0.03)]
@@ -1950,12 +1982,16 @@ class GroundingDataset(Dataset):
             return None
 
         if jpeg_bytes is None:
-            if getattr(self, "preserve_aspect", False):
-                pil_resized = preserve_aspect_resize(rgb_img, max_w=self.target_size[1], max_h=self.target_size[0])
-            else:
-                pil_resized = rgb_img.resize((self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR)
             buf = io.BytesIO()
-            pil_resized.save(buf, format="JPEG", quality=88)
+            if getattr(self, "hf_preserve_native_res", False) and (w * h <= 2_500_000):
+                # Avoid BILINEAR + JPEG double-resampling so Qwen's BICUBIC smart-resize sees crisp UI pixels.
+                rgb_img.save(buf, format="PNG")
+            else:
+                if getattr(self, "preserve_aspect", False):
+                    pil_resized = preserve_aspect_resize(rgb_img, max_w=self.target_size[1], max_h=self.target_size[0])
+                else:
+                    pil_resized = rgb_img.resize((self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR)
+                pil_resized.save(buf, format="JPEG", quality=88)
             jpeg_bytes = buf.getvalue()
 
         return {
@@ -2035,19 +2071,31 @@ class GroundingDataset(Dataset):
                 if w <= 0 or h <= 0 or h > w * 1.15:
                     continue
 
-                thumb = rgb_img.resize((32, 32), Image.Resampling.NEAREST).convert("L").tobytes()
-                img_hash = hashlib.md5(thumb).hexdigest()[:16]
-                img_key = f"OS-Copilot/OS-Atlas-data:{split_name}:{img_hash}"
+                gray_t = rgb_img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+                flat_fn = getattr(gray_t, "get_flattened_data", None)
+                px_t = list(flat_fn() if flat_fn is not None else gray_t.getdata())
+                dhash_bits = 0
+                for _r in range(8):
+                    _b = _r * 9
+                    for _c in range(8):
+                        dhash_bits = (dhash_bits << 1) | (1 if px_t[_b + _c] > px_t[_b + _c + 1] else 0)
+                img_hash = f"{dhash_bits:016x}"
+                # Deduplicate cross-repo on visual hash (not repo-prefixed key).
+                img_key = img_hash
+                img_id_provenance = f"OS-Copilot/OS-Atlas-data:{split_name}:{img_hash}"
                 if elements_per_img[img_key] >= max_elements_per_image:
                     continue
 
-                # Encode resized JPEG once per screenshot, reuse across its capped elements
-                if getattr(self, "preserve_aspect", False):
-                    pil_resized = preserve_aspect_resize(rgb_img, max_w=self.target_size[1], max_h=self.target_size[0])
-                else:
-                    pil_resized = rgb_img.resize((self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR)
+                # Encode image once per screenshot, reuse across its capped elements
                 buf = io.BytesIO()
-                pil_resized.save(buf, format="JPEG", quality=88)
+                if getattr(self, "hf_preserve_native_res", False) and (w * h <= 2_500_000):
+                    rgb_img.save(buf, format="PNG")
+                else:
+                    if getattr(self, "preserve_aspect", False):
+                        pil_resized = preserve_aspect_resize(rgb_img, max_w=self.target_size[1], max_h=self.target_size[0])
+                    else:
+                        pil_resized = rgb_img.resize((self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR)
+                    pil_resized.save(buf, format="JPEG", quality=88)
                 jpeg_bytes = buf.getvalue()
 
                 # Deterministic element sampling if screenshot has dozens of boxes
@@ -2064,7 +2112,7 @@ class GroundingDataset(Dataset):
                     bbox = el.get("bbox")
                     packed = self._encode_pil_grounding_sample(
                         rgb_img=rgb_img,
-                        img_key=img_key,
+                        img_key=img_id_provenance,
                         instr=instr,
                         raw_bbox=bbox,
                         jpeg_bytes=jpeg_bytes,
@@ -2091,9 +2139,10 @@ class GroundingDataset(Dataset):
             try:
                 os.makedirs(cache_dir, exist_ok=True)
                 aspect_tag = "_aspect" if getattr(self, "preserve_aspect", False) else ""
+                size_tag = "" if tuple(self.target_size) == (800, 1280) else f"_{self.target_size[0]}x{self.target_size[1]}"
                 cache_path = os.path.join(
                     cache_dir,
-                    f"cache_desktop_clean_v2{aspect_tag}_{max_samples}_max{max_elements_per_image}.pt",
+                    f"cache_desktop_clean_v2{aspect_tag}{size_tag}_{max_samples}_max{max_elements_per_image}.pt",
                 )
                 if os.path.exists(cache_path):
                     logger.info(f"[HF-CLEAN-CACHE] Loading cached desktop corpus from {cache_path}...")
@@ -2137,9 +2186,17 @@ class GroundingDataset(Dataset):
                         showui_skip_aspect += 1
                         continue
                     rgb_img = img.convert("RGB")
-                    thumb = rgb_img.resize((32, 32), Image.Resampling.NEAREST).convert("L").tobytes()
-                    img_hash = hashlib.md5(thumb).hexdigest()[:16]
-                    img_key = f"showlab/ShowUI-desktop:{item.get('image_id') or img_hash}"
+                    gray_t = rgb_img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+                    flat_fn = getattr(gray_t, "get_flattened_data", None)
+                    px_t = list(flat_fn() if flat_fn is not None else gray_t.getdata())
+                    dhash_bits = 0
+                    for _r in range(8):
+                        _b = _r * 9
+                        for _c in range(8):
+                            dhash_bits = (dhash_bits << 1) | (1 if px_t[_b + _c] > px_t[_b + _c + 1] else 0)
+                    img_hash = f"{dhash_bits:016x}"
+                    img_key = img_hash
+                    img_id_provenance = f"showlab/ShowUI-desktop:{item.get('image_id') or img_hash}"
                 except Exception:
                     showui_skip_err += 1
                     continue
@@ -2148,7 +2205,7 @@ class GroundingDataset(Dataset):
                     continue
                 packed = self._encode_pil_grounding_sample(
                     rgb_img=rgb_img,
-                    img_key=img_key,
+                    img_key=img_id_provenance,
                     instr=str(item.get("instruction") or item.get("query") or ""),
                     raw_bbox=item.get("bbox") or item.get("target_bbox"),
                     raw_pt=item.get("point") or item.get("target_coord"),
@@ -2315,12 +2372,13 @@ class GroundingDataset(Dataset):
         if img_tensor is None and img_bytes is not None:
             try:
                 pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-                if getattr(self, "preserve_aspect", False):
-                    pil_img = preserve_aspect_resize(pil_img, max_w=self.target_size[1], max_h=self.target_size[0])
-                elif pil_img.size != (self.target_size[1], self.target_size[0]):
-                    pil_img = pil_img.resize(
-                        (self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR
-                    )
+                if not getattr(self, "hf_preserve_native_res", False):
+                    if getattr(self, "preserve_aspect", False):
+                        pil_img = preserve_aspect_resize(pil_img, max_w=self.target_size[1], max_h=self.target_size[0])
+                    elif pil_img.size != (self.target_size[1], self.target_size[0]):
+                        pil_img = pil_img.resize(
+                            (self.target_size[1], self.target_size[0]), Image.Resampling.BILINEAR
+                        )
                 arr = np.array(pil_img, dtype=np.uint8).transpose(2, 0, 1)
                 img_tensor = torch.from_numpy(arr)
             except Exception as e:
@@ -2404,6 +2462,7 @@ class GroundingDataset(Dataset):
             "target_modifiers": torch.tensor(item.get("modifier_target", [0.0, 0.0, 0.0, 0.0]), dtype=torch.float32),
             "action_loss_mask": torch.tensor(float(item.get("action_loss_mask", 1.0)), dtype=torch.float32),
             "spatial_loss_mask": torch.tensor(float(item.get("spatial_loss_mask", 1.0)), dtype=torch.float32),
+            "pixel_diff_ratio": torch.tensor(float(item.get("pixel_diff_ratio", 0.0)), dtype=torch.float32),
         }
 
 
@@ -2903,6 +2962,7 @@ def load_checkpoint_into_model(
                 lora_layers=int(ckpt_lora["lora_layers"]),
                 r=int(ckpt_lora.get("r", 16)),
                 lora_alpha=float(ckpt_lora.get("lora_alpha", 32.0)),
+                lora_dropout=float(ckpt_lora.get("lora_dropout", 0.05)),
             )
 
     raw_state = ckpt.get("model_state_dict", ckpt)
@@ -3055,6 +3115,58 @@ def check_image_level_overlap(
         "train_unfingerprinted_samples": train_missing,
         "val_unfingerprinted_samples": val_missing,
     }
+
+
+def check_showdown_image_overlap(
+    train_samples: Sequence[Dict[str, Any]],
+    showdown_csv_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Compare training images (exact SHA-256 + 64-bit dHash) against Showdown-Clicks-Dev."""
+    csv_path = (
+        Path(showdown_csv_path)
+        if showdown_csv_path is not None
+        else Path(repo_root) / "data" / "showdown-clicks-dev" / "data.csv"
+    )
+    if not csv_path.is_file():
+        return {"status": "NOT_PERFORMED_MANIFEST_ABSENT", "manifest": str(csv_path)}
+    import csv as _csv
+
+    showdown_samples: List[Dict[str, Any]] = []
+    with open(csv_path, "r", encoding="utf-8") as cf:
+        reader = _csv.DictReader(cf)
+        for row in reader:
+            img_rel = str(row.get("image") or row.get("image_path") or row.get("filepath") or "").strip()
+            if not img_rel:
+                continue
+            cand = csv_path.parent / img_rel
+            if not cand.is_file():
+                cand = Path(img_rel)
+            if cand.is_file():
+                showdown_samples.append({"image_path": str(cand)})
+    if not showdown_samples:
+        return {"status": "NOT_PERFORMED_IMAGES_ABSENT", "manifest": str(csv_path)}
+    rep = check_image_level_overlap(train_samples, showdown_samples)
+    rep["scope"] = "train_vs_showdown_clicks_dev"
+    rep["manifest"] = str(csv_path)
+    return rep
+
+
+def _unique_windows_samples(samples: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip synthetic ::rare_replay_ / ::mix_cycle_ copies before class-weight calculation."""
+    unique: List[Dict[str, Any]] = []
+    seen_keys: set[Tuple[str, int]] = set()
+    for s in samples:
+        if not bool(s.get("is_windows", False)):
+            continue
+        ep_id = str(s.get("episode_id") or s.get("image_id") or "ep")
+        for marker in ("::rare_replay_", "::mix_cycle_"):
+            ep_id = ep_id.split(marker, 1)[0]
+        key = (ep_id, int(s.get("step_index", 0)))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique.append(s)
+    return unique
 
 
 def compute_windows_class_weights(
@@ -3617,6 +3729,83 @@ def build_mixed_train_val(
     return train_ds, val_ds, balanced_win
 
 
+def compute_pointer_anchor_kl_loss(
+    attn_logits: torch.Tensor,
+    anchor_probs: torch.Tensor,
+    patch_coords: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """KL(anchor_probs || softmax(attn_logits)) over valid (non-padded) visual patches."""
+    logits = attn_logits.squeeze(1) if (attn_logits.dim() == 3 and attn_logits.shape[1] == 1) else attn_logits
+    logits = logits.reshape(-1).float()
+    tgt = anchor_probs.reshape(-1).to(device=logits.device, dtype=torch.float32)
+    if logits.numel() == 0 or logits.numel() != tgt.numel():
+        return logits.new_tensor(0.0)
+    if patch_coords is not None:
+        pc = patch_coords.reshape(-1, patch_coords.shape[-1])
+        if pc.shape[0] == logits.numel():
+            valid = torch.isfinite(pc[..., 0]) & (pc[..., 0] >= 0.0)
+            if bool(valid.any().item()):
+                logits = logits[valid]
+                tgt = tgt[valid]
+    tgt = tgt.clamp_min(0.0)
+    tgt_sum = tgt.sum()
+    if not bool(torch.isfinite(tgt_sum).item()) or float(tgt_sum.item()) <= 1e-8:
+        return logits.new_tensor(0.0)
+    tgt = tgt / tgt_sum
+    log_p = F.log_softmax(logits, dim=-1)
+    return F.kl_div(log_p, tgt, reduction="sum")
+
+
+def precompute_anchor_pointer_probs(
+    model: nn.Module,
+    dataset: Any,
+    device: torch.device,
+    *,
+    max_replay_rows: int = 2000,
+) -> Dict[str, torch.Tensor]:
+    """Snapshot untouched base pointer distributions once for HF replay rows (no extra VRAM at train time)."""
+    cache: Dict[str, torch.Tensor] = {}
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for idx, raw_s in enumerate(getattr(dataset, "samples", [])):
+                if len(cache) >= max(0, int(max_replay_rows)):
+                    break
+                if float(raw_s.get("action_loss_mask", 1.0)) > 0.0:
+                    continue
+                ep_key = str(raw_s.get("episode_id") or raw_s.get("image_id") or "default")
+                instr = str(raw_s.get("instruction") or "")
+                cache_key = f"{ep_key}::{instr}"
+                if cache_key in cache:
+                    continue
+                item = dataset[idx]
+                img_t = item["image"].unsqueeze(0)
+                if getattr(model, "dry_run", False):
+                    img_t = img_t.to(device)
+                out = model(img_t, queries=[instr])
+                if bool(out.get("backbone_overflow", False)):
+                    continue
+                attn_l = out.get("attn_logits")
+                if not torch.is_tensor(attn_l) or attn_l.numel() == 0:
+                    continue
+                flat_l = attn_l.squeeze(1) if (attn_l.dim() == 3 and attn_l.shape[1] == 1) else attn_l
+                flat_l = flat_l[0].reshape(-1).float()
+                pc = out.get("patch_coords")
+                if torch.is_tensor(pc):
+                    pc_row = (pc[0] if pc.dim() == 3 else pc).reshape(-1, pc.shape[-1])
+                    if pc_row.shape[0] == flat_l.numel():
+                        valid = torch.isfinite(pc_row[..., 0]) & (pc_row[..., 0] >= 0.0)
+                        if bool(valid.any().item()) and not bool(valid.all().item()):
+                            flat_l = flat_l.masked_fill(~valid, -1e9)
+                probs = F.softmax(flat_l, dim=-1).detach().cpu().half()
+                if bool(torch.isfinite(probs).all().item()):
+                    cache[cache_key] = probs
+    finally:
+        model.train(was_training)
+    return cache
+
+
 def run_ddp_training(
     epochs: int = 5,
     batch_size: int = 8,
@@ -3661,7 +3850,7 @@ def run_ddp_training(
     min_grounding_replay_samples: int = 0,
     subgoal_dropout: float = 0.5,
     windows_class_max_weight: float = 12.0,
-    include_action_suffix: bool = True,
+    include_action_suffix: bool = False,
     class_weight_mode: str = "sqrt",
     weight_action: Optional[float] = None,
     windows_context_dropout: float = 0.0,
@@ -3680,6 +3869,9 @@ def run_ddp_training(
     exclude_mouse_move_spatial_loss: bool = False,
     guard_score_mode: str = "macro_recall",
     freeze_spatial_keep_lora: bool = False,
+    windows_bbox_half_width: float = 0.015,
+    weight_pointer_kl: float = 0.0,
+    hf_preserve_native_res: bool = False,
 ) -> None:
     if guard_score_mode not in ("macro_recall", "balanced_wilson"):
         raise ValueError(f"guard_score_mode must be 'macro_recall' or 'balanced_wilson', got {guard_score_mode!r}")
@@ -3697,6 +3889,8 @@ def run_ddp_training(
         raise ValueError("weight_verifiable_reward must be >= 0")
     if float(reward_distance_sigma) < 0.0:
         raise ValueError("reward_distance_sigma must be >= 0")
+    if float(weight_pointer_kl) < 0.0:
+        raise ValueError("weight_pointer_kl must be >= 0")
     pinned_validation_ids = None
     if windows_validation_ids is not None:
         pinned_validation_ids = json.loads(Path(windows_validation_ids).read_text(encoding="utf-8"))
@@ -3741,6 +3935,8 @@ def run_ddp_training(
         subgoal_dropout=subgoal_dropout,
         include_action_suffix=include_action_suffix,
         exclude_mouse_move_spatial_loss=exclude_mouse_move_spatial_loss,
+        windows_bbox_half_width=windows_bbox_half_width,
+        hf_preserve_native_res=hf_preserve_native_res,
     )
     if int(min_grounding_replay_samples) > 0:
         min_images = max(1, math.ceil(int(min_grounding_replay_samples) / max(1, max_elements_per_image)))
@@ -3778,6 +3974,20 @@ def run_ddp_training(
             "Fail-closed checkpoint provenance: sequential Windows training and validation episode IDs overlap"
         )
     overlap_report = check_image_level_overlap(train_dataset.samples, val_dataset.samples)
+    showdown_overlap_report = (
+        {"status": "SKIPPED_DRY_RUN"}
+        if dry_run
+        else check_showdown_image_overlap(train_dataset.samples)
+    )
+    if (
+        not dry_run
+        and showdown_overlap_report.get("status") == "PERFORMED"
+        and int(showdown_overlap_report.get("exact_sha256_overlap", 0)) > 0
+    ):
+        raise RuntimeError(
+            "Fail-closed held-out leakage gate: training set contains exact byte-identical "
+            f"images from showdown-clicks-dev ({showdown_overlap_report['exact_sha256_overlap']} overlaps)."
+        )
     rank, world_size, local_rank, is_distributed = setup_distributed()
     if rank == 0:
         print(
@@ -3808,7 +4018,15 @@ def run_ddp_training(
     }
     val_eval_dataset = copy.copy(val_dataset)
     if len(val_dataset) > max_val_samples:
-        val_eval_dataset.samples = val_dataset.samples[:max_val_samples]
+        hf_val = [s for s in val_dataset.samples if not bool(s.get("is_windows", False))]
+        win_val = [s for s in val_dataset.samples if bool(s.get("is_windows", False))]
+        if hf_val and win_val:
+            # Cap HF and Windows slices separately so mixed mode never drops 100% of Windows val.
+            win_cap = min(len(win_val), max(1, max_val_samples // 2))
+            hf_cap = min(len(hf_val), max(1, max_val_samples - win_cap))
+            val_eval_dataset.samples = hf_val[:hf_cap] + win_val[:win_cap]
+        else:
+            val_eval_dataset.samples = val_dataset.samples[:max_val_samples]
 
     if rank == 0:
         print("=" * 80)
@@ -3978,7 +4196,12 @@ def run_ddp_training(
             flush=True,
         )
 
-    val_sampler = DistributedSampler(val_eval_dataset, num_replicas=world_size, rank=rank, shuffle=False) if (is_distributed and len(val_eval_dataset) > 0) else None
+    # In sequential rolling-KV mode, never stripe validation episodes across GPUs with DistributedSampler.
+    val_sampler = (
+        DistributedSampler(val_eval_dataset, num_replicas=world_size, rank=rank, shuffle=False)
+        if (is_distributed and not sequential_mode and len(val_eval_dataset) > 0)
+        else None
+    )
     val_dataloader = DataLoader(
         val_eval_dataset,
         batch_size=val_batch_size,
@@ -4072,9 +4295,12 @@ def run_ddp_training(
     has_windows_mix = windows_train_count > 0
     # Sequential mode preserves chronological step order instead of round-robin class balancing,
     # so apply sqrt-smoothed capped CE weights [1.0, 5.0] to prevent mouse_move from collapsing clicks.
+    # Compute class weights on unique pre-replay Windows episodes so rare-episode
+    # oversampling does not double-balance/compress minority weights.
+    unique_win_train = _unique_windows_samples(train_dataset.samples)
     action_class_weights = (
         compute_windows_class_weights(
-            [s for s in train_dataset.samples if bool(s.get("is_windows", False))],
+            unique_win_train,
             device,
             mode=class_weight_mode,
             min_weight=1.0,
@@ -4124,6 +4350,18 @@ def run_ddp_training(
         save_path.mkdir(parents=True, exist_ok=True)
     best_guard_score = -1.0
     best_guard_epoch = 0
+
+    # Precompute frozen base pointer distributions on replay rows once (zero extra GPU pass per epoch).
+    anchor_pointer_probs: Dict[str, torch.Tensor] = {}
+    if float(weight_pointer_kl) > 0.0 and model_backend == "gui_actor_3b":
+        raw_for_anchor = model.module if hasattr(model, "module") else model
+        anchor_pointer_probs = precompute_anchor_pointer_probs(raw_for_anchor, train_dataset, device)
+        if rank == 0:
+            logger.info(
+                "[POINTER-ANCHOR-KL] Cached %d base pointer distributions (weight=%.3f).",
+                len(anchor_pointer_probs),
+                float(weight_pointer_kl),
+            )
 
     # 4. Training Loop
     model.train()
@@ -4178,6 +4416,7 @@ def run_ddp_training(
 
         optimizer.zero_grad()
         stp_prev_ep_id: Optional[str] = None
+        stp_prev_step_index: Optional[int] = None
         stp_prev_ctx: Optional[torch.Tensor] = None
         stp_prev_act: Optional[int] = None
         acc_loss = 0.0
@@ -4217,6 +4456,8 @@ def run_ddp_training(
             target_hid = batch["target_hid"].to(device) if "target_hid" in batch else None
             target_modifiers = batch["target_modifiers"].to(device) if "target_modifiers" in batch else None
             ep_ids = batch.get("episode_id")
+            step_indices_b = batch.get("step_index")
+            pixel_diffs_b = batch.get("pixel_diff_ratio")
 
             b_len = target_actions.shape[0]
             n_chunks = max(1, math.ceil(b_len / effective_micro_bs))
@@ -4256,7 +4497,10 @@ def run_ddp_training(
                 with sync_ctx:
                     sub_mem_state = None
                     if use_rolling_kv:
-                        if ep_ids is not None and s < len(ep_ids):
+                        is_win_micro = sub_act_mask is None or bool((sub_act_mask.reshape(-1) > 0.0).all().item())
+                        if not is_win_micro:
+                            sub_mem_state = None
+                        elif ep_ids is not None and s < len(ep_ids):
                             sub_eps = {str(ep_ids[idx]) for idx in range(s, e)}
                             if len(sub_eps) == 1:
                                 ep_key = next(iter(sub_eps))
@@ -4325,31 +4569,64 @@ def run_ddp_training(
                     micro_ok_local = (not step_overflow) and loss_finite
                     extra_unscaled_loss: Optional[torch.Tensor] = None
                     if stp_aux_model is not None:
-                        cur_ctx_t = outputs.get("context") if isinstance(outputs, dict) else None
+                        # Use leak-free pre-action-context visual/pointer state (NOT outputs["context"],
+                        # which embeds prev_action_embed(a_{t-1}) directly into step t).
+                        cur_stp_t = None
+                        if isinstance(outputs, dict):
+                            cur_stp_t = outputs.get("raw_pointer_hidden")
+                            if cur_stp_t is None:
+                                cur_stp_t = outputs.get("attended_vis")
+                            if cur_stp_t is None:
+                                cur_stp_t = outputs.get("context")
                         ep_key_stp = (
                             str(ep_ids[s]) if (ep_ids is not None and s < len(ep_ids) and (e - s) == 1) else None
                         )
+                        cur_step_idx = (
+                            int(step_indices_b[s].item())
+                            if (step_indices_b is not None and torch.is_tensor(step_indices_b) and s < step_indices_b.numel())
+                            else (
+                                int(step_indices_b[s])
+                                if (step_indices_b is not None and s < len(step_indices_b))
+                                else None
+                            )
+                        )
+                        cur_pix_diff = (
+                            float(pixel_diffs_b[s].item())
+                            if (pixel_diffs_b is not None and torch.is_tensor(pixel_diffs_b) and s < pixel_diffs_b.numel())
+                            else 0.0
+                        )
                         is_win_row = (sub_act_mask is None) or bool((sub_act_mask.reshape(-1) > 0.0).all().item())
+                        is_consecutive = (
+                            stp_prev_ep_id == ep_key_stp
+                            and (
+                                (stp_prev_step_index is None or cur_step_idx is None)
+                                or (cur_step_idx == stp_prev_step_index + 1)
+                            )
+                        )
                         if (
                             micro_ok_local
                             and is_win_row
                             and ep_key_stp is not None
-                            and cur_ctx_t is not None
-                            and cur_ctx_t.shape[0] == 1
+                            and cur_stp_t is not None
+                            and cur_stp_t.shape[0] == 1
                         ):
-                            cur_ctx_f = cur_ctx_t.float()
+                            cur_stp_f = cur_stp_t.float()
+                            if cur_stp_f.shape[-1] != stp_aux_model.state_dim:
+                                if cur_stp_f.shape[-1] > stp_aux_model.state_dim:
+                                    cur_stp_f = cur_stp_f[..., : stp_aux_model.state_dim]
+                                else:
+                                    cur_stp_f = F.pad(cur_stp_f, (0, stp_aux_model.state_dim - cur_stp_f.shape[-1]))
                             if (
-                                stp_prev_ep_id == ep_key_stp
+                                is_consecutive
                                 and stp_prev_ctx is not None
                                 and stp_prev_act is not None
                                 and 0 <= stp_prev_act < 10
                             ):
-                                diff_norm = float((cur_ctx_f.detach() - stp_prev_ctx).abs().mean().item())
-                                chg_t = torch.tensor([1.0 if diff_norm > 0.01 else 0.0], device=device)
+                                chg_t = torch.tensor([1.0 if cur_pix_diff > 0.01 else 0.0], device=device)
                                 act_prev_t = torch.tensor([stp_prev_act], device=device, dtype=torch.long)
                                 stp_out = stp_aux_model.compute_loss(
                                     stp_prev_ctx,
-                                    cur_ctx_f,
+                                    cur_stp_f,
                                     act_prev_t,
                                     chg_t,
                                     w_policy=0.0,
@@ -4361,12 +4638,14 @@ def run_ddp_training(
                             else:
                                 stp_term = 0.0 * sum(p.sum() for p in stp_aux_params)
                             stp_prev_ep_id = ep_key_stp
-                            stp_prev_ctx = cur_ctx_f.detach()
+                            stp_prev_step_index = cur_step_idx
+                            stp_prev_ctx = cur_stp_f.detach()
                             stp_prev_act = int(sub_actions[0].item())
                         else:
                             stp_term = 0.0 * sum(p.sum() for p in stp_aux_params)
                             if ep_key_stp != stp_prev_ep_id:
                                 stp_prev_ep_id = None
+                                stp_prev_step_index = None
                                 stp_prev_ctx = None
                                 stp_prev_act = None
                         extra_unscaled_loss = stp_term if extra_unscaled_loss is None else (extra_unscaled_loss + stp_term)
@@ -4382,6 +4661,17 @@ def run_ddp_training(
                         )
                         vr_term = float(weight_verifiable_reward) * vr_out["loss"]
                         extra_unscaled_loss = vr_term if extra_unscaled_loss is None else (extra_unscaled_loss + vr_term)
+                    if anchor_pointer_probs and micro_ok_local and (e - s) == 1:
+                        is_replay_row = sub_act_mask is not None and float(sub_act_mask.reshape(-1)[0].item()) == 0.0
+                        if is_replay_row and ep_ids is not None and sub_queries is not None and s < len(ep_ids):
+                            ak = f"{ep_ids[s]}::{sub_queries[0]}"
+                            tgt_probs = anchor_pointer_probs.get(ak)
+                            attn_cur = outputs.get("attn_logits")
+                            if tgt_probs is not None and torch.is_tensor(attn_cur):
+                                kl_term = float(weight_pointer_kl) * compute_pointer_anchor_kl_loss(
+                                    attn_cur[0], tgt_probs, outputs.get("patch_coords")
+                                )
+                                extra_unscaled_loss = kl_term if extra_unscaled_loss is None else (extra_unscaled_loss + kl_term)
                     loss_total_for_log = loss + extra_unscaled_loss if extra_unscaled_loss is not None else loss
                     local_offset_frac = loss_dict.get("subpixel_local_supervision_frac")
                     if (
@@ -4400,16 +4690,24 @@ def run_ddp_training(
                             micro_ok_local = False
                     if micro_ok_local:
                         if normalize_masked_loss:
+                            sub_b_len = float(max(1, e - s))
+                            w_act_term = loss_dict.get("weighted_action", 0.0)
                             sp_part = (
                                 loss_dict.get("weighted_patch_ce", 0.0)
                                 + loss_dict.get("weighted_coord", 0.0)
                                 + loss_dict.get("weighted_subpixel_offset", 0.0)
                                 + (float(criterion.weight_pruner) * loss_dict.get("loss_pruner", 0.0))
                             )
-                            act_part = loss - sp_part
+                            # Keep payload losses (scroll/drag/hid/modifier) outside action_mask_norm_factor
+                            # and weight masked means by (active_rows / microbatch_rows) so objectives are
+                            # invariant to microbatch partitioning (fixes P1-04).
+                            payload_part = loss - w_act_term - sp_part
+                            act_active_frac = float(loss_dict.get("action_active_count", sub_b_len)) / sub_b_len
+                            sp_active_frac = float(loss_dict.get("spatial_active_count", sub_b_len)) / sub_b_len
                             backward_loss = (
-                                act_part * action_mask_norm_factor
-                                + sp_part * spatial_mask_norm_factor
+                                w_act_term * act_active_frac * action_mask_norm_factor
+                                + sp_part * sp_active_frac * spatial_mask_norm_factor
+                                + payload_part
                                 + (extra_unscaled_loss if extra_unscaled_loss is not None else 0.0)
                             ) * loss_scale
                         else:
@@ -4600,19 +4898,26 @@ def run_ddp_training(
             local_batches = 0
 
             val_ep_memories: Dict[str, RollingMemoryState] = {}
+            run_val_here = (not is_distributed) or (not sequential_mode) or (rank == 0)
             with torch.no_grad():
-                for v_batch in val_dataloader:
+                for v_batch in (val_dataloader if run_val_here else ()):
                     v_imgs = v_batch["image"].to(device) if is_dry_backbone else v_batch["image"]
                     v_coords = v_batch["target_coord"].to(device)
                     v_actions = v_batch["target_action"].to(device)
                     v_bboxes = v_batch["target_bbox"].to(device)
                     v_act_mask = v_batch["action_loss_mask"].to(device) if "action_loss_mask" in v_batch else None
                     v_sp_mask = v_batch["spatial_loss_mask"].to(device) if "spatial_loss_mask" in v_batch else None
+                    v_scroll = v_batch["target_scroll"].to(device) if "target_scroll" in v_batch else None
+                    v_drag = v_batch["target_drag"].to(device) if "target_drag" in v_batch else None
+                    v_hid = v_batch["target_hid"].to(device) if "target_hid" in v_batch else None
+                    v_mod = v_batch["target_modifiers"].to(device) if "target_modifiers" in v_batch else None
 
                     v_ep_ids = v_batch.get("episode_id")
+                    v_is_win = v_act_mask is None or bool((v_act_mask.reshape(-1) > 0.0).all().item())
                     if (
                         model_backend == "gui_actor_3b"
                         and use_rolling_kv
+                        and v_is_win
                         and v_ep_ids is not None
                         and len(set(str(x) for x in v_ep_ids)) == 1
                     ):
@@ -4632,10 +4937,19 @@ def run_ddp_training(
                         model_out=v_out,
                         target_actions=v_actions,
                         target_coords=v_coords,
+                        target_scroll=v_scroll,
+                        target_drag=v_drag,
+                        raw_policy=unwrapped,
+                        cursor_pre_xy=(v_batch["cursor_pre_xy"].to(device) if "cursor_pre_xy" in v_batch else None),
                         target_bboxes=v_bboxes,
                         action_class_weights=action_class_weights,
                         action_loss_mask=v_act_mask,
                         spatial_loss_mask=v_sp_mask,
+                        scroll_mask=(v_actions == 5),
+                        drag_mask=(v_actions == 4),
+                        target_hid=v_hid,
+                        target_modifiers=v_mod,
+                        key_mask=(v_actions == 6),
                     )
                     local_loss_acc += v_loss_dict["loss"].item()
                     local_batches += 1
@@ -4932,18 +5246,19 @@ def run_ddp_training(
                     "synthetic_sample_count": int(full_dataset.source_counts.get("synthetic", 0)),
                     "metadata_marker_filtered_count": int(full_dataset.leakage_filtered_count),
                     "unknown_action_label_count": int(full_dataset.unknown_action_label_count),
-                    "heldout_image_fingerprint_check": overlap_report,
+                    "internal_split_image_fingerprint_check": overlap_report,
+                    "heldout_image_fingerprint_check": showdown_overlap_report,
                 },
             }
             ckpt_file = save_path / f"gui_actor_step6_2_epoch_{global_epoch}.pt"
-            torch.save(ckpt_payload, ckpt_file)
+            atomic_torch_save(ckpt_payload, ckpt_file)
             print(f"Saved trainable adapter checkpoint to: {ckpt_file} ({len(adapter_state)} tensors)", flush=True)
 
             if guard_score >= best_guard_score:
                 best_guard_score = guard_score
                 best_guard_epoch = global_epoch
                 best_ckpt = save_path / "gui_actor_step6_2_best.pt"
-                torch.save(ckpt_payload, best_ckpt)
+                atomic_torch_save(ckpt_payload, best_ckpt)
                 print(
                     f"[BEST-CKPT] Updated {best_ckpt} from Epoch {best_guard_epoch} (guard_score={best_guard_score:.2f}%)",
                     flush=True,
@@ -5043,7 +5358,11 @@ def main():
     parser.add_argument("--windows-context-dropout", type=float, default=0.0,
                         help="Probability of using sentinel action and center cursor on supervised Windows steps.")
     parser.add_argument("--windows-class-max-weight", type=float, default=12.0, help="Max CE class weight cap for rare Windows actions like stop (default: 12.0)")
-    parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes to eliminate action-label leakage")
+    parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes (now default)")
+    parser.add_argument("--include-action-suffix", action="store_true", help="Debug only: append [type: ...]/[hotkey: ...] prompt suffixes (leaks action labels)")
+    parser.add_argument("--windows-bbox-half-width", type=float, default=0.015, help="Half-width of synthetic Windows click target bbox (default: 0.015)")
+    parser.add_argument("--weight-pointer-kl", type=float, default=0.0, help="Anchor KL distillation weight preserving base pointer logits on HF replay rows (default: 0.0)")
+    parser.add_argument("--hf-preserve-native-res", action="store_true", help="Store HF replay screenshots as lossless PNG bytes without BILINEAR pre-resize")
     parser.add_argument("--class-weight-mode", type=str, default="sqrt", choices=["sqrt", "inverse", "effective"], help="Windows action class-weighting scheme (default: sqrt)")
     parser.add_argument("--weight-action", type=float, default=None, help="Override action CE loss weight (default: 2.5 mixed, 0.5 grounding-only)")
     parser.add_argument("--mouse-move-cap", type=int, default=None, help="Optional cap on mouse_move rows sampled per Windows episode (default: 3 sequential, 12 non-sequential)")
@@ -5164,7 +5483,10 @@ def main():
         subgoal_dropout=args.subgoal_dropout,
         windows_context_dropout=args.windows_context_dropout,
         windows_class_max_weight=args.windows_class_max_weight,
-        include_action_suffix=not args.no_action_suffix,
+        include_action_suffix=(bool(args.include_action_suffix) and not bool(args.no_action_suffix)),
+        windows_bbox_half_width=float(args.windows_bbox_half_width),
+        weight_pointer_kl=float(args.weight_pointer_kl),
+        hf_preserve_native_res=bool(args.hf_preserve_native_res),
         class_weight_mode=args.class_weight_mode,
         weight_action=args.weight_action,
         mouse_move_cap=args.mouse_move_cap,

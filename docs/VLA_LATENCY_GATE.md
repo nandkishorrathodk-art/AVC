@@ -23,6 +23,28 @@ agent gate.
 
 ## Current measured evidence
 
+The packaged continuous client can save a local JSON record with
+`--stream-report <output.json>`. It records run duration, capture source,
+requested rates, stale and skipped counts, decoded-result frame age, and
+capture-to-motor-completion timing where available. The frame-age percentile
+is sampled before local authorization. Record independently verified task
+completion alongside the JSON. A reported STOP marks a model proposal.
+
+An authenticated localhost replay completed 12 virtual clicks and a terminal
+STOP in each of four trials. At 1280×800, with 30 requested captures/s,
+8 requested sends/s, 150 ms simulated inference and 40 ms simulated motor time,
+task duration was 4.25 s with independent frame processing and 2.86–2.88 s
+with action synchronization. Inference calls started fell from 25–26 to 13
+per task. Capture-to-virtual-click P95 ranged from 339–354 ms and 227–240 ms
+respectively. This synthetic benchmark uses neither a checkpoint nor Windows
+actuation. See `runs/stream_actions.json` for all four trials.
+
+On the Windows client, the MSS worker captured 1920×1200 in 68.5 ms P50
+and 93.7 ms P95 with NumPy channel conversion, compared with 54.5 ms P50
+and 77.2 ms P95 with OpenCV's BGRA-to-RGB conversion (21 alternating samples
+per arm after warmup). Both conversions produced identical pixels for the
+same inputs. This is capture-only timing. See `runs/stream_capture_windows.json`.
+
 The OpenVINO forward path now has opt-in per-stage instrumentation. Enable it
 with `FastVLAInferenceEngine.from_checkpoint(...,
 collect_stage_timings=True)`; the action result contains `stage_timings_ms` for
@@ -205,7 +227,7 @@ establish a speed/accuracy pass. Report:
 
 Following the Option A private-GPU serving pivot (hosting the 3B policy via
 `avcs/runtime/vla_server.py` rather than consumer-laptop OpenVINO inference),
-`benchmarks/benchmark_cloud_gpu_option_a.py` evaluates untouched
+`benchmarks/bench_cloud_gpu_option_a.py` evaluates untouched
 `microsoft/GUI-Actor-3B-Qwen2.5-VL` (`--preset l4-gate-a1`: `bf16`, pixel
 budgets `501,760`, `752,640`, and `1,003,520`, strict accuracy floor `65.0%`,
 warm steady-state target `<350 ms` P95):
@@ -230,3 +252,13 @@ warm steady-state target `<350 ms` P95):
   - `1,003,520 px` (`~1,280` tokens): cold start `393.90 ms`, warm **`P50 337.20 ms` / `P95 337.55 ms`** (mean `337.15 ms`), WebSocket `/ws/act` **`P50 341.62 ms` / `P95 342.15 ms`** (`18.36 KB` payload), peak VRAM `7,683.81 MB`, **`63.55%` strict** (`95% CI [59.48%, 67.45%]`, `71.63% @15px`). Passes `<350 ms` P95 (`under_p95_budget: true` across all 3 budgets and even over WebSocket `/ws/act`!), and sits `1.45` percentage points shy of the predeclared `65.0%` strict accuracy bar (`passes_option_a_gate: false`).
   - **Gate A1 takeaway:** On an RTX 4090-class GPU, `<350 ms P95` serving at full `1,003,520 px` (`1,280` tokens) and over authenticated WebSocket (`342.15 ms` P95) is **physically achieved in eager `BF16` SDPA** without `flash-attn`, `torch.compile`, or FP8 quantization (`18.36 KB` JPEG frame transport). Because untouched zero-shot `GUI-Actor-3B` scored `63.55%` (`1.45%` under `65.0%`) on `showdown-clicks-dev` (a macOS dev split), formal `any_full_option_a_pass` remained `false`.
   - *(Note on earlier `50`-sample stdout diagnostic: the small `50`-sample slice had shown `68%`/`74%`/`80%` due to small-sample variance, and its `compile=True` second pass hit PyTorch `2.2.1` + `transformers==4.51.3` `torch.compiler.is_compiling()` Dynamo error—fixed in `ce03de5` via automatic eager fallback + `--no-compile` + per-row JSON flush.)*
+
+## Kaggle T4 A/B Sweep: `max_pixels` Smart-Resize, FP16 Guards & Static Prefix KV Cache (2026-12-24)
+
+Verified on untouched `microsoft/GUI-Actor-3B-Qwen2.5-VL` (`Tesla T4`, `FP16`, `SDPA`, `1920×1200` varying probe frames, `2` warmup + `10` measured iters, `runs/kaggle_nkr1_t4_ab_bench/out_v2/t4_ab_resolution_guards_prefix.json`):
+
+- **v1 before `transformers v5` fixes:** both `752,640` and `501,760 px` ignored `max_pixels` (`vis=2,967`, `prefill=3,086`, **`4,584.70–5,063.70 ms` P50**, `9,014 MiB` VRAM), and static prefix KV cache hit **`0/12`** (`+74–496 ms` slower).
+- **v2 after `_smart_resize_for_qwen25vl` + v5 `DynamicCache` fixes (`hits=11/misses=1`):**
+  - `752,640 px` (`936` vis tok): guards ON / cache OFF **`1,031.18 ms`** P50 → guards ON / cache ON **`862.14 ms`** (`-16.4%`, `max Δ=0.04 px`) → guards OFF / cache OFF **`979.75 ms`** (`-5.0%`, `ovf=0`) → guards OFF / cache ON **`813.75 ms`** P50 / **`816.89 ms`** P90 (`7,609.1 MiB`, `ovf=0`, `max Δ=0.04 px`, `action_match=100%`, **`5.63×`** vs v1).
+  - `501,760 px` (`640` vis tok): guards ON / cache OFF **`708.52 ms`** P50 → guards OFF / cache ON **`598.47 ms`** P50 / **`601.26 ms`** P90 (`7,549.9 MiB`, `ovf=0`, `hits=11/misses=1`, **`8.46×`** vs v1; note `coord Δ mean=16.03 px, max=34.82 px`, `action_match=80%` vs `752,640 px`).
+- **Scope note:** Model-call only on untouched base weights; still above `<350 ms P95` on T4, and `guards=0` / `pfx_kv=1` remain opt-in pending fine-tuned checkpoint verification. L4/RTX 4090 should be re-measured with `AVCS_STATIC_PREFIX_CACHE=1`.

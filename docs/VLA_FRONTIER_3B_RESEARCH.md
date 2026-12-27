@@ -210,7 +210,7 @@ Active backbone: **`GUI-Actor-3B-Qwen2.5-VL`** (dense `3.754B`, `36` layers, `hi
     - **`max_pixels` ignored (`vis=2967`, `prefill_len=3086` for both `752,640` and `501,760`):** `1920×1200` ran raw (`69×43 = 2,967` tokens, `4,585–5,064 ms` P50, `9,014 MiB` VRAM). Added deterministic `_smart_resize_for_qwen25vl()` (`factor=28`) in `prepare_qwen25vl_inputs()` (`752,640 → ≤960` tokens, `501,760 → 640` tokens).
     - **Static prefix KV cache hit `0/12` (100% miss, `+74–496 ms` overhead):** `transformers >= 5.x` `DynamicCache` removed `to_legacy_cache()`. Updated `_extract_legacy_kv()` and `_build_runtime_kv_cache()` to support `.layers` (`.keys`/`.values`), `.key_cache`/`.value_cache`, and `cache` attribute fallback.
     - **FP16 overflow guards:** `guards=0` achieved **`overflow_count=0`** and **`coord_delta_max_px=0.0`** across all 10 varying `1920×1200` frames even at `2,967` tokens (hook overhead masked at `2,967` tokens; re-testing at `640/936` tokens in v2).
-    - Regression tests: `tests/test_gui_actor_v5_fixes.py` + `tests/test_gui_actor_singlepass.py` (`39/39` passed).
+    - Regression tests: `tests/test_gui_actor_replay_fixes.py` + `tests/test_gui_actor_singlepass.py` (`39/39` passed).
     - **Verified T4 A/B v2 (`avcs-t4-ab-resolution-guards-prefix-bench` v2, `COMPLETE`, `Tesla T4 FP16 SDPA`, `1920×1200` varying frames, `10` iters / `2` warmup):**
       - `752,640 px` (`936` vis tok, `prefill=1,055`):
         - `guards=1, pfx_kv=0`: **`1,031.18 ms`** P50 (`1,045.61` P90, `7,658.4 MiB`, `ovf=0`, baseline)

@@ -104,7 +104,7 @@ def audit_recorded_coverage(
                         "steps": len(ep),
                         "dpi_scale": float(ep[0].dpi_scale),
                         "qa_valid": False,
-                        "qa_errors": list(qa.get("errors", [])) + (
+                        "qa_errors": list(qa.get("issues", [])) + (
                             [] if qa.get("sync_within_5ms", False) else [
                                 f"P95 sync {qa.get('p95_sync_error_ms', float('inf')):.3f}ms must be <5ms"
                             ]
@@ -225,8 +225,10 @@ def _extract_training_samples(
             1.0 if "alt" in txt_l else 0.0,
             1.0 if ("cmd" in txt_l or "win" in txt_l or "meta" in txt_l) else 0.0,
         ]
+        from avcs.protocol.motor_context import vk_to_model_hid
+
         raw_hids = getattr(s, "hotkey_ids", ())
-        hid_tgt = int(raw_hids[0]) if (int(s.action_kind) == 6 and raw_hids and 0 <= int(raw_hids[0]) < 128) else -1
+        hid_tgt = vk_to_model_hid(int(raw_hids[0])) if (int(s.action_kind) == 6 and raw_hids) else -1
 
         return {
             "episode_id": s.episode_id,
@@ -477,12 +479,18 @@ def run_phase3_overfit_check(
     export_overlays_count: int = 15,
     seed: Optional[int] = None,
     save_model_path: Optional[str] = None,
-    include_action_suffix: bool = True,
+    include_action_suffix: bool = False,
     all_samples: bool = False,
-    eval_prior_context: str = "recorded",
+    eval_prior_context: Optional[str] = None,
     max_pixels: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Runs Phase 3 Gate 3 mini-batch trajectory overfit on Golden LeRobot v3 episodes."""
+    if eval_prior_context is None:
+        eval_prior_context = (
+            "motor"
+            if (all_samples and checkpoint_path and model_backend == "gui_actor_3b")
+            else "recorded"
+        )
     if eval_prior_context not in ("recorded", "motor", "missing"):
         raise ValueError("eval_prior_context must be 'recorded', 'motor' or 'missing'")
     if max_pixels is not None and max_pixels <= 0:
@@ -513,6 +521,9 @@ def run_phase3_overfit_check(
     device = torch.device("cuda" if (torch.cuda.is_available() and not use_dry) else "cpu")
 
     ckpt_rolling_kv = False
+    ckpt_action_ctx_fusion = False
+    ckpt_memory_recency_decay = 1.0
+    ckpt_temporal_residual_decay = 1.0
     ckpt_flow_drag = False
     ckpt_scroll = False
     ckpt_key_payload = False
@@ -615,6 +626,31 @@ def run_phase3_overfit_check(
     effective_max_pixels = max_pixels if max_pixels is not None else (checkpoint_pixels or 1_003_520)
 
     if model_backend == "gui_actor_3b":
+        inferred_qdim: Optional[int] = None
+        inferred_bdim: Optional[int] = None
+        if checkpoint_path:
+            try:
+                _hdr = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+                _sd = _hdr.get("model_state_dict") if isinstance(_hdr, dict) else None
+                if isinstance(_sd, dict):
+                    _qp = _sd.get("query_proj.0.weight")
+                    if _qp is None:
+                        _qp = _sd.get("query_proj.weight")
+                    _pp = _sd.get("patch_proj.0.weight")
+                    if _pp is None:
+                        _pp = _sd.get("patch_proj.weight")
+                    if hasattr(_qp, "ndim") and _qp.ndim == 2:
+                        inferred_qdim = int(_qp.shape[0])
+                        inferred_bdim = int(_qp.shape[1])
+                    if hasattr(_pp, "ndim") and _pp.ndim == 2:
+                        inferred_bdim = int(_pp.shape[1])
+            except Exception:
+                pass
+        extra_dim_kwargs: Dict[str, Any] = {}
+        if use_dry and inferred_qdim is not None:
+            extra_dim_kwargs["query_dim"] = inferred_qdim
+        if use_dry and inferred_bdim is not None:
+            extra_dim_kwargs["backbone_hidden_dim"] = inferred_bdim
         model = MSGUIActorSinglePassVLA(
             dry_run=use_dry,
             max_pixels=effective_max_pixels,
@@ -626,6 +662,8 @@ def run_phase3_overfit_check(
             enable_action_context_fusion=ckpt_action_ctx_fusion,
             memory_recency_decay=ckpt_memory_recency_decay,
             temporal_residual_decay=ckpt_temporal_residual_decay,
+            detach_action_from_backbone=bool(checkpoint_metadata.get("detach_action_from_backbone", True)),
+            **extra_dim_kwargs,
         )
         if checkpoint_path and not use_dry:
             load_checkpoint_into_model(model, checkpoint_path)
@@ -668,7 +706,10 @@ def run_phase3_overfit_check(
         raise ValueError(f"Requested checkpoint was not loaded by backend={model_backend!r} dry_run={use_dry}.")
 
     model.to(device)
-    model.train()
+    if int(steps) > 0:
+        model.train()
+    else:
+        model.eval()
 
     # Compute inverse-frequency class weights so rare actions (double_click,
     # right_click, drag_start, stop, scroll) are weighted equally with mouse_move.
@@ -697,11 +738,15 @@ def run_phase3_overfit_check(
         enable_flow_drag=eff_enable_drag,
         enable_key_payload=eff_enable_key,
     )
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    for p in trainable:
-        if p.dtype != torch.float32:
-            p.data = p.data.float()
-    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.0)
+    if int(steps) > 0:
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        for p in trainable:
+            if p.dtype != torch.float32:
+                p.data = p.data.float()
+        optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.0)
+    else:
+        trainable = []
+        optimizer = None
     subpixel_gate_positive = 0.0
     subpixel_gate_candidates = 0
     subpixel_local_supervision = 0.0
@@ -991,6 +1036,39 @@ def run_phase3_overfit_check(
     macro_recall = (
         sum(v["recall_pct"] for v in per_primitive_recall.values()) / max(1, len(per_primitive_recall))
     )
+    macro_recall_10 = sum(
+        per_primitive_recall.get(name, {}).get("recall_pct", 0.0) for name in ACTION_VOCAB_10
+    ) / float(len(ACTION_VOCAB_10))
+    sub_px_errs = sorted(d["subpixel_error_px"] for d in spatial_sample_diagnostics)
+    sharp_px_errs = sorted(d["sharp_error_px"] for d in spatial_sample_diagnostics)
+    click_drag_errs = sorted(
+        d["subpixel_error_px"] for d in spatial_sample_diagnostics if d["action"] != "mouse_move"
+    )
+    move_errs = sorted(
+        d["subpixel_error_px"] for d in spatial_sample_diagnostics if d["action"] == "mouse_move"
+    )
+
+    def _pct(vals: List[float], q: float) -> Optional[float]:
+        if not vals:
+            return None
+        idx = min(len(vals) - 1, max(0, math.ceil(len(vals) * q) - 1))
+        return round(float(vals[idx]), 3)
+
+    spatial_error_summary = {
+        "subpixel_p50_px": _pct(sub_px_errs, 0.50),
+        "subpixel_p90_px": _pct(sub_px_errs, 0.90),
+        "subpixel_p95_px": _pct(sub_px_errs, 0.95),
+        "sharp_p50_px": _pct(sharp_px_errs, 0.50),
+        "sharp_p90_px": _pct(sharp_px_errs, 0.90),
+        "sharp_p95_px": _pct(sharp_px_errs, 0.95),
+        "subpixel_hit_10px_pct": round(100.0 * sum(1 for e in sub_px_errs if e <= 10.0) / len(sub_px_errs), 2) if sub_px_errs else None,
+        "subpixel_hit_15px_pct": round(100.0 * sum(1 for e in sub_px_errs if e <= 15.0) / len(sub_px_errs), 2) if sub_px_errs else None,
+        "subpixel_hit_25px_pct": round(100.0 * sum(1 for e in sub_px_errs if e <= 25.0) / len(sub_px_errs), 2) if sub_px_errs else None,
+        "click_drag_p50_px": _pct(click_drag_errs, 0.50),
+        "click_drag_samples": len(click_drag_errs),
+        "mouse_move_p50_px": _pct(move_errs, 0.50),
+        "mouse_move_samples": len(move_errs),
+    }
 
     elapsed_s = time.perf_counter() - t0
     overall_sharp_acc = (sharp_hits / n_samples) * 100.0
@@ -1039,6 +1117,7 @@ def run_phase3_overfit_check(
     held_out_validation_passed = bool(
         checkpoint_loaded
         and not training_performed
+        and not include_action_suffix
         and bool(report_training_episode_ids)
         and not episode_overlap
         and declared_split_disjoint
@@ -1167,6 +1246,7 @@ def run_phase3_overfit_check(
     hid_hits = 0
     mod_hits = 0
     key_eval_samples = 0
+    mod_eval_samples = 0
     for i, s_item in enumerate(samples):
         tgt_cls = int(s_item["action_idx"])
         if tgt_cls == 5:
@@ -1178,11 +1258,13 @@ def run_phase3_overfit_check(
             assert pred_d is not None
             drag_wp_l1_vals.append(float(torch.abs(pred_d - tgt_d).mean().item()))
             drag_ep_l1_vals.append(float(torch.abs(pred_d[-1] - tgt_d[-1]).mean().item()))
-        elif tgt_cls == 6 and int(s_item.get("hid_target", -1)) >= 0:
-            key_eval_samples += 1
-            if all_hid_preds[i] is not None and int(all_hid_preds[i].item()) == int(s_item["hid_target"]):
-                hid_hits += 1
+        elif tgt_cls == 6:
+            if int(s_item.get("hid_target", -1)) >= 0:
+                key_eval_samples += 1
+                if all_hid_preds[i] is not None and int(all_hid_preds[i].item()) == int(s_item["hid_target"]):
+                    hid_hits += 1
             if all_mod_preds[i] is not None:
+                mod_eval_samples += 1
                 tgt_m = torch.tensor(s_item.get("modifier_target", [0.0, 0.0, 0.0, 0.0]), dtype=torch.float32)
                 if torch.equal(all_mod_preds[i], tgt_m):
                     mod_hits += 1
@@ -1194,8 +1276,9 @@ def run_phase3_overfit_check(
         "drag_waypoint_l1": round(sum(drag_wp_l1_vals) / max(1, len(drag_wp_l1_vals)), 4) if drag_wp_l1_vals else None,
         "drag_endpoint_l1": round(sum(drag_ep_l1_vals) / max(1, len(drag_ep_l1_vals)), 4) if drag_ep_l1_vals else None,
         "key_eval_samples": key_eval_samples,
+        "modifier_eval_samples": mod_eval_samples,
         "hid_acc_pct": round((hid_hits / max(1, key_eval_samples)) * 100.0, 2) if key_eval_samples else None,
-        "modifier_acc_pct": round((mod_hits / max(1, key_eval_samples)) * 100.0, 2) if key_eval_samples else None,
+        "modifier_acc_pct": round((mod_hits / max(1, mod_eval_samples)) * 100.0, 2) if mod_eval_samples else None,
     }
 
     interaction_actions = set(ACTION_VOCAB_10) - {"wait", "mouse_move"}
@@ -1249,6 +1332,7 @@ def run_phase3_overfit_check(
             reason for condition, reason in (
                 (not checkpoint_loaded, "checkpoint_not_loaded"),
                 (training_performed, "evaluation_dataset_also_used_for_training"),
+                (include_action_suffix, "action_suffix_label_leak_enabled"),
                 (not bool(report_training_episode_ids), "checkpoint_training_episode_ids_missing"),
                 (bool(episode_overlap), "training_evaluation_episode_overlap"),
                 (not declared_split_disjoint, "checkpoint_train_validation_split_not_verified_disjoint"),
@@ -1286,6 +1370,8 @@ def run_phase3_overfit_check(
             "accuracy_pct": round(100.0 * interaction_correct / interaction_count, 2) if interaction_count else None,
         },
         "macro_action_recall_pct": round(macro_recall, 2),
+        "macro_action_recall_10_pct": round(macro_recall_10, 2),
+        "spatial_error_summary": spatial_error_summary,
         "per_primitive_recall": per_primitive_recall,
         "confusion_matrix": {gt: dict(sorted(preds.items())) for gt, preds in sorted(confusion_counts.items())},
         "payload_metrics": payload_metrics,
@@ -1351,9 +1437,10 @@ def main() -> None:
     )
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--no-class-balanced", action="store_true", help="Disable stratified/class-weighted action loss")
-    parser.add_argument("--no-action-suffix", action="store_true", help="Strip [type: ...]/[hotkey: ...] prompt suffixes to avoid label leakage during eval")
-    parser.add_argument("--eval-prior-context", choices=["recorded", "motor", "missing"], default="recorded",
-                        help="Use previous label, last motor command across waits, or unknown action and centered cursor.")
+    parser.add_argument("--no-action-suffix", action="store_true", help="No-op compatibility flag (action suffixes are now disabled by default)")
+    parser.add_argument("--include-action-suffix", action="store_true", help="Debug only: append [type: ...]/[hotkey: ...] prompt suffixes (disqualifies held-out validation)")
+    parser.add_argument("--eval-prior-context", choices=["recorded", "motor", "missing"], default=None,
+                        help="Defaults to 'motor' for full-sequence gui_actor_3b checkpoint evals and 'recorded' otherwise.")
     parser.add_argument("--max-pixels", type=int, default=None,
                         help="GUI-Actor pixel budget. Defaults to the checkpoint's recorded training budget when available.")
     parser.add_argument("--min-dpi-scale", type=float, default=None)
@@ -1380,7 +1467,7 @@ def main() -> None:
         export_overlays_count=args.export_overlays_count,
         seed=args.seed,
         save_model_path=args.save_model,
-        include_action_suffix=not args.no_action_suffix,
+        include_action_suffix=bool(args.include_action_suffix),
         all_samples=args.all_samples,
         eval_prior_context=args.eval_prior_context,
         max_pixels=args.max_pixels,

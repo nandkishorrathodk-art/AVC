@@ -1,12 +1,21 @@
 # Phase 2 recorder and dataset quality
 
+## Current local export
+
+`runs/golden_corpus_verified/manifest.json` lists 109 Windows demonstrations
+and 6,710 steps. All 109 entries report P95 sync below 5 ms. The largest
+recorded episode P95 is 4.9649 ms. This is the local export's sync inventory.
+The 500-episode target, sustained recorder CPU budget and target-GPU loader
+throughput remain separate criteria. Option A Gate A2 refers to security and
+suite stabilization.
+
 ## Duplicate episode ID quarantine (2026-12-20)
 
 The recorder corpus audit now removes every copy of a duplicate `episode_id`
 from authoritative passing-episode, passing-step, shard-status, and primitive
 counts. Duplicate IDs make provenance ambiguous, so all copies are marked
-failed and cannot inflate the Golden export count. The current verified corpus
-remains `95 / 500`; this fix does not add episodes. `tests/test_phase2_native_recorder.py`
+failed and cannot inflate the Golden export count. The verified export at
+the time of this repair contained 95 episodes. `tests/test_phase2_native_recorder.py`
 passed **34 tests** after the change.
 
 ## Roadmap Gate 2: strict synchronization for Golden episodes
@@ -175,7 +184,7 @@ started.
   (`--export-passing-corpus`) extracted the 1 passing episode cleanly into
   `runs/golden_corpus_verified` with `0` failing episodes and `0` mixed shards.
 - **1080p LeRobot v3.0 DataLoader benchmark (`8ccf842`):**
-  `python -m benchmarks.benchmark_lerobot_v3_loader --workers 0 --batch-size 4 --epochs 2`
+  `python -m benchmarks.bench_lerobot_v3_loader --workers 0 --batch-size 4 --epochs 2`
   verified LeRobot Issues `#3513` and `#3080` patches on compressed `1920x1080`
   Parquet+MP4 shards and measured **`25.9` decoded frames/sec** on CPU
   (`benchmarks/results/phase2_lerobot_v3_loader.json`; below the `>120` target-GPU

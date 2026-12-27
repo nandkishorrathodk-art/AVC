@@ -31,7 +31,7 @@ fi
 python3 -m pip install -e /opt/GUI-Actor --no-deps
 
 echo "[5/5] Running Gate A1 sweep (eval_limit=${EVAL_LIMIT})..."
-python3 -m benchmarks.benchmark_cloud_gpu_option_a \
+python3 -m benchmarks.bench_cloud_gpu_option_a \
   --preset l4-gate-a1 \
   --eval-limit "${EVAL_LIMIT}" \
   --download-hf-model \

@@ -303,7 +303,7 @@ normalized error. The bridge reports `authorized_actions=1` for the click turn.
 confidence was `>= 0.5`. That head is miscalibrated off its training
 distribution and moves the point *away* from the target: frame `train_0001` raw
 error 0.050 -> refined error 0.256, at the head's reported confidence 0.706. The
-repo's own `benchmarks/test_foveal_refinement.py` independently agrees — coarse
+repo's own `benchmarks/bench_foveal_refinement.py` independently agrees — coarse
 median 1.89 px vs refined 3.90 px on 316 held-out samples, only 22.5% improved.
 
 The snap is now `foveal_snap=False` by default (was effectively always-on), with
@@ -623,7 +623,7 @@ not more broken than the ungated 9.38% implies; the gate is simply calibrated on
 a distribution that does not transfer.
 
 Reproduce both with
-`python3 -m benchmarks.benchmark_cross_generator_grounding --out benchmarks/results/cross_generator_grounding_goal_grounder_best.json`.
+`python3 -m benchmarks.bench_cross_generator_grounding --out benchmarks/results/cross_generator_grounding_goal_grounder_best.json`.
 That command prints both clean-room numbers (gated and ungated) plus the home
 split, and writes the full report including the checkpoint sha256.
 
@@ -665,7 +665,7 @@ the table above; `balanced` equalises expected draws per generator so a small
 corpus is not drowned by a large one. The sampler is the knob the arm-D failure
 turned on: any policy that starves one generator reproduces that failure. Score
 any resulting checkpoint on both splits with
-`python3 -m benchmarks.benchmark_cross_generator_grounding`; a combined model
+`python3 -m benchmarks.bench_cross_generator_grounding`; a combined model
 should show a small gap, and the gated/ungated pair bounds how much of a
 cross-generator number is the model versus the confidence gate.
 
@@ -1325,7 +1325,7 @@ Commands:
 python3 -m avc.lexicon.train --steps 3000 --per-label 24   # ~60 s on 4 CPU cores
 python3 -m avc.lexicon.demo --synthetic "save cancel username" --find save
 python3 -m avc.lexicon.example_task                        # a multi-step task, gated
-python3 -m benchmarks.benchmark_avc_lexicon                # the honest numbers
+python3 -m benchmarks.bench_avc_lexicon                # the honest numbers
 python3 -m pytest legacy_tests/test_avc_lexicon.py -q
 ```
 
@@ -1356,7 +1356,7 @@ Measured (shipped `runs/weights/avc_lexicon.pt`, 61-label closed vocabulary,
   (correct p10 0.38 vs wrong p90 0.46), so `separable=False`; on an unseen font
   the medians themselves collide (correct 0.44 vs wrong 0.35). This is the same
   structure the goal grounder's presence gate shows across generators, now
-  measured on text. `benchmarks/benchmark_avc_lexicon.py` reports
+  measured on text. `benchmarks/bench_avc_lexicon.py` reports
   `gate_train_fonts` / `gate_held_out_fonts` for this reason — a top-1 alone
   hides it. The operating floor is therefore chosen on *accuracy*, not on a
   clean margin, and `accepted` is reported next to `top1` so the cost is visible.

@@ -37,6 +37,8 @@ def test_checkpoint_model_kwargs_recreates_stage2_topology() -> None:
         "enable_flow_drag": True,
         "enable_action_context_fusion": False,
         "memory_recency_decay": 1.0,
+        "temporal_residual_decay": 1.0,
+        "detach_action_from_backbone": True,
         "enable_token_pruning": False,
         "train_token_pruner": False,
     }

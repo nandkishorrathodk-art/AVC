@@ -36,13 +36,19 @@ ASR/TTS voice bots and standalone planners:
   It takes one desktop frame plus text instruction (`0` native audio and `0` CoT
   thinking tokens) to validate Windows 11 actuation, `<5 ms` synchronization, and
   private-GPU serving first.
-- **Target Frontier Vision milestone (Gate A4+):** Replace only the base VLM
-  backbone with a unified **Audio + Video + Thinking + Action** Omni backbone so
+- **Target Frontier Vision milestone (Gate A4+):** Evaluate a unified
+  **Audio + Video + Thinking + Action** Omni backbone so
   live desktop frames, native audio, fast reasoning, and 10-primitive actions run
-  inside one continuous loop targeting **`<350 ms` E2E** (`Client ~25 ms +
-  Network ~30 ms + Model <=210–250 ms`) inside customer/private infrastructure.
-- **Data & control continuity:** All `<5 ms`-synced `LeRobot v3` Windows 11
-  recordings (`runs/golden_corpus_verified`), `ParallelActionHeads`,
-  `FlowMatchingDragExpert`, WebSocket streaming, and the fail-closed
-  `CapabilityKernel` are backbone-agnostic assets that carry forward directly
-  into the unified Omni model without re-recording the desktop dataset.
+  inside one continuous loop targeting **`<350 ms` E2E** in customer or
+  private infrastructure. Measure the client, network and model on the same
+  live run when assigning latency budgets.
+- **Data & control continuity:** Carry forward the synced Windows trajectories,
+  streaming protocol and fail-closed `CapabilityKernel`. The action and drag
+  head designs can be tested with a new backbone. Their trained weights may
+  require feature adapters or retraining because hidden dimensions and
+  representations can differ.
+- **Model selection:** Keep GUI-Actor active through corrected V14 evaluation
+  and a real Windows streaming baseline. MiniCPM-o 4.5 is a candidate for a
+  self-hosted voice interruption test. Select a replacement only after it is
+  tested on the same Windows tasks and latency contract.
+  [OpenBMB model card](https://huggingface.co/openbmb/MiniCPM-o-4_5)

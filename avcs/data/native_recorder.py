@@ -160,6 +160,17 @@ class RawInputEvent:
     modifiers: Tuple[str, ...] = ()
 
 
+def _default_double_click_window_ns() -> int:
+    if sys.platform == "win32":
+        try:
+            ms = int(ctypes.windll.user32.GetDoubleClickTime())
+            if 50 <= ms <= 5000:
+                return ms * 1_000_000
+        except Exception:
+            pass
+    return 500_000_000
+
+
 @dataclass
 class RecorderConfig:
     """Configuration for ZeroLagWindowsRecorder."""
@@ -175,7 +186,7 @@ class RecorderConfig:
     ring_capacity: int = 128
     min_drag_px: float = 25.0
     min_move_px: float = 24.0
-    double_click_window_ns: int = 350_000_000
+    double_click_window_ns: int = field(default_factory=_default_double_click_window_ns)
     idle_wait_interval_ns: int = 1_000_000_000
     retain_recovery_fraction: float = 0.12
     redact_boxes_norm: Optional[Sequence[Tuple[float, float, float, float]]] = None
@@ -1156,6 +1167,8 @@ class Win32RawInputListener:
                                                 tp_state["acc_x"] += (cur_xy[0] - prev_xy[0]) / x_span
                                                 tp_state["acc_y"] += (cur_xy[1] - prev_xy[1]) / y_span
                                                 if (abs(tp_state["acc_y"]) >= 0.015 or abs(tp_state["acc_x"]) >= 0.015) and (now_ns - last_wheel_ns[0]) > 50_000_000:
+                                                    last_wheel_ns[0] = now_ns
+                                                    last_wheel_src[0] = "hid"
                                                     self._queue.put(
                                                         RawInputEvent(
                                                             now_ns,
@@ -1172,14 +1185,48 @@ class Win32RawInputListener:
                             rk = raw.data.keyboard
                             vk = int(rk.VKey)
                             is_up = bool(int(rk.Flags) & RI_KEY_BREAK)
-                            mod_map = {VK_CONTROL: "ctrl", VK_MENU: "alt", VK_SHIFT: "shift"}
+                            if not hasattr(self, "_down_vks"):
+                                self._down_vks = set()
+                            if not hasattr(self, "_win_used_as_mod"):
+                                self._win_used_as_mod = False
+                            mod_map = {
+                                VK_CONTROL: "ctrl",
+                                VK_MENU: "alt",
+                                VK_SHIFT: "shift",
+                                0x5B: "win",
+                                0x5C: "win",
+                            }
                             if vk in mod_map:
                                 mname = mod_map[vk]
                                 if is_up:
+                                    self._down_vks.discard(vk)
                                     self._down_mods.discard(mname)
+                                    if mname == "win" and not self._win_used_as_mod:
+                                        self._queue.put(
+                                            RawInputEvent(
+                                                now_ns,
+                                                "key_down",
+                                                screen_xy=_cursor_xy(),
+                                                vk_code=vk,
+                                                char="",
+                                                modifiers=(),
+                                            )
+                                        )
                                 else:
+                                    if vk in self._down_vks:
+                                        return 0
+                                    self._down_vks.add(vk)
+                                    if mname == "win":
+                                        self._win_used_as_mod = False
                                     self._down_mods.add(mname)
-                            elif not is_up:
+                            elif is_up:
+                                self._down_vks.discard(vk)
+                            else:
+                                if vk in self._down_vks:
+                                    return 0
+                                self._down_vks.add(vk)
+                                if "win" in self._down_mods:
+                                    self._win_used_as_mod = True
                                 mods = tuple(sorted(self._down_mods))
                                 is_hotkey, combo, ch = _vk_to_label_and_char(vk, mods)
                                 if is_stop_hotkey_combo(vk, mods):
@@ -1288,6 +1335,7 @@ class RawInputActionAssembler:
         self._bound_frames: List[CapturedFrame] = []
         self._prev_bound_frame: Optional[CapturedFrame] = None
         self._last_cursor_norm: Tuple[float, float] = (0.5, 0.5)
+        self._pending_left_click: Optional[Dict[str, Any]] = None
         self._last_left_click_ns: int = -1
         self._last_left_click_norm: Tuple[float, float] = (0.5, 0.5)
         self._active_drag: Optional[Dict[str, Any]] = None
@@ -1428,39 +1476,85 @@ class RawInputActionAssembler:
             start_xy = drag_info["start_xy"]
             onset_ns = int(drag_info["start_ns"])
             use_bound = drag_info["bound_frame"] if onset_ns > self._last_action_event_ns else None
-            emit_ns = onset_ns if use_bound is not None else ev.event_ns
             dist_px = self._px_dist(start_xy, norm_xy)
             self._last_cursor_norm = norm_xy
             if dist_px >= self.config.min_drag_px:
+                self._pending_left_click = None
+                if use_bound is None:
+                    self.dropped_unsynced_events += 1
+                    return None
                 pts = drag_info["points"]
                 if pts[-1] != norm_xy:
                     pts.append(norm_xy)
                 return self._emit_step(
                     action_kind=ACTION_DRAG,
-                    action_event_ns=emit_ns,
-                    cursor_pre_xy=start_xy,
+                    action_event_ns=onset_ns,
+                    cursor_pre_xy=drag_info["pre_xy"],
                     target_xy=norm_xy,
                     drag_trajectory_xy=pts,
                     bound_frame=use_bound,
                 )
 
-            is_double = (
-                self._last_left_click_ns > 0
-                and (onset_ns - self._last_left_click_ns) <= self.config.double_click_window_ns
-                and self._px_dist(self._last_left_click_norm, norm_xy) <= 4.0
-            )
+            emit_ns = onset_ns if use_bound is not None else ev.event_ns
+            pending = self._pending_left_click
+            if (
+                pending is not None
+                and (onset_ns - int(pending["onset_ns"])) <= self.config.double_click_window_ns
+                and self._px_dist(pending["norm_xy"], norm_xy) <= 4.0
+                and 0 <= int(pending["idx"]) < len(self._steps)
+            ):
+                prev_idx = int(pending["idx"])
+                prev_step = self._steps[prev_idx]
+                upgraded = LeRobotV3TrajectoryEpisode(
+                    episode_id=prev_step.episode_id,
+                    step_index=prev_step.step_index,
+                    video_frame_index=prev_step.video_frame_index,
+                    frame_present_ns=prev_step.frame_present_ns,
+                    frame_verified_ns=prev_step.frame_verified_ns,
+                    action_event_ns=prev_step.action_event_ns,
+                    screen_width=prev_step.screen_width,
+                    screen_height=prev_step.screen_height,
+                    dpi_scale=prev_step.dpi_scale,
+                    os_platform=prev_step.os_platform,
+                    task_instruction=prev_step.task_instruction,
+                    subgoal_instruction=prev_step.subgoal_instruction,
+                    cursor_pre_xy=prev_step.cursor_pre_xy,
+                    action_kind=ACTION_DOUBLE_CLICK,
+                    target_xy=norm_xy,
+                    drag_trajectory_xy=prev_step.drag_trajectory_xy,
+                    scroll_delta=prev_step.scroll_delta,
+                    hotkey_ids=prev_step.hotkey_ids,
+                    typed_text=prev_step.typed_text,
+                    pixel_diff_ratio=prev_step.pixel_diff_ratio,
+                    image_bytes=prev_step.image_bytes,
+                    image_tensor=prev_step.image_tensor,
+                    is_recovery_step=prev_step.is_recovery_step,
+                    task_success=prev_step.task_success,
+                )
+                self._steps[prev_idx] = upgraded
+                self._pending_left_click = None
+                self._last_left_click_ns = 0
+                return upgraded
+
             self._last_left_click_ns = onset_ns
             self._last_left_click_norm = norm_xy
-            act_kind = ACTION_DOUBLE_CLICK if is_double else ACTION_LEFT_CLICK
-            return self._emit_step(
-                action_kind=act_kind,
+            emitted = self._emit_step(
+                action_kind=ACTION_LEFT_CLICK,
                 action_event_ns=emit_ns,
                 cursor_pre_xy=drag_info["pre_xy"],
                 target_xy=norm_xy,
                 bound_frame=use_bound,
             )
+            if emitted is not None:
+                self._pending_left_click = {
+                    "idx": len(self._steps) - 1,
+                    "onset_ns": onset_ns,
+                    "norm_xy": norm_xy,
+                }
+            return emitted
 
         if kind == "double_click":
+            self._pending_left_click = None
             pre_xy = self._last_cursor_norm
             self._last_cursor_norm = norm_xy
             return self._emit_step(
@@ -1471,6 +1565,7 @@ class RawInputActionAssembler:
             )
 
         if kind == "right_down":
+            self._pending_left_click = None
             pre_xy = self._last_cursor_norm
             self._last_cursor_norm = norm_xy
             return self._emit_step(
@@ -1481,6 +1576,7 @@ class RawInputActionAssembler:
             )
 
         if kind == "wheel":
+            self._pending_left_click = None
             pre_xy = self._last_cursor_norm
             return self._emit_step(
                 action_kind=ACTION_SCROLL,
@@ -1491,6 +1587,7 @@ class RawInputActionAssembler:
             )
 
         if kind == "key_down":
+            self._pending_left_click = None
             is_hotkey, combo, ch = _vk_to_label_and_char(ev.vk_code, ev.modifiers)
             if ev.char and not ev.modifiers:
                 ch = ev.char
@@ -1639,8 +1736,9 @@ class ZeroLagWindowsRecorder:
                 self.ring_buffer.push_frame(rgb, dpi_scale=self.geometry.dpi_scale)
                 self._frames_captured += 1
                 self._capture_polls += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+                logging.getLogger("avcs.data.native_recorder").warning("Capture loop error: %s", exc)
             dt = time.perf_counter() - t0
             sleep_s = interval_s - dt
             if sleep_s > 0.0005:
@@ -1655,6 +1753,7 @@ class ZeroLagWindowsRecorder:
         clean: bool = True,
         render_audit: bool = False,
         on_step: Optional[Callable[[LeRobotV3TrajectoryEpisode], None]] = None,
+        ready_beep: bool = False,
     ) -> Dict[str, Any]:
         """Records frames + input events for `duration_s`, curates, QA-audits, and exports shards."""
         ep_id = episode_id or f"ep_{uuid.uuid4().hex[:10]}"
@@ -1676,6 +1775,9 @@ class ZeroLagWindowsRecorder:
             except Exception:
                 winmm = None
 
+        self._frames_captured = 0
+        self._capture_polls = 0
+        self._duplicate_frame_polls = 0
         self._stop_event.clear()
         self._capture_thread = threading.Thread(target=self._capture_loop, name="AVCS-ZeroLagCapture", daemon=True)
         self._capture_thread.start()
@@ -1697,6 +1799,11 @@ class ZeroLagWindowsRecorder:
         raw_events_received = 0
 
         try:
+            if ready_beep and self._raw_listener is not None:
+                if self.ring_buffer.latest_frame() is None:
+                    raise RuntimeError("No initial RGB frame. Recording cancelled.")
+                import winsound
+                winsound.MessageBeep()
             while time.perf_counter_ns() < end_ns and not stop_requested:
                 try:
                     ev = self.event_queue.get(timeout=0.02)
@@ -2829,6 +2936,7 @@ def main() -> None:
     parser.add_argument("--min-primitive-count", type=int, default=10, help="Minimum passing-step count per primitive before --audit-corpus flags it as underrepresented (default: 10)")
     parser.add_argument("--max-cpu-overhead-pct", type=float, default=2.0, help="Maximum allowed manifest recorder CPU overhead percentage (default: 2.0)")
     parser.add_argument("--record", action="store_true", help="Start live Windows desktop Raw Input + pure-RGB capture session")
+    parser.add_argument("--ready-beep", action="store_true", help="Signal when the first frame and Raw Input listener are ready")
     parser.add_argument("--task", type=str, default="Perform desktop task", help="Task instruction attached to recorded steps")
     parser.add_argument("--duration", type=float, default=15.0, help="Recording duration in seconds (Ctrl+Shift+F12 stops early)")
     parser.add_argument("--fps", type=float, default=240.0, help="Target screen verification polling FPS (default: 240; Gate 2 needs <5ms P95)")
@@ -3005,6 +3113,7 @@ def main() -> None:
                 output_dir=args.output,
                 clean=True,
                 render_audit=args.render_audit,
+                ready_beep=args.ready_beep,
             )
             qa = res["qa_report"]
             print(

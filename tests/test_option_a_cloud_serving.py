@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
+import threading
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -13,7 +14,7 @@ import pytest
 from avcs.runtime import vla_server
 from avcs.runtime.turbo_jpeg import encode_turbo_jpeg
 from avcs.runtime.vla_client import VLAClient
-from benchmarks.benchmark_cloud_gpu_option_a import run_option_a_sweep
+from benchmarks.bench_cloud_gpu_option_a import run_option_a_sweep
 
 
 @pytest.fixture(autouse=True)
@@ -89,6 +90,92 @@ def test_vla_server_api_key_protects_http_and_ws() -> None:
         assert resp["coordinate"] == [32, 32]
 
 
+def test_stream_codec_preserves_shape_and_rgb(monkeypatch):
+    from avcs.runtime import turbo_jpeg as codec
+
+    frame = np.full((48, 72, 3), (221, 78, 42), dtype=np.uint8)
+    if codec.simplejpeg is not None:
+        with mock.patch.object(codec.Image, "fromarray", side_effect=AssertionError("slow fallback")):
+            encoded = codec.encode_turbo_jpeg(frame)
+            rgb = codec.decode_turbo_jpeg_to_numpy(encoded)
+        np.testing.assert_allclose(rgb, frame, atol=3)
+    monkeypatch.setattr(codec, "simplejpeg", None)
+    rgb = codec.decode_turbo_jpeg_to_numpy(codec.encode_turbo_jpeg(frame))
+    np.testing.assert_allclose(rgb, frame, atol=3)
+
+
+def test_stream_skips_old_frames_before_decode_and_wakes_on_failure():
+    import queue
+    import time
+    from avcs.runtime.vla_client import ContinuousVLAFrameStream
+
+    stream = object.__new__(ContinuousVLAFrameStream)
+    stream._result_queue = queue.Queue()
+    stream._error_lock = threading.Lock()
+    stream._latest_lock = threading.Lock()
+    stream._stats_lock = threading.Lock()
+    stream._stats = {"responses_before_motor_completion": 0}
+    stream._stop = threading.Event()
+    stream._error = None
+    stream.max_action_age_ms = 500
+    stream._last_motor_completion = time.monotonic() - 0.01
+    stream._pending_decision = None
+    stream._result_queue.put({
+        "capture_monotonic": stream._last_motor_completion - 0.01,
+        "response": {}, "_source_jpeg": b"must never be decoded",
+    })
+    stream._result_queue.put({
+        "capture_monotonic": time.monotonic(), "response": {"action": "stop"},
+        "_source_jpeg": encode_turbo_jpeg(np.zeros((32, 56, 3), dtype=np.uint8)),
+    })
+    result = stream.next_result(timeout=1)
+    assert result["frame"].shape == (32, 56, 3)
+    assert stream._stats["responses_before_motor_completion"] == 1
+    stream._error = ConnectionError("closed")
+    with pytest.raises(RuntimeError, match="closed"):
+        stream.next_result(timeout=1)
+
+
+def test_websocket_coalesces_pending_frames_before_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    inference_started = threading.Event()
+    release_inference = threading.Event()
+    decoded = []
+
+    def decode(encoded):
+        decoded.append(encoded[-1])
+        return np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def infer(*args):
+        if len(decoded) == 1:
+            inference_started.set()
+            if not release_inference.wait(5):
+                raise TimeoutError("Burst probe did not release inference")
+        return {"action": "wait", "latency_ms": 0.0, "authorized": False}
+
+    def packet(seq):
+        header = json.dumps({"seq": seq}).encode()
+        return len(header).to_bytes(4, "big") + header + bytes([0xFF, 0xD8, seq])
+
+    monkeypatch.setattr(vla_server, "decode_turbo_jpeg", decode)
+    monkeypatch.setattr(vla_server, "run_inference_with_prefill", infer)
+    with TestClient(vla_server.app).websocket_connect("/ws/act") as ws:
+        ws.send_bytes(packet(1))
+        try:
+            assert inference_started.wait(5)
+            for seq in range(2, 9):
+                ws.send_bytes(packet(seq))
+            ws.send_json({"type": "config", "instruction": "Keep waiting"})
+            assert ws.receive_json()["status"] == "configured"
+        finally:
+            release_inference.set()
+        assert ws.receive_json()["seq"] == 1
+        latest = ws.receive_json()
+        assert latest["seq"] == 8
+        assert latest["stream_frames_coalesced"] == 6
+        assert latest["stream_pending_ms"] >= 0
+        assert decoded == [1, 8]
+
+
 def test_vla_client_attaches_api_key_headers() -> None:
     client = VLAClient(server_url="http://localhost:8000", use_websocket=False, api_key="cli-secret-123")
     frame = np.full((32, 32, 3), 128, dtype=np.uint8)
@@ -107,6 +194,90 @@ def test_vla_client_attaches_api_key_headers() -> None:
     assert res["action"] == "wait"
     assert captured_headers.get("x-api-key") == "cli-secret-123"
     assert captured_headers.get("authorization") == "Bearer cli-secret-123"
+
+
+def test_streamed_model_observes_only_completed_motor_actions() -> None:
+    import torch
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    class Probe(torch.nn.Module):
+        generate_calls = 0
+        query_proj = None
+        enable_rolling_kv = True
+
+        def __init__(self):
+            super().__init__()
+            self.contexts = []
+
+        def forward(self, images, *, prev_actions, cursor_pre_xy, **kwargs):
+            self.contexts.append((prev_actions.item(), cursor_pre_xy.tolist()[0]))
+            return {
+                "action_type": "left_click",
+                "target_coords": torch.tensor([[0.25, 0.75]]),
+                "attn_logits": torch.tensor([[10.0, 0.0]]),
+            }
+
+    probe = Probe()
+    engine = FastVLAInferenceEngine(model=probe, enable_rolling_kv=True, device="cpu")
+    engine.checkpoint_loaded = True  # exercise the production path with a deterministic model
+    vla_server.set_fast_engine(engine)
+    jpeg = base64.b64decode(_sample_b64_jpeg())
+    initial = {"action": None, "cursor_xy": [0.5, 0.5], "seq": 0}
+    clicked = {"action": "left_click", "cursor_xy": [0.25, 0.75], "seq": 2}
+    with TestClient(vla_server.app).websocket_connect("/ws/act") as ws:
+        for seq, context in enumerate([initial, initial, clicked, clicked], 1):
+            header = json.dumps({"seq": seq, "motor_context": context}).encode()
+            ws.send_bytes(len(header).to_bytes(4, "big") + header + jpeg)
+            response = ws.receive_json()
+            assert response["action"] == "left_click"
+            assert response["motor_context_seq"] == context["seq"]
+        for invalid in (dict(clicked, seq=5), dict(clicked, cursor_xy=[float("nan"), 0.0])):
+            ws.send_json({"seq": 5, "motor_context": invalid, "image_base64": _sample_b64_jpeg()})
+            refused = ws.receive_json()
+            assert refused["seq"] == 5 and refused["action"] == "wait" and not refused["authorized"]
+    assert probe.contexts == [(10, [0.5, 0.5])] * 2 + [(0, [0.25, 0.75])] * 2
+    assert not engine._session_cursors
+
+
+def test_server_waits_for_local_resolution_before_decoding_more_actions(monkeypatch):
+    decoded, contexts = [], []
+
+    def decode(packet):
+        decoded.append(packet[-1])
+        return np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def infer(*args):
+        context = args[-1]
+        contexts.append((context.seq, context.action))
+        return {"action": "left_click", "authorized": True, "peak_probability": 0.9}
+
+    monkeypatch.setattr(vla_server, "decode_turbo_jpeg", decode)
+    monkeypatch.setattr(vla_server, "run_inference_with_prefill", infer)
+
+    def packet(seq, resolved, completed=0):
+        header = json.dumps({"seq": seq, "motor_context": {
+            "seq": completed, "action": "left_click" if completed else None,
+            "cursor_xy": [0.5, 0.5], "resolved_seq": resolved,
+        }}).encode()
+        return len(header).to_bytes(4, "big") + header + bytes([0xFF, 0xD8, seq])
+
+    with TestClient(vla_server.app).websocket_connect("/ws/act") as ws:
+        ws.send_bytes(packet(1, 0))
+        assert ws.receive_json()["resolve_before_next"]
+        ws.send_bytes(packet(2, 0))
+        # A local refusal resolves the proposal without changing motor history.
+        ws.send_bytes(packet(3, 1))
+        skipped = ws.receive_json()
+        assert skipped["seq"] == 3 and skipped["motor_context_seq"] == 0
+        assert skipped["stream_frames_coalesced"] + skipped["stream_skipped_during_action"] == 1
+        for invalid in (True, -1, 4, 2.5):
+            ws.send_bytes(packet(4, invalid))
+            assert ws.receive_json()["authorized"] is False
+        ws.send_bytes(packet(5, 3, 3))
+        confirmed = ws.receive_json()
+        assert confirmed["motor_context_seq"] == confirmed["resolved_seq"] == 3
+    assert decoded == [1, 3, 5]
+    assert contexts == [(0, None), (0, None), (3, "left_click")]
 
 
 def test_vla_server_cli_refuses_non_loopback_without_api_key() -> None:
@@ -189,6 +360,52 @@ def test_p0_vla_engine_fails_closed_on_missing_attn_and_nan_coords() -> None:
     assert out_nan["action"] == "wait"
     assert out_nan["authorized"] is False
     assert out_nan["coordinate"] is None
+
+
+def test_engine_keeps_exact_motor_floor_and_corner_neighborhood() -> None:
+    import torch
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    class Probe(torch.nn.Module):
+        action = "hotkey"
+        overflow = False
+        probs = torch.tensor([[0.74999988, 0.1, 0.05, 0.1, 0.0, 0.00000012]])
+
+        def forward(self, images, **kwargs):
+            return {
+                "action_type": self.action, "attn_logits": self.probs.log(),
+                "backbone_overflow": self.overflow,
+                "attn_probs": self.probs, "grid_hw": (2, 3),
+                "target_coords": torch.tensor([[0.25, 0.5]]),
+            }
+
+    model = Probe()
+    engine = FastVLAInferenceEngine(model=model, precision="fp32")
+    engine.checkpoint_loaded = True
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    for action in ("hotkey", "type_text", "scroll", "left_click"):
+        model.action = action
+        out = engine.act(frame, instruction="test")
+        assert out["peak_probability"] < 0.75
+        assert out["cluster_3x3_probability"] == pytest.approx(0.95)
+        assert out["action"] == "wait" and not out["authorized"]
+    model.probs = torch.tensor([[0.75, 0.25, 0., 0., 0., 0.]])
+    assert engine.act(frame, instruction="test")["authorized"] is True
+    model.overflow = True
+    engine.enable_rolling_kv = True
+    out = engine.act(frame, instruction="test", session_id="bad")
+    assert out["action"] == "wait" and not out["authorized"]
+    assert out["backbone_overflow"] and "bad" not in engine.session_memories
+    model.overflow = False
+    model.action = None
+    assert engine.act(frame, instruction="test")["authorized"] is False
+    model.action = "left_click"
+    model.probs[0, 0] = float("nan")
+    out = engine.act(frame, instruction="test")
+    assert not out["authorized"]
+    json.dumps(out, allow_nan=False)
+    with pytest.raises(ValueError, match="min_peak_probability"):
+        FastVLAInferenceEngine(model=model, min_peak_probability=0.74)
 
 
 def test_p0_action_vocab_drag_start_and_text_payload_roundtrip() -> None:
@@ -283,7 +500,7 @@ def test_p0_security_loopback_and_mcp_virtual_default() -> None:
 
 
 def test_l4_gate_a1_preset_and_base_model_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from benchmarks import benchmark_cloud_gpu_option_a as bench
+    from benchmarks import bench_cloud_gpu_option_a as bench
 
     opts = bench.resolve_cli_options(
         bench.build_cli_parser().parse_args(["--preset", "l4-gate-a1", "--eval-limit", "-1"])
@@ -480,8 +697,13 @@ def test_compute_qwen25vl_text_rope_index_is_3d_spatial() -> None:
         image_token_id=151655,
     )
     assert tuple(pos.shape) == (3, 1, 9)
-    # 3D spatial MRoPE height and width axes must differ over visual tokens (unlike 1D fallback)
-    assert not torch.equal(pos[1, 0, 2:8], pos[2, 0, 2:8])
+    assert pos[:, 0].tolist() == [
+        [0, 1, 2, 2, 2, 2, 2, 2, 5],
+        [0, 1, 2, 2, 2, 3, 3, 3, 5],
+        [0, 1, 2, 3, 4, 2, 3, 4, 5],
+    ]
+    with pytest.raises(ValueError, match="token count"):
+        compute_qwen25vl_text_rope_index(ids, image_grid_thw=torch.tensor([[1, 4, 4]]))
 
 
 def test_unified_multitask_loss_supervises_positive_bbox_patch_local_offsets() -> None:
@@ -586,7 +808,7 @@ def test_l4_gate_a1_no_compile_flag_and_dynamo_runtime_fallback() -> None:
     import torch
     import torch.nn as nn
     from PIL import Image
-    from benchmarks import benchmark_cloud_gpu_option_a as bench
+    from benchmarks import bench_cloud_gpu_option_a as bench
     from avcs.runtime.vla_engine import FastVLAInferenceEngine
 
     opts = bench.resolve_cli_options(

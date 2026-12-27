@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+import threading
 from typing import Callable, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger("avcs.models.stage2_wiring")
 
 
 @dataclass
@@ -26,6 +30,7 @@ def compress_visual_sequence(
     *,
     image_token_id: int,
     keep_indices: Sequence[torch.Tensor],
+    pad_token_id: int = 0,
 ) -> CompressedVisualSequence:
     """Remove pruned image tokens while preserving original multimodal RoPE positions.
 
@@ -39,6 +44,12 @@ def compress_visual_sequence(
         raise ValueError("inputs_embeds sequence dimensions must match input_ids")
     if position_ids.ndim != 3 or position_ids.shape[1:] != input_ids.shape:
         raise ValueError("position_ids must have shape [3,B,S] matching input_ids")
+    if (
+        attention_mask.device != input_ids.device
+        or inputs_embeds.device != input_ids.device
+        or position_ids.device != input_ids.device
+    ):
+        raise ValueError("input_ids, inputs_embeds, attention_mask, and position_ids must be on the same device")
     if len(keep_indices) != input_ids.shape[0]:
         raise ValueError("keep_indices must contain one index tensor per batch row")
 
@@ -62,7 +73,7 @@ def compress_visual_sequence(
         keep_sequence = attention_mask[batch_index].bool().clone()
         keep_visual = torch.zeros(image_positions.numel(), dtype=torch.bool, device=input_ids.device)
         keep_visual[selected] = True
-        keep_sequence[image_positions] = keep_visual
+        keep_sequence[image_positions] &= keep_visual
 
         row_ids.append(input_ids[batch_index, keep_sequence])
         row_embeds.append(inputs_embeds[batch_index, keep_sequence])
@@ -73,7 +84,9 @@ def compress_visual_sequence(
 
     max_length = max(int(row.shape[0]) for row in row_ids)
     batch_size, _, hidden_size = inputs_embeds.shape
-    padded_ids = torch.zeros((batch_size, max_length), dtype=input_ids.dtype, device=input_ids.device)
+    padded_ids = torch.full(
+        (batch_size, max_length), int(pad_token_id), dtype=input_ids.dtype, device=input_ids.device
+    )
     padded_embeds = inputs_embeds.new_zeros((batch_size, max_length, hidden_size))
     padded_mask = torch.zeros((batch_size, max_length), dtype=attention_mask.dtype, device=attention_mask.device)
     padded_positions = torch.zeros((position_ids.shape[0], batch_size, max_length), dtype=position_ids.dtype, device=position_ids.device)
@@ -104,10 +117,18 @@ class TypeTextBurstResult:
 class ConditionalTypeTextBurst:
     """Call a local decoder only for a selected ``type_text`` action."""
 
-    def __init__(self, decoder: Optional[Callable[[torch.Tensor, str], str]] = None, *, max_chars: int = 256) -> None:
+    def __init__(
+        self,
+        decoder: Optional[Callable[[torch.Tensor, str], str]] = None,
+        *,
+        max_chars: int = 256,
+        allow_newlines_tabs: bool = False,
+    ) -> None:
         self.decoder = decoder
         self.max_chars = max(1, int(max_chars))
+        self.allow_newlines_tabs = bool(allow_newlines_tabs)
         self.calls = 0
+        self._lock = threading.Lock()
 
     def decode_if_needed(self, action: str, context: torch.Tensor, instruction: str) -> TypeTextBurstResult:
         if action != "type_text":
@@ -115,19 +136,26 @@ class ConditionalTypeTextBurst:
         if self.decoder is None:
             return TypeTextBurstResult(None, "decoder_unavailable", 0)
         try:
-            self.calls += 1
+            with self._lock:
+                self.calls += 1
             raw = self.decoder(context, instruction)
             if not isinstance(raw, str):
                 return TypeTextBurstResult(None, "invalid_output_type", 1)
             text = raw.strip()
             if not text:
                 return TypeTextBurstResult(None, "empty_output", 1)
-            if any((ord(ch) < 32 and ch not in "\n\t") or ord(ch) == 127 for ch in text):
-                return TypeTextBurstResult(None, "invalid_control_character", 1)
+            for ch in text:
+                code = ord(ch)
+                is_c0 = (code < 32 and (not self.allow_newlines_tabs or ch not in "\n\t"))
+                is_del_or_c1 = code == 127 or (0x80 <= code <= 0x9F)
+                is_bidi = (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069) or code in (0x200E, 0x200F)
+                if is_c0 or is_del_or_c1 or is_bidi:
+                    return TypeTextBurstResult(None, "invalid_control_character", 1)
             if len(text) > self.max_chars:
                 return TypeTextBurstResult(None, "output_too_long", 1)
             return TypeTextBurstResult(text, "ok", 1)
-        except Exception:
+        except Exception as exc:
+            logger.warning("ConditionalTypeTextBurst decoder failed: %s", exc)
             return TypeTextBurstResult(None, "decoder_error", 1)
 
 
@@ -174,27 +202,31 @@ def compute_pruner_salience_loss(
         scores_i = scores_i[:n_patches]
         coords_i = coords_i[:n_patches]
         tgt_xy = target_coords[idx].to(device=dev, dtype=torch.float32)
+        if not bool(torch.isfinite(tgt_xy).all()):
+            continue
 
         pos_mask: Optional[torch.Tensor] = None
         if target_bboxes is not None and idx < target_bboxes.shape[0]:
-            bx1, by1, bx2, by2 = target_bboxes[idx].to(device=dev, dtype=torch.float32)[:4]
-            x_min, x_max = torch.minimum(bx1, bx2), torch.maximum(bx1, bx2)
-            y_min, y_max = torch.minimum(by1, by2), torch.maximum(by1, by2)
-            if float((x_max - x_min).item()) > 1e-4 and float((y_max - y_min).item()) > 1e-4:
-                in_box = (
-                    (coords_i[:, 0] >= x_min)
-                    & (coords_i[:, 0] <= x_max)
-                    & (coords_i[:, 1] >= y_min)
-                    & (coords_i[:, 1] <= y_max)
-                )
-                if in_box.any():
-                    pos_mask = in_box
+            bb_i = target_bboxes[idx].to(device=dev, dtype=torch.float32)[:4]
+            if bool(torch.isfinite(bb_i).all()):
+                bx1, by1, bx2, by2 = bb_i
+                x_min, x_max = torch.minimum(bx1, bx2), torch.maximum(bx1, bx2)
+                y_min, y_max = torch.minimum(by1, by2), torch.maximum(by1, by2)
+                if float((x_max - x_min).item()) > 1e-4 and float((y_max - y_min).item()) > 1e-4:
+                    in_box = (
+                        (coords_i[:, 0] >= x_min)
+                        & (coords_i[:, 0] <= x_max)
+                        & (coords_i[:, 1] >= y_min)
+                        & (coords_i[:, 1] <= y_max)
+                    )
+                    if in_box.any():
+                        pos_mask = in_box
 
         if pos_mask is None:
             dists = torch.sum((coords_i - tgt_xy.unsqueeze(0)) ** 2, dim=-1)
             nearest = int(torch.argmin(dists).item())
-            # Also mark immediate neighbor patches within ~0.08 normalized radius
-            pos_mask = dists <= (0.08 ** 2)
+            # Tight ~0.04 normalized radius avoids smearing salience across ~307px spans.
+            pos_mask = dists <= (0.04 ** 2)
             pos_mask[nearest] = True
 
         labels = pos_mask.to(dtype=torch.float32)
@@ -209,7 +241,10 @@ def compute_pruner_salience_loss(
             retained_hits.append(1.0 if bool((km & pos_mask).any().item()) else 0.0)
 
     if not losses:
-        anchor = sum((0.0 * s.float().sum() for s in raw_scores if torch.is_tensor(s)), target_coords.new_zeros(()))
+        anchor = sum(
+            (0.0 * s.to(device=dev, dtype=torch.float32).sum() for s in raw_scores if torch.is_tensor(s)),
+            target_coords.new_zeros((), dtype=torch.float32),
+        )
         return anchor, torch.ones((), device=dev, dtype=torch.float32)
 
     loss_val = torch.stack(losses).mean()

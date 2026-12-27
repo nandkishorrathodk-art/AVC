@@ -826,6 +826,8 @@ def prepare_qwen25vl_inputs(
     except ImportError:
         process_vision_info = None
 
+    if max_pixels > 0 and max_pixels < 28 * 28:
+        raise ValueError(f"max_pixels must be 0 (uncapped) or >= {28 * 28}, got {max_pixels}")
     min_px = 0
     if max_pixels > 0:
         min_px = min(256 * 28 * 28, max(28 * 28, int(max_pixels) // 2))
@@ -839,13 +841,16 @@ def prepare_qwen25vl_inputs(
                 ip.size["shortest_edge"] = min_px
                 ip.size["longest_edge"] = int(max_pixels)
     else:
-        # Explicitly restore high uncapped budget so earlier capped calls do not leak.
+        # Explicitly restore high uncapped budget & zero min_pixels so earlier capped calls do not leak.
         uncapped_max = 16384 * 28 * 28
         ip = getattr(processor, "image_processor", None)
         if ip is not None:
+            if hasattr(ip, "min_pixels"):
+                ip.min_pixels = 0
             if hasattr(ip, "max_pixels"):
                 ip.max_pixels = uncapped_max
             if isinstance(getattr(ip, "size", None), dict):
+                ip.size["shortest_edge"] = 0
                 ip.size["longest_edge"] = uncapped_max
 
     sized_images = (
@@ -952,6 +957,10 @@ def prepare_qwen25vl_video_inputs(
         )
     if max_pixels < 0 or history_max_pixels < 0:
         raise ValueError("max_pixels and history_max_pixels must be >= 0")
+    if 0 < max_pixels < 28 * 28:
+        raise ValueError(f"max_pixels must be 0 or >= {28 * 28}, got {max_pixels}")
+    if 0 < history_max_pixels < 28 * 28:
+        raise ValueError(f"history_max_pixels must be 0 or >= {28 * 28}, got {history_max_pixels}")
 
     try:
         from qwen_vl_utils import process_vision_info
@@ -985,9 +994,12 @@ def prepare_qwen25vl_video_inputs(
                     ip.size["shortest_edge"] = ip_min
                 ip.size["longest_edge"] = ip_max
         else:
+            if hasattr(ip, "min_pixels"):
+                ip.min_pixels = 0
             if hasattr(ip, "max_pixels"):
                 ip.max_pixels = uncapped_max
             if isinstance(getattr(ip, "size", None), dict):
+                ip.size["shortest_edge"] = 0
                 ip.size["longest_edge"] = uncapped_max
 
     use_vision_id = (
@@ -1343,6 +1355,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
             if self.enable_rolling_kv
             else None
         )
+        self.register_load_state_dict_post_hook(lambda mod, _inc: mod.clear_static_prefix_cache())
 
         if int(lora_layers) > 0 and not dry_run:
             self.enable_lora(
@@ -1539,14 +1552,31 @@ class MSGUIActorSinglePassVLA(nn.Module):
             self.backbone.eval()
             for mod in self.backbone.modules():
                 if isinstance(mod, LoRALinear):
-                    mod.train(mode)
+                    lora_trainable = any(p.requires_grad for p in mod.lora_A.parameters()) or any(
+                        p.requires_grad for p in mod.lora_B.parameters()
+                    )
+                    mod.train(mode if lora_trainable else False)
                     mod.base_layer.eval()
             if hasattr(self.backbone, "multi_patch_pointer_head"):
                 ptr_trainable = any(p.requires_grad for p in self.backbone.multi_patch_pointer_head.parameters())
                 self.backbone.multi_patch_pointer_head.train(mode if ptr_trainable else False)
-        elif self.backbone is not None and hasattr(self.backbone, "multi_patch_pointer_head"):
-            ptr_trainable = any(p.requires_grad for p in self.backbone.multi_patch_pointer_head.parameters())
-            self.backbone.multi_patch_pointer_head.train(mode if ptr_trainable else False)
+        elif self.backbone is not None:
+            for mod in self.backbone.modules():
+                if isinstance(mod, LoRALinear):
+                    lora_trainable = any(p.requires_grad for p in mod.lora_A.parameters()) or any(
+                        p.requires_grad for p in mod.lora_B.parameters()
+                    )
+                    mod.train(mode if lora_trainable else False)
+                    mod.base_layer.eval()
+            if hasattr(self.backbone, "multi_patch_pointer_head"):
+                ptr_trainable = any(p.requires_grad for p in self.backbone.multi_patch_pointer_head.parameters())
+                self.backbone.multi_patch_pointer_head.train(mode if ptr_trainable else False)
+        if hasattr(self, "subpixel_offset_head") and self.subpixel_offset_head is not None:
+            sub_trainable = any(p.requires_grad for p in self.subpixel_offset_head.parameters())
+            self.subpixel_offset_head.train(mode if sub_trainable else False)
+        if getattr(self, "temporal_residual_head", None) is not None:
+            trh_trainable = any(p.requires_grad for p in self.temporal_residual_head.parameters())
+            self.temporal_residual_head.train(mode if trh_trainable else False)
         return self
 
     def get_parameter_summary(self) -> Dict[str, int]:
@@ -1613,7 +1643,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 cur_t = cur_t.expand(batch_size, -1)
             elif cur_t.shape[0] != batch_size:
                 cur_t = cur_t[:1].expand(batch_size, -1)
-            history_vec = history_vec + torch.tanh(q_proj(cur_t))
+            if getattr(self, "detach_action_from_backbone", False):
+                # Keep spatial pointer gradients out of the action-head query_proj.
+                with torch.no_grad():
+                    q_cond = torch.tanh(q_proj(cur_t))
+            else:
+                q_cond = torch.tanh(q_proj(cur_t))
+            history_vec = history_vec + q_cond
         return trh(history_vec)
 
     def _decode_temporal_and_actions(
@@ -1657,12 +1693,26 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 delta_xy = t_xy - c_xy
                 dist = torch.hypot(delta_xy[:, 0:1], delta_xy[:, 1:2])
                 probs_flat = attn_probs.detach().float().reshape(b_sz, -1).clamp_min(0.0)
+                k_total = int(probs_flat.shape[-1])
+                valid_patch_mask: Optional[torch.Tensor] = None
+                if patch_coords is not None and patch_coords.numel() > 0:
+                    pc_det = patch_coords.detach().float()
+                    if pc_det.dim() == 2 and pc_det.shape[0] == k_total:
+                        valid_patch_mask = (
+                            torch.isfinite(pc_det).all(dim=-1) & (pc_det >= 0.0).all(dim=-1)
+                        ).unsqueeze(0).expand(b_sz, -1)
+                    elif pc_det.dim() == 3 and pc_det.shape[0] == b_sz and pc_det.shape[1] == k_total:
+                        valid_patch_mask = torch.isfinite(pc_det).all(dim=-1) & (pc_det >= 0.0).all(dim=-1)
+                if valid_patch_mask is not None:
+                    probs_flat = probs_flat.masked_fill(~valid_patch_mask, 0.0)
+                    k_cnt_vec = valid_patch_mask.sum(dim=-1, keepdim=True).clamp_min(2).to(dtype=torch.float32)
+                else:
+                    k_cnt_vec = probs_flat.new_full((b_sz, 1), float(max(2, k_total)))
                 probs_sum = probs_flat.sum(dim=-1, keepdim=True).clamp_min(1e-8)
                 probs_norm = probs_flat / probs_sum
                 peak_p = probs_norm.max(dim=-1, keepdim=True).values
-                k_cnt = max(2, int(probs_norm.shape[-1]))
                 entropy = -(probs_norm * probs_norm.clamp_min(1e-12).log()).sum(dim=-1, keepdim=True)
-                norm_ent = (entropy / math.log(float(k_cnt))).clamp(0.0, 1.0)
+                norm_ent = (entropy / torch.log(k_cnt_vec)).clamp(0.0, 1.0)
                 geom_vec = torch.cat([t_xy, c_xy, delta_xy, dist, peak_p, norm_ent], dim=-1)
                 vis_in = attended_vis.detach().float() if self.detach_action_from_backbone else attended_vis.float()
                 fused_q = fused_q + self.action_context_fusion(vis_in, geom_vec)
@@ -1714,10 +1764,16 @@ class MSGUIActorSinglePassVLA(nn.Module):
                             start_pos=start_pos,
                         ).float()
 
+        decode_strategy = (
+            "argmax_plus_offset"
+            if (self.training or getattr(self, "subpixel_offset_weights_loaded", False))
+            else "ms_region_center"
+        )
         out_dict: Dict[str, Any] = {
             "action_logits": act_out.action_logits.float(),
             "target_coords": target_coords.float(),
             "subpixel_coords": subpixel_coords.float(),
+            "decode_strategy": decode_strategy,
             "attn_logits": attn_logits.float(),
             "attn_probs": attn_probs.float(),
             "scroll_delta": act_out.scroll_delta.float(),
@@ -1729,11 +1785,17 @@ class MSGUIActorSinglePassVLA(nn.Module):
             "action_index": act_out.action_index,
             "action_names": act_out.action_name,
             "context": fused_q.float(),
+            "raw_pointer_hidden": ptr_stack.detach().float() if self.detach_action_from_backbone else ptr_stack.float(),
             "grid_hw": grid_hw,
             "patch_coords": patch_coords,
             "backbone_overflow": bool(backbone_overflow),
+            "fp16_guards_active": bool(getattr(self.backbone, "_fp16_guards_installed", False)),
             "generate_calls": 0,
         }
+        if attended_vis is not None:
+            out_dict["attended_vis"] = (
+                attended_vis.detach().float() if self.detach_action_from_backbone else attended_vis.float()
+            )
         if drag_traj is not None:
             out_dict["drag_trajectory"] = drag_traj.float()
         if drag_flow_loss is not None:
@@ -2300,6 +2362,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         coords_list: List[torch.Tensor] = []
         att_vis_list: List[torch.Tensor] = []
         grid_hw_last = (1, 1)
+        grid_hw_list: List[Tuple[int, int]] = []
 
         raw_ptr_batch: List[torch.Tensor] = []
         vis_emb_batch: List[torch.Tensor] = []
@@ -2307,7 +2370,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
             vis_idx = visual_indices[i]
             ptr_idx = pointer_indices[i]
             if ptr_idx.numel() == 0:
-                ptr_idx = torch.tensor([input_ids.shape[1] - 1], device=device)
+                if attention_mask is not None:
+                    valid_pos = torch.nonzero(attention_mask[i].bool(), as_tuple=False).flatten()
+                    fallback_pos = int(valid_pos[-1].item()) if valid_pos.numel() > 0 else (input_ids.shape[1] - 1)
+                else:
+                    fallback_pos = input_ids.shape[1] - 1
+                ptr_idx = torch.tensor([fallback_pos], device=device)
             vis_emb_i = inputs_embeds[i][vis_idx].float()
             local_ptr_idx = (ptr_idx[:1] - hidden_seq_offset).clamp_min(0)
             raw_ptr_hid_i = last_hidden[i][local_ptr_idx].float()
@@ -2348,6 +2416,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 gh = max(1, int(math.isqrt(vis_emb_i.shape[0])))
                 gw = max(1, vis_emb_i.shape[0] // gh)
             grid_hw_last = (gh, gw)
+            grid_hw_list.append((gh, gw))
 
             if pruned_visual_coords is not None:
                 coords_i = pruned_visual_coords[i].to(device=device, dtype=torch.float32)
@@ -2407,6 +2476,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
             drag_mask=drag_mask,
             attended_vis=torch.stack(att_vis_list, dim=0),
         )
+        out["grid_hw_list"] = grid_hw_list
         out["visual_token_count"] = int(attn_probs.shape[-1])
         max_offsets = max(offsets.shape[0] for offsets in offset_list)
         out["subpixel_offsets"] = torch.stack(
@@ -2611,7 +2681,12 @@ class MSGUIActorSinglePassVLA(nn.Module):
         for i in range(b):
             ptr_idx = pointer_indices[i]
             if ptr_idx.numel() == 0:
-                ptr_idx = torch.tensor([input_ids.shape[1] - 1], device=device)
+                if attention_mask is not None:
+                    valid_pos = torch.nonzero(attention_mask[i].bool(), as_tuple=False).flatten()
+                    fallback_pos = int(valid_pos[-1].item()) if valid_pos.numel() > 0 else (input_ids.shape[1] - 1)
+                else:
+                    fallback_pos = input_ids.shape[1] - 1
+                ptr_idx = torch.tensor([fallback_pos], device=device)
             vis_emb_batch.append(inputs_embeds[i][latest_visual_indices[i]].float())
             raw_ptr_batch.append(last_hidden[i][ptr_idx[:1]].float())
 
@@ -2701,6 +2776,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
             [F.pad(offsets, (0, 0, 0, max_offsets - offsets.shape[0])) for offsets in offset_list], dim=0
         )
         out["patch_stride"] = torch.stack(stride_list, dim=0)
+        out["grid_hw_list"] = list(latest_grid_hws)
         out["visual_token_count"] = int(attn_probs.shape[-1])
         out["original_visual_token_count"] = latest_visual_max_count
         out["total_clip_visual_token_count"] = total_clip_visual_token_count

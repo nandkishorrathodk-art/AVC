@@ -35,6 +35,10 @@ except ImportError:
 logger = logging.getLogger("avcs.runtime.vla_client")
 
 
+class _ServerReturnedError(RuntimeError):
+    """Raised when the VLA server returned a valid JSON error (do not replay via HTTP)."""
+
+
 class VLAClient:
     """Thin client for streaming desktop observations to the AVCS VLA cloud server."""
 
@@ -70,7 +74,7 @@ class VLAClient:
     @staticmethod
     def _strip_endpoint_suffixes(url: str) -> str:
         clean = url.rstrip("/")
-        for suffix in ("/ws/act", "/act", "/ws"):
+        for suffix in ("/ws/stream", "/ws/act", "/act", "/ws"):
             if clean.endswith(suffix):
                 clean = clean[:-len(suffix)].rstrip("/")
                 break
@@ -242,6 +246,8 @@ class VLAClient:
                     seq=seq,
                     session_id=eff_session,
                 )
+            except _ServerReturnedError:
+                raise
             except Exception as exc:
                 logger.warning(f"WebSocket execution failed ({exc}); falling back to HTTP /act...")
                 self.close()
@@ -289,7 +295,7 @@ class VLAClient:
 
         result = json.loads(raw_msg)
         if isinstance(result, dict) and result.get("error"):
-            raise RuntimeError(f"VLA server error: {result['error']}")
+            raise _ServerReturnedError(f"VLA server error: {result['error']}")
         result["compression_ms"] = round(t_enc_ms, 2)
         result["roundtrip_ms"] = round(t_roundtrip_ms, 2)
         result["payload_bytes"] = len(jpeg_bytes)
@@ -422,9 +428,10 @@ class ContinuousVLAFrameStream:
         self._latest_capture: Optional[Tuple[int, np.ndarray, float, Optional[MotorContext]]] = None
         self._sequence = 0
         self._last_sent_sequence = 0
+        self._cancelled_through_seq = 0
         self._metadata_lock = threading.Lock()
         self._metadata: Dict[int, Tuple[Any, float, int, int, Optional[MotorContext]]] = {}
-        self._metadata_cap = min(self.metadata_capacity, 8) if self._is_h264 else self.metadata_capacity
+        self._metadata_cap = self.metadata_capacity
         self._result_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=1)
         self._stats_lock = threading.Lock()
         self._stats = {
@@ -441,6 +448,8 @@ class ContinuousVLAFrameStream:
             "actions_completed": 0,
             "proposals_skipped": 0,
             "pli_requests_received": 0,
+            "barge_in_cancels": 0,
+            "responses_cancelled": 0,
         }
         self._frame_age_samples_ms: List[float] = []
         self._completion_samples_ms: List[float] = []
@@ -456,25 +465,29 @@ class ContinuousVLAFrameStream:
             else client._resolve_ws_url(self.instruction)
         )
         auth_headers = client._auth_headers()
-        if auth_headers:
-            ws_headers = [f"{key}: {value}" for key, value in auth_headers.items()]
-            self._ws = websocket.create_connection(
-                ws_url,
-                timeout=client.timeout_s,
-                header=ws_headers,
-            )
-        else:
-            self._ws = websocket.create_connection(ws_url, timeout=client.timeout_s)
-        self._ws.settimeout(0.5)
+        try:
+            if auth_headers:
+                ws_headers = [f"{key}: {value}" for key, value in auth_headers.items()]
+                self._ws = websocket.create_connection(
+                    ws_url,
+                    timeout=client.timeout_s,
+                    header=ws_headers,
+                )
+            else:
+                self._ws = websocket.create_connection(ws_url, timeout=client.timeout_s)
+            self._ws.settimeout(0.5)
 
-        for name, target in (
-            ("avcs-rgb-capture", self._capture_loop),
-            ("avcs-rgb-sender", self._sender_loop),
-            ("avcs-vla-receiver", self._receiver_loop),
-        ):
-            thread = threading.Thread(target=target, name=name, daemon=True)
-            self._threads.append(thread)
-            thread.start()
+            for name, target in (
+                ("avcs-rgb-capture", self._capture_loop),
+                ("avcs-rgb-sender", self._sender_loop),
+                ("avcs-vla-receiver", self._receiver_loop),
+            ):
+                thread = threading.Thread(target=target, name=name, daemon=True)
+                self._threads.append(thread)
+                thread.start()
+        except Exception:
+            self.stop()
+            raise
 
     @property
     def error(self) -> Optional[BaseException]:
@@ -595,6 +608,13 @@ class ContinuousVLAFrameStream:
                 self._capture_wakeup.clear()
                 continue
 
+            if self._is_h264:
+                with self._metadata_lock:
+                    inflight_full = len(self._metadata) >= self._metadata_cap
+                if inflight_full:
+                    self._send_now.wait(interval)
+                    continue
+
             seq, frame, captured_at, motor_context = captured
             try:
                 height, width = frame.shape[:2]
@@ -633,11 +653,11 @@ class ContinuousVLAFrameStream:
                         )
                         self._force_idr.set()
                     want_idr = self._force_idr.is_set()
-                    if want_idr:
-                        self._force_idr.clear()
                     nal_bytes, is_key = self._h264_encoder.encode_frame(frame, force_idr=want_idr)
                     if not nal_bytes:
                         continue
+                    if want_idr and is_key:
+                        self._force_idr.clear()
                     self._h264_wire_seq += 1
                     fields.update({
                         "h264_seq": int(self._h264_wire_seq),
@@ -655,9 +675,10 @@ class ContinuousVLAFrameStream:
                     stored_source = jpeg
                 with self._metadata_lock:
                     self._metadata[seq] = (stored_source, captured_at, int(width), int(height), motor_context)
-                    while len(self._metadata) > self._metadata_cap:
-                        oldest = min(self._metadata)
-                        self._metadata.pop(oldest, None)
+                    if not self._is_h264:
+                        while len(self._metadata) > self._metadata_cap:
+                            oldest = min(self._metadata)
+                            self._metadata.pop(oldest, None)
                 with self._send_lock:
                     if self._ws is None:
                         break
@@ -691,13 +712,27 @@ class ContinuousVLAFrameStream:
                     with self._stats_lock:
                         self._stats["pli_requests_received"] += 1
                     continue
+                if response.get("type") == "cancelled":
+                    continue
                 seq = response.get("seq")
                 if type(seq) is not int or seq < 1:
                     with self._stats_lock:
                         self._stats["responses_unmatched"] += 1
                     continue
+                with self._latest_lock:
+                    cancelled_cutoff = self._cancelled_through_seq
+                if seq <= cancelled_cutoff or response.get("cancelled") is True:
+                    with self._metadata_lock:
+                        self._metadata.pop(seq, None)
+                    with self._stats_lock:
+                        self._stats["responses_cancelled"] += 1
+                    continue
                 with self._metadata_lock:
                     metadata = self._metadata.pop(seq, None)
+                    if metadata is not None:
+                        # The single inference worker coalesces older frames; clear superseded entries.
+                        for old_seq in [k for k in self._metadata if k < seq]:
+                            self._metadata.pop(old_seq, None)
                 if metadata is None:
                     # The source frame was evicted or the response is malformed;
                     # never let an unpaired action reach the capability gate.
@@ -755,6 +790,57 @@ class ContinuousVLAFrameStream:
                 self._set_error(exc)
                 return
 
+    def is_sequence_current(self, seq: int) -> bool:
+        """Recheck cancellation for a proposal already delivered to a consumer."""
+        with self._latest_lock:
+            return (
+                type(seq) is int and self._cancelled_through_seq < seq <= self._sequence
+                and not self._stop.is_set()
+            )
+
+    def cancel_pending(self, through_seq: Optional[int] = None) -> int:
+        """Full-duplex barge-in: abort queued/in-flight proposals up to ``through_seq``."""
+        with self._latest_lock:
+            if through_seq is not None and (type(through_seq) is not int or through_seq < 0):
+                raise ValueError("through_seq must be a non-negative integer")
+            target = self._sequence if through_seq is None else through_seq
+            self._cancelled_through_seq = max(self._cancelled_through_seq, target)
+            cutoff = self._cancelled_through_seq
+            if self._pending_decision is not None and self._pending_decision[0] <= cutoff:
+                self._pending_decision = None
+            if self._latest_capture is not None and self._latest_capture[0] <= cutoff:
+                self._latest_capture = None
+            self._capture_now.set()
+            self._send_now.set()
+
+        # Drain any stale queued responses already delivered locally.
+        kept: List[Dict[str, Any]] = []
+        while True:
+            try:
+                item = self._result_queue.get_nowait()
+            except queue.Empty:
+                break
+            if int(item.get("seq", 0)) > cutoff:
+                kept.append(item)
+        for item in kept[-1:]:
+            try:
+                self._result_queue.put_nowait(item)
+            except queue.Full:
+                pass
+
+        with self._metadata_lock:
+            for old_seq in [k for k in self._metadata if k <= cutoff]:
+                self._metadata.pop(old_seq, None)
+        with self._stats_lock:
+            self._stats["barge_in_cancels"] += 1
+
+        if self._is_h264:
+            payload = json.dumps({"type": "cancel", "through_seq": cutoff}).encode("utf-8").decode("utf-8")
+            with self._send_lock:
+                if self._ws is not None:
+                    self._ws.send(payload)
+        return cutoff
+
     def next_result(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         """One consumer. Requesting another decision skips any unexecuted proposal."""
         with self._latest_lock:
@@ -785,6 +871,10 @@ class ContinuousVLAFrameStream:
             if self._stop.is_set():
                 raise RuntimeError("Continuous VLA frame stream stopped")
             with self._latest_lock:
+                if result["seq"] <= self._cancelled_through_seq:
+                    with self._stats_lock:
+                        self._stats["responses_cancelled"] += 1
+                    continue
                 if result["capture_monotonic"] > self._last_motor_completion or result["response"].get("error"):
                     if result["response"].get("resolve_before_next") is True:
                         self._pending_decision = (result["seq"], result["capture_monotonic"])

@@ -158,11 +158,13 @@ class LatentOutcomeWorldModel(nn.Module):
 
     def encode_state(self, visual_state: torch.Tensor) -> torch.Tensor:
         """Project raw visual state (B, state_dim) into compact world-model latent space."""
-        return self.state_encoder(visual_state.float())
+        p = next(self.state_encoder.parameters())
+        return self.state_encoder(visual_state.to(device=p.device, dtype=p.dtype))
 
     def encode_query(self, query_state: torch.Tensor) -> torch.Tensor:
         """Project raw instruction/pointer query state (B, query_dim) into latent space."""
-        return self.query_encoder(query_state.float())
+        p = next(self.query_encoder.parameters())
+        return self.query_encoder(query_state.to(device=p.device, dtype=p.dtype))
 
     def _build_dynamics_vec(
         self,
@@ -210,6 +212,12 @@ class LatentOutcomeWorldModel(nn.Module):
             pred_progress=pred_progress,
         )
 
+    def _validate_action_indices(self, action_idx: torch.Tensor) -> torch.Tensor:
+        act = action_idx.long()
+        if act.numel() > 0 and bool(((act < 0) | (act >= self.num_actions)).any().item()):
+            raise ValueError(f"action_idx out of range [0, {self.num_actions})")
+        return act
+
     def forward(
         self,
         visual_state: torch.Tensor,
@@ -219,15 +227,18 @@ class LatentOutcomeWorldModel(nn.Module):
         prev_pixel_diff: Optional[torch.Tensor] = None,
     ) -> WorldModelPrediction:
         """Predict expected latent outcome under a soft action distribution or one-hot action."""
-        z_t = self.encode_state(visual_state)
-        q_t = self.encode_query(query_state)
+        z_t = self.encode_state(visual_state).float()
+        q_t = self.encode_query(query_state).float()
         b = z_t.shape[0]
         probs = action_probs.to(device=z_t.device, dtype=torch.float32)
         if probs.dim() == 1:
-            probs = F.one_hot(probs.long(), num_classes=self.num_actions).float()
+            probs = F.one_hot(self._validate_action_indices(probs), num_classes=self.num_actions).float()
         a_emb = torch.matmul(probs, self.action_embed.weight.float())
         dyn = self._build_dynamics_vec(target_xy, prev_pixel_diff, b, z_t.device)
-        return self._predict_from_action_emb(z_t, q_t, a_emb, dyn)
+        p_dtype = next(self.transition_trunk.parameters()).dtype
+        return self._predict_from_action_emb(
+            z_t.to(dtype=p_dtype), q_t.to(dtype=p_dtype), a_emb.to(dtype=p_dtype), dyn.to(dtype=p_dtype)
+        )
 
     def counterfactual_refine(
         self,
@@ -287,13 +298,14 @@ class LatentOutcomeWorldModel(nn.Module):
         threshold: Optional[float] = None,
     ) -> SurpriseReport:
         """Compare observed step-t visual state against step-(t-1)'s predicted latent state."""
-        z_obs = self.encode_state(observed_next_visual_state).detach()
+        z_obs = self.encode_state(observed_next_visual_state).float().detach()
         z_pred = predicted_next_z.to(device=z_obs.device, dtype=torch.float32).detach()
         if z_obs.shape != z_pred.shape:
             raise ValueError(f"Shape mismatch in compute_surprise: {z_obs.shape} vs {z_pred.shape}")
 
+        both_zero = (z_obs.norm(dim=-1) < 1e-6) & (z_pred.norm(dim=-1) < 1e-6)
         cos_sim = F.cosine_similarity(z_obs, z_pred, dim=-1, eps=1e-6).clamp(-1.0, 1.0)
-        cosine_surprise = 1.0 - cos_sim  # [0, 2]
+        cosine_surprise = torch.where(both_zero, torch.zeros_like(cos_sim), 1.0 - cos_sim)  # [0, 2]
         denom = z_obs.norm(dim=-1).clamp_min(1e-4)
         l2_surprise = (z_obs - z_pred).norm(dim=-1) / denom
         # Smoothly map cosine + relative L2 discrepancy into [0, 1].
@@ -326,7 +338,9 @@ class LatentOutcomeWorldModel(nn.Module):
         Targets (``next_visual_state``, ``target_next_change``, ``target_progress``) must
         describe the outcome of step ``t`` (never fed into the model input).
         """
-        action_onehot = F.one_hot(target_action_idx.long(), num_classes=self.num_actions).float()
+        action_onehot = F.one_hot(
+            self._validate_action_indices(target_action_idx), num_classes=self.num_actions
+        ).float()
         pred = self.forward(
             visual_state_t,
             query_state_t,
@@ -407,6 +421,7 @@ class TopologicalPointerConsensus(nn.Module):
         yy, xx = torch.meshgrid(coords, coords, indexing="ij")
         # Peak kernel weight = 1.0 so local sum equals true probability mass inside mode footprint.
         g = torch.exp(-(xx**2 + yy**2) / (2.0 * self.sigma**2))
+        self._kernel_sum = float(g.sum().item())
         self.register_buffer("mass_kernel", g.view(1, 1, self.kernel_size, self.kernel_size), persistent=False)
 
     def forward(
@@ -482,12 +497,12 @@ class TopologicalPointerConsensus(nn.Module):
         dx_norm = gx.unsqueeze(0) - cx.view(b, 1, 1)
         dy_norm = gy.unsqueeze(0) - cy.view(b, 1, 1)
         var_norm = (probs.squeeze(1) * (dx_norm**2 + dy_norm**2)).sum(dim=(1, 2))
-        # Divide by max half-diagonal (~0.707) so uniform 2D spread maps near ~0.58 -> ~0.82.
-        spatial_spread = (torch.sqrt(var_norm.clamp_min(0.0)) / math.sqrt(0.5)).clamp(0.0, 1.0)
+        # Add epsilon inside sqrt to avoid NaN gradient on 1-hot peaks (var_norm == 0).
+        spatial_spread = (torch.sqrt(var_norm.clamp_min(0.0) + 1e-12) / math.sqrt(0.5)).clamp(0.0, 1.0)
 
         # 6. Degeneracy detection (non-finite, zero sum, or near-uniform across entire grid).
-        uniform_mass = min(1.0, float(kernel.sum().item()) / max(1.0, float(h * w)))
-        is_uniform = mode_mass <= max(self.min_mass_floor, uniform_mass * 2.5)
+        uniform_mass = min(1.0, self._kernel_sum / max(1.0, float(h * w)))
+        is_uniform = mode_mass <= max(self.min_mass_floor, min(0.30, uniform_mass * 2.5))
         is_degenerate = (~finite_mask) | (~valid_sum) | is_uniform
         is_ambiguous = (~is_degenerate) & (secondary_mass >= self.ambiguity_ratio * mode_mass.clamp_min(1e-6))
 
@@ -545,6 +560,7 @@ class _SessionExpectation:
     prev_visual_z: Optional[torch.Tensor]
     consecutive_surprises: int = 0
     visual_stagnation_count: int = 0
+    observed: bool = False
 
 
 class CPACSessionTracker:
@@ -604,6 +620,10 @@ class CPACSessionTracker:
         d_clean = max(0.0, min(1.0, d_clean))
         actual_changed = d_clean > self.change_threshold
 
+        if observed_visual_state.ndim >= 2 and observed_visual_state.shape[0] != 1:
+            raise ValueError(
+                f"CPACSessionTracker expects batch_size=1, got {tuple(observed_visual_state.shape)}"
+            )
         prior = self._sessions.get(session_id)
         if prior is None:
             return StepOutcomeCheck(
@@ -620,6 +640,9 @@ class CPACSessionTracker:
                 unexpected_outcome=False,
                 recommended_fallback="continue",
             )
+        # Refresh LRU recency.
+        self._sessions.pop(session_id, None)
+        self._sessions[session_id] = prior
 
         actual_f = 1.0 if actual_changed else 0.0
         change_mismatch = abs(prior.expected_change_prob - actual_f)
@@ -652,10 +675,15 @@ class CPACSessionTracker:
             else:
                 stagnant = True
 
-        consec = (prior.consecutive_surprises + 1) if unexpected else 0
-        stag_cnt = (prior.visual_stagnation_count + 1) if stagnant else 0
-        prior.consecutive_surprises = consec
-        prior.visual_stagnation_count = stag_cnt
+        if not prior.observed:
+            consec = (prior.consecutive_surprises + 1) if unexpected else 0
+            stag_cnt = (prior.visual_stagnation_count + 1) if stagnant else 0
+            prior.consecutive_surprises = consec
+            prior.visual_stagnation_count = stag_cnt
+            prior.observed = True
+        else:
+            consec = prior.consecutive_surprises
+            stag_cnt = prior.visual_stagnation_count
 
         if consec >= self.max_consecutive_surprises or stag_cnt >= self.max_stagnation_steps:
             fallback = "stop_and_escalate"
@@ -690,6 +718,12 @@ class CPACSessionTracker:
         prev_pixel_diff: Optional[float] = None,
     ) -> WorldModelPrediction:
         """Store step-t action's expected outcome to verify when step-(t+1) arrives."""
+        if visual_state.ndim >= 2 and visual_state.shape[0] != 1:
+            raise ValueError(f"CPACSessionTracker expects batch_size=1, got {tuple(visual_state.shape)}")
+        if not (0 <= int(action_idx) < self.world_model.num_actions):
+            raise ValueError(
+                f"action_idx {action_idx} out of range [0, {self.world_model.num_actions})"
+            )
         prev = self._sessions.get(session_id)
         consec = prev.consecutive_surprises if prev is not None else 0
         stag = prev.visual_stagnation_count if prev is not None else 0

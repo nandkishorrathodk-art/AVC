@@ -366,16 +366,27 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
     action_focal_gamma = float(focal_gamma_raw) if focal_gamma_raw else 0.0
     recency_decay_raw = source.get("AVCS_STEP4_MEMORY_RECENCY_DECAY", "").strip()
     memory_recency_decay = float(recency_decay_raw) if recency_decay_raw else 1.0
+    profile = source.get("AVCS_STEP4_PROFILE", "").strip().lower()
+    if profile and profile not in {"v7"}:
+        raise ValueError(f"Unsupported AVCS_STEP4_PROFILE={profile!r} (expected 'v7' or empty)")
+    is_v7 = profile == "v7"
     residual_decay_raw = source.get("AVCS_STEP4_TEMPORAL_RESIDUAL_DECAY", "").strip()
-    temporal_residual_decay = float(residual_decay_raw) if residual_decay_raw else 1.0
-    normalize_masked_loss = source.get("AVCS_STEP4_NORMALIZE_MASKED_LOSS", "0").strip().lower() in {
+    temporal_residual_decay = float(residual_decay_raw) if residual_decay_raw else (0.6 if is_v7 else 1.0)
+    normalize_masked_loss = source.get("AVCS_STEP4_NORMALIZE_MASKED_LOSS", "1" if is_v7 else "0").strip().lower() in {
         "1", "true", "yes", "on"
     }
-    enable_stp_aux = source.get("AVCS_STEP4_ENABLE_STP_AUX", "0").strip().lower() in {
+    enable_stp_aux = source.get("AVCS_STEP4_ENABLE_STP_AUX", "1" if is_v7 else "0").strip().lower() in {
         "1", "true", "yes", "on"
     }
     weight_stp_aux_raw = source.get("AVCS_STEP4_WEIGHT_STP_AUX", "").strip()
     weight_stp_aux = float(weight_stp_aux_raw) if weight_stp_aux_raw else 0.25
+    bbox_hw_raw = source.get("AVCS_STEP4_WINDOWS_BBOX_HALF_WIDTH", "").strip()
+    windows_bbox_half_width = float(bbox_hw_raw) if bbox_hw_raw else 0.015
+    pointer_kl_raw = source.get("AVCS_STEP4_WEIGHT_POINTER_KL", "").strip()
+    weight_pointer_kl = float(pointer_kl_raw) if pointer_kl_raw else (0.25 if is_v7 else 0.0)
+    hf_preserve_native_res = source.get("AVCS_STEP4_HF_PRESERVE_NATIVE_RES", "1" if is_v7 else "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
     weight_vr_raw = source.get("AVCS_STEP4_WEIGHT_VERIFIABLE_REWARD", "").strip()
     weight_verifiable_reward = float(weight_vr_raw) if weight_vr_raw else 0.0
     sigma_raw = source.get("AVCS_STEP4_REWARD_DISTANCE_SIGMA", "").strip()
@@ -420,6 +431,10 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         raise ValueError("AVCS_STEP4_WEIGHT_VERIFIABLE_REWARD must be >= 0")
     if reward_distance_sigma < 0.0:
         raise ValueError("AVCS_STEP4_REWARD_DISTANCE_SIGMA must be >= 0")
+    if weight_pointer_kl < 0.0:
+        raise ValueError("AVCS_STEP4_WEIGHT_POINTER_KL must be >= 0")
+    if not 0.005 <= windows_bbox_half_width <= 0.10:
+        raise ValueError("AVCS_STEP4_WINDOWS_BBOX_HALF_WIDTH must be in [0.005, 0.10]")
 
     options = [
         "--lora-layers", str(lora_layers),
@@ -451,6 +466,12 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         options.append("--normalize-masked-loss")
     if enable_stp_aux:
         options.extend(["--enable-stp-aux", "--weight-stp-aux", str(weight_stp_aux)])
+    if is_v7 or bbox_hw_raw:
+        options.extend(["--windows-bbox-half-width", str(windows_bbox_half_width)])
+    if weight_pointer_kl > 0.0:
+        options.extend(["--weight-pointer-kl", str(weight_pointer_kl)])
+    if hf_preserve_native_res:
+        options.append("--hf-preserve-native-res")
     if weight_verifiable_reward > 0.0:
         options.extend([
             "--weight-verifiable-reward", str(weight_verifiable_reward),
@@ -485,6 +506,9 @@ def build_step4_training_options(env: dict[str, str] | None = None) -> tuple[dic
         "normalize_masked_loss": normalize_masked_loss,
         "enable_stp_aux": enable_stp_aux,
         "weight_stp_aux": weight_stp_aux,
+        "windows_bbox_half_width": windows_bbox_half_width,
+        "weight_pointer_kl": weight_pointer_kl,
+        "hf_preserve_native_res": hf_preserve_native_res,
         "weight_verifiable_reward": weight_verifiable_reward,
         "reward_distance_sigma": reward_distance_sigma,
         "exclude_mouse_move_spatial_loss": exclude_mouse_move_spatial,
@@ -582,6 +606,7 @@ def main() -> None:
         flush=True,
     )
 
+    tf_ver = os.environ.get("AVCS_TRANSFORMERS_VERSION", "4.51.3").strip()
     subprocess.run(
         [
             sys.executable,
@@ -589,10 +614,10 @@ def main() -> None:
             "pip",
             "install",
             "-q",
-            "transformers>=4.45.0",
+            f"transformers=={tf_ver}",
             "accelerate",
             "datasets",
-            "qwen-vl-utils",
+            "qwen-vl-utils==0.0.8",
             "torchvision",
             "pyyaml",
             "pyarrow",
@@ -634,13 +659,27 @@ def main() -> None:
         subprocess.run(["git", "log", "-1", "--format=%H%n%s"], check=True)
 
     ms_ref_ready = "/tmp/GUI-Actor/src/gui_actor/modeling_qwen25vl.py"
+    gui_actor_ref = os.environ.get("AVCS_GUI_ACTOR_REF", "").strip()
     if not os.path.isfile(ms_ref_ready):
         if os.path.exists("/tmp/GUI-Actor"):
             shutil.rmtree("/tmp/GUI-Actor", ignore_errors=True)
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", "/tmp/GUI-Actor"],
-            check=True,
-        )
+        if gui_actor_ref:
+            subprocess.run(
+                ["git", "clone", "https://github.com/microsoft/GUI-Actor.git", "/tmp/GUI-Actor"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", "/tmp/GUI-Actor", "checkout", gui_actor_ref], check=True)
+        else:
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/microsoft/GUI-Actor.git", "/tmp/GUI-Actor"],
+                check=True,
+            )
+    pinned_ga = subprocess.run(
+        ["git", "-C", "/tmp/GUI-Actor", "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    if pinned_ga.returncode == 0 and pinned_ga.stdout.strip():
+        print(f"[GUI-ACTOR-SRC] Using GUI-Actor commit {pinned_ga.stdout.strip()}", flush=True)
 
     use_teacher_factory = os.environ.get("AVCS_STEP4_USE_TEACHER_FACTORY", "0").strip().lower() in {
         "1", "true", "yes", "on"

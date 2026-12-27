@@ -13,6 +13,24 @@ from avcs.data.prepare_vla_dataset import (
 )
 
 
+def test_recorder_curation_keeps_menu_click_and_dismissal():
+    from dataclasses import replace
+    from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, TrajectoryCleaner
+
+    click = LeRobotV3TrajectoryEpisode(
+        episode_id="menu", step_index=0, video_frame_index=0, frame_present_ns=100,
+        action_event_ns=200, screen_width=800, screen_height=600, action_kind=1,
+    )
+    key = replace(click, step_index=1, action_event_ns=250, action_kind=6)
+    for label, ids in [("esc", [27]), ("escape", [41]), ("", [29])]:
+        dismiss = replace(key, typed_text=label, hotkey_ids=ids)
+        assert TrajectoryCleaner.clean_trajectory([click, dismiss]) == [click, dismiss]
+    undo = replace(key, action_event_ns=300, typed_text="Ctrl+Z")
+    assert TrajectoryCleaner.quarantine_misclicks([click, undo]) == ([], 2)
+    typed = replace(key, action_kind=7, typed_text="a")
+    assert TrajectoryCleaner.quarantine_misclicks([click, typed, undo]) == ([click, typed, undo], 0)
+
+
 def test_contamination_firewall_blocks_showdown_dev(tmp_path):
     # Create fake held-out CSV
     fake_csv = tmp_path / "fake_held_out.csv"

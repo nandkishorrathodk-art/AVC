@@ -3095,11 +3095,19 @@ class TestShowdownBenchmark(unittest.TestCase):
             self.assertEqual(len(failure_files), 0, "Completed dry run must NOT be logged to failures/ directory")
 
     def test_complete_with_urllib_fallback(self):
-        """Verifies CustomLLMClient.complete works via urllib fallback when session is None."""
-        client = CustomLLMClient(
+        """Verifies CustomLLMClient.complete works via urllib fallback on local endpoints and blocks cloud URLs."""
+        blocked = CustomLLMClient(
             endpoint="https://api.frontier.ai/v1/chat/completions",
             api_key="sk-test",
             model="gpt-4o",
+        )
+        blocked.session = None
+        self.assertEqual(blocked.complete(system_prompt="system", user_prompt="user"), "")
+
+        client = CustomLLMClient(
+            endpoint="http://127.0.0.1:8000/v1/chat/completions",
+            api_key="local-test",
+            model="local-vla",
         )
         client.session = None  # Force urllib fallback
 
@@ -5751,7 +5759,7 @@ class TestPhase4BehavioralCloningAndDAgger(unittest.TestCase):
         # Action normalization
         self.assertEqual(normalize_open_source_action("left_click"), 0)
         self.assertEqual(normalize_open_source_action("click"), 0)
-        self.assertEqual(normalize_open_source_action("press_key"), 7)
+        self.assertEqual(normalize_open_source_action("press_key"), 6)
         self.assertEqual(normalize_open_source_action(5), 5)
 
         # Mixture dataset ingestion

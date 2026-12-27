@@ -9,7 +9,7 @@ import torch
 from avcs.models.vla_cortex import PureRGBVLAPolicy
 from avcs.runtime.vla_profiler import profile_vla_stateful_session
 from avcs.train.trt_export import TRTExportConfig, export_and_verify_trt_plan
-from benchmarks.benchmark_lerobot_v3_loader import (
+from benchmarks.bench_lerobot_v3_loader import (
     run_lerobot_v3_loader_benchmark,
     verify_lerobot_patch_invariants,
 )

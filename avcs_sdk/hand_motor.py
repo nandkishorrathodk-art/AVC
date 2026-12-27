@@ -232,7 +232,13 @@ class CornerBreakoutFailSafe:
             raise SafetyBreakoutException("Fail-safe engaged: cursor moved to corner breakout region.")
 
         hit, corner_name = self.is_corner(
-            pixel_x, pixel_y, screen_width, screen_height, self.corner_margin_px
+            pixel_x,
+            pixel_y,
+            screen_width,
+            screen_height,
+            self.corner_margin_px,
+            exclude_top_right=self.exclude_top_right,
+            exclude_bottom_left=self.exclude_bottom_left,
         )
         if hit:
             self.trigger(corner_name, pixel_x, pixel_y)
@@ -389,6 +395,10 @@ class HandMotor:
 
         if sys.platform != "win32":
             return
+
+        if self.failsafe.poll_hardware():
+            self._latched = True
+            raise RuntimeError("Fail-safe engaged: cursor moved to corner breakout region.")
 
         w, h = CornerBreakoutFailSafe.get_screen_dimensions()
 
@@ -600,6 +610,7 @@ class HandMotor:
                 if self.failsafe.poll_hardware() or self._latched or self.failsafe.is_latched:
                     self._latched = True
                     return False
+                self._check_stream_pointer(pt)
                 self.set_cursor_pos(pt[0], pt[1])
                 time.sleep(self.step_duration_ms / 1000.0)
             self.set_cursor_pos(end_x, end_y)
@@ -681,7 +692,11 @@ class HandMotor:
 
     def key(self, key_name: str) -> bool:
         """Presses a single key or '+'-delimited key chord (e.g. 'enter', 'ctrl+s')."""
-        parts = [p.strip() for p in str(key_name).split("+") if p.strip()]
+        raw = str(key_name)
+        if raw == " " or raw == "+":
+            parts = [raw]
+        else:
+            parts = [p.strip() for p in raw.split("+") if p.strip()]
         if not parts:
             return False
         if len(parts) > 1:
@@ -752,17 +767,21 @@ class HandMotor:
 
         for char in text:
             self._check_failsafe()
+            if self.stream_guard is not None and not self.stream_guard():
+                return False
             vk = _VkKeyScanW(ord(char))
             if vk != -1:
                 key_code = vk & 0xFF
                 shift = (vk >> 8) & 1
                 if shift:
                     _keybd_event(0x10, 0, 0, 0)
-                _keybd_event(key_code, 0, 0, 0)
-                time.sleep(0.02)
-                _keybd_event(key_code, 0, 2, 0)
-                if shift:
-                    _keybd_event(0x10, 0, 2, 0)
+                try:
+                    _keybd_event(key_code, 0, 0, 0)
+                    time.sleep(0.02)
+                    _keybd_event(key_code, 0, 2, 0)
+                finally:
+                    if shift:
+                        _keybd_event(0x10, 0, 2, 0)
             time.sleep(np.random.uniform(0.7, 1.3) * base_delay)
         return True
 
@@ -816,9 +835,14 @@ class HandMotor:
                 np.abs(diff_buf, out=diff_buf)
                 energy = float(np.sum(diff_buf)) * inv_norm
             else:
-                post_roi = post_crop.astype(np.float32)
-                diff = np.abs(post_roi - pre_roi) / 255.0
-                energy = float(np.mean(diff))
+                min_h = min(post_crop.shape[0], pre_roi.shape[0])
+                min_w = min(post_crop.shape[1], pre_roi.shape[1])
+                if min_h > 0 and min_w > 0 and post_crop.ndim == pre_roi.ndim and post_crop.shape[2:] == pre_roi.shape[2:]:
+                    post_roi = post_crop[:min_h, :min_w].astype(np.float32)
+                    diff = np.abs(post_roi - pre_roi[:min_h, :min_w]) / 255.0
+                    energy = float(np.mean(diff))
+                else:
+                    energy = 0.0
 
             if energy > max_diff:
                 max_diff = energy

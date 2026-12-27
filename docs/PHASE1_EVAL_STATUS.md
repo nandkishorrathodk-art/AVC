@@ -308,7 +308,7 @@ additional fine-tuning or 500-episode recording:
   `501,760 px` (`799 ms` P50) and **`73.0%` strict / `80.0% @15px`** at
   `1,003,520 px` (`1,673 ms` P50), confirming that the Step-4 Stage-2 `19.75%` /
   `24%` collapse came from fine-tuning drift rather than base pointer weights.
-- **AIC Cloud RTX 4090 Full `557`-Sample Confirmatory Sweep (`option-a-p0-fixes` @ `ce03de5`, eager `BF16`, SDPA fallback, `runs/rtx4090_557.json`, `benchmark_cloud_gpu_option_a.py --preset l4-gate-a1 --no-compile --eval-limit -1`):**
+- **AIC Cloud RTX 4090 Full `557`-Sample Confirmatory Sweep (`option-a-p0-fixes` @ `ce03de5`, eager `BF16`, SDPA fallback, `runs/rtx4090_557.json`, `bench_cloud_gpu_option_a.py --preset l4-gate-a1 --no-compile --eval-limit -1`):**
   - `501,760 px` (`~640` tokens): **`54.94%` strict** (`95% CI [50.79%, 59.02%]`), **`65.71% @15px`**, warm **`P50 154.68 ms` / `P95 155.16 ms`**, WS `/ws/act` `P95 164.48 ms` (`7,549.89 MB` VRAM).
   - `752,640 px` (`~960` tokens): **`60.50%` strict** (`95% CI [56.38%, 64.48%]`), **`68.40% @15px`**, warm **`P50 239.06 ms` / `P95 239.50 ms`**, WS `/ws/act` `P95 246.54 ms` (`7,618.11 MB` VRAM).
   - `1,003,520 px` (`~1,280` tokens): **`63.55%` strict** (`95% CI [59.48%, 67.45%]`), **`71.63% @15px`**, warm **`P50 337.20 ms` / `P95 337.55 ms`**, WS `/ws/act` `P95 342.15 ms` (`7,683.81 MB` VRAM).
@@ -347,3 +347,66 @@ After fixing three Stage-2 training/model bottlenecks in `e0418b7` (current-scre
   - **Best checkpoint (`Epoch 5`, `gui_actor_step6_2_best.pt`, `131` tensors, `sha256=643de25e619e059fef5c12809fcc2b262f423bf72144fb27089e657f524c37d4`):**
     - **`Showdown-100` Dev (`1,003,520 px`, T4 FP16, non-confirmatory):** **`68.00%` strict** (`68/100`, Wilson 95% CI `[58.34%, 76.33%]`) | **`77.00% @15px`**; sharpened `62.00%` (`79.00% @15px`); soft `49.00%` (`58.00% @15px`); mean latency `1,776.30 ms` (`P50 1,769.81 ms`, `P90 1,805.31 ms`). Full-557 dev eval still pending.
     - **Held-out real Windows 11 (`overfit_check --steps 0 --max-samples 200`, `13` unseen episodes):** `FAIL`, `action_acc=33.50%` (`macro=34.42%`), `sharp_bbox=49.12%`, `subpixel_bbox=49.12%`. Per-class: `hotkey 12/12` (`hid_acc=75.0%`, `mod_acc=91.67%`), `type_text 8/8`, `stop 1/2`, `wait 29/54`, `left_click 17/42`, `right_click 0/3`, `double_click 0/7`, `mouse_move 0/53`, `drag_start 0/9` (`drag_wp_l1=0.1636`, `ep_l1=0.2356`), `scroll 0/10` (`scroll_l1=0.2559`). Epoch 5 `[GUARD-EVAL]` on all `206` steps scored `46.60%` (`96/206`, `macro_recall=38.20%`). Rare-action coverage (`right_click`, `double_click`, `drag_start`, `scroll`, `stop`) remains the main blocker.
+
+## Historical V14 Gate A3 Sequential Evaluation (retrieved during audit)
+
+The completed Kaggle kernel `nandkishorrathod/avcs-step-4-windows-gate-3-sequential-evaluation`
+returned `runs/kaggle_gate3_sequential_latest/windows_gate3_sequential.json`.
+It evaluated the loaded v14 checkpoint (`sha256=44d569ee3f00b2d32a4b174e58d561e738943e4a6c6af35479e74f7f3d024392`)
+in inference-only mode across 16 episodes and 1,042 steps. All 10 primitives
+were present, but performance failed Gate A3: action accuracy `38.29%`, macro
+recall `24.16%`, interaction accuracy `21.14%` (`26/123`), sharp bbox `26.96%`,
+and subpixel bbox `26.74%`. Recall was `left_click 4/52`, `right_click 0/6`,
+`double_click 0/9`, `mouse_move 321/827`, `drag_start 0/11`, `scroll 1/11`,
+`hotkey 4/9`, `type_text 17/20`, `wait 52/92`, and `stop 0/5`.
+`gate3_passed=false` is explicit in the JSON.
+
+The evaluation episodes are disjoint from checkpoint training episodes, but
+they match every checkpoint validation episode (`evaluation_validation_overlap`
+contains all 16 IDs). Treat this as a held-out-from-training diagnostic, not an
+independent final test. Payload metrics were drag waypoint L1 `0.1442`, endpoint
+L1 `0.2026`, scroll delta L1 `0.3203`, HID accuracy `88.89%`, and modifier
+accuracy `77.78%` on their small class supports. The result does not close A3.
+It shows low recall for several action classes. A prior-context sensitivity
+experiment can test one possible explanation. A final gate evaluation still
+requires independent held-out evidence. Raw output is retained under
+`runs/kaggle_gate3_sequential_latest/`.
+
+Correction to the earlier audit claim: the downloaded report's checkpoint
+metadata contains epoch and split identifiers, but no training prior-context or
+action-suffix setting. Current trainer code writes `windows_prior_context="motor"`.
+That does not establish what trained v14. The report establishes only that its
+evaluation used `recorded` context and disabled suffixes. A training/evaluation
+mismatch remains unverified. Action suffixes stay disabled to avoid supplying
+target payloads through the prompt.
+
+## V14 Motor-Context Diagnostic Submission
+
+To investigate sensitivity to prior context, the same private Gate 3 kernel
+was updated to use `--eval-prior-context motor` while retaining the exact v14
+checkpoint SHA, 16 evaluation episodes, 1,042 steps, seed, pixel budget, and
+disabled action suffix. The staged evaluator source digest is
+`dac27bc9982d007ab7dc2a6528d1517d0c50692316a615faa610199452995ec7`. Kaggle
+accepted version 7. That version subsequently failed before inference with
+`Expected one pinned evaluator source archive`. The source dataset had not been
+updated before submission. A first upload retry failed on a relative-path issue
+in the Kaggle CLI. Uploading with an absolute path succeeded, and the dataset now
+reports `ready`. Version 8 was submitted before that successful upload completed
+and is queued at the latest check. Its mounted source version remains unverified.
+
+The historical report used evaluator digest
+`075b45a5927d45ab81fb069f6cde778111fd1d10bb4e08df557101711aad414a`, which differs
+from the staged source above. Comparing those runs alone cannot isolate the
+effect of prior context. A valid paired diagnostic must evaluate both `recorded`
+and `motor` on the same source and environment. Neither arm constitutes fresh
+test-set evidence. No new GPU performance or accuracy result is available.
+
+The runner now supports both diagnostic arms in fresh subprocesses within one
+job. Protocol verification checks the requested context in each arm and rejects
+the opposite context. The updated runner suite passed 22 tests. The historical
+JSON also passes the recorded-context protocol check. The downloaded source
+dataset revision matches the staged archive's recomputed digest. Prepared files
+are in `runs/kaggle_step4_v14_paired_context_ready/`, with preflight evidence in
+`runs/staff_audit/paired_context_preflight.json`. This paired job has not been
+submitted while version 8 remains queued. Its prepared source is fixed to
+`dac27bc9982d007ab7dc2a6528d1517d0c50692316a615faa610199452995ec7`.

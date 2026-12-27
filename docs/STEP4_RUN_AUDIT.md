@@ -1,6 +1,305 @@
 # Step 4 Windows Stage 2 run audit
 
+## Completed action-geometry experiment
+
+Downloaded reports from `nandkishorrathod/avcs-win11-action-geometry-train`
+match source `2f7b41b5824cf2f7374e64f6ba7fef2adb7431ded2dfb760be013170ac4caa42`
+and epoch 4 checkpoint
+`851d1440cf030607dd5bf0a825df914b3d2a3688783852a08f0c91b5ffd5fef5`.
+The validation episode IDs, 821 frame counts, RGB coverage, action supports,
+752,640 pixel budget, motor prior context and held-out checks match the
+preceding move-cap/action-balance report.
+
+| Offline measure | Move-cap run | Geometry run |
+|---|---:|---:|
+| Action accuracy | 37.39% | 49.09% |
+| Interaction accuracy | 34/105 | 39/105 |
+| Left-click recall | 18/36 | 24/36 |
+| Move labels predicted as left click | 260/576 | 82/576 |
+| Move labels predicted as any click | 280/576 | 84/576 |
+| WAIT labels predicted as any click | 31/140 | 32/140 |
+| Hotkey recall | 2/22 | 1/22 |
+| Typing action recall | 13/15 | 12/15 |
+| STOP recall | 0/6 | 0/6 |
+| Showdown-100 Dev strict / within 15 px | 63% / 72% | 69% / 77% |
+
+The geometry recipe also changes loss weights, focal loss, gradient routing
+and memory decay, so these outcomes cannot isolate the contribution of any
+one component. Right click is 1/3, double click 0/5 and drag 0/9. The full
+checkpoint file has not yet been independently hashed locally. Gate A3 remains
+open. Showdown model-call P50 is 1,681.72 ms on T4 at 1,003,520 pixels.
+
+The updated serving-compatible source was uploaded privately as
+`nandkishorrathod/avcs-action-geometry-verified-source`. Its additional
+training kernel was never pushed because the completed geometry run arrived.
+Next work should target STOP, hotkey and rare action failures using this
+fixed split, while tracking false clicks on true WAIT labels.
+
+## Action geometry serving compatibility
+
+The locally staged action-geometry experiment enables an additional visual
+and cursor-geometry action head and memory recency decay. The cloud engine
+now reconstructs both from checkpoint metadata. It also recognizes geometry
+weights when older metadata omits the enable flag, and rejects an incomplete
+geometry state. The OpenVINO path rejects these new configurations until it
+implements the same forward computation.
+
+A small CPU checkpoint with nonzero geometry-head weights reproduces the
+training model's action logits through the production loader over three
+successive frames. The test also rejects a checkpoint missing a geometry
+tensor. This verifies serialization and serving compatibility. Desktop
+accuracy for the new architecture remains unmeasured.
+
+The completed inverse-weight run capped per-class weights at 15. With its
+training counts, STOP has nominal weighted label mass 150, right click 330,
+double click 345 and drag 405, while each uncapped class has mass 806.
+These products describe loss coefficients before gradients and clipping.
+They do not establish the cause of zero rare-action recall. The staged
+geometry/focal-loss recipe changes multiple settings and must be reported
+as an exploratory architecture experiment.
+
+## 119-episode move-cap and action-balance run
+
+The supplied log and downloaded JSON from
+`nandkishorrathod/avcs-win11-move-cap-action-balance-train` identify source
+`3a0909d52f2bae82f5b18e691c21cd8cc84bca344124e192bce27297dba4fa87`
+and epoch 4 checkpoint
+`07cc4c9bda215d197457c9054e3bbf4db918f5c72421fa61603511835729a5c5`.
+The Windows report SHA-256 is
+`e612260fa7d56e8f13a9aae883871cc93cd3e54c3b0ec4b14d15a09351569c76`.
+Its class supports and all 821 frame counts across 17 validation episodes
+match the local 119-episode corpus Parquet. The full checkpoint archive for
+this run has not yet been verified locally.
+
+On these 821 steps, action accuracy is 37.39%, macro recall 23.62%,
+interaction accuracy 34/105 (32.38%), and left click recall 18/36.
+Mouse moves produced 260 left clicks, 19 double clicks and 1 right click
+across 576 labels. True WAIT labels produced 29 left clicks and 2 double
+clicks across 140 labels. Right click, double click, drag and STOP recalls
+are respectively 0/3, 0/5, 0/9 and 0/6. Showdown-100 Dev is 63% strict,
+72% within 15 px, with model-call P50 1,657.01 ms at 1,003,520 pixels.
+
+The corpus, split, previous-action context, epoch count and loss settings
+all differ from V15. Five former V14 validation episodes appear in this
+run's training IDs. Comparing the reported percentages as a controlled
+improvement would confound those changes.
+
+The trainer now accepts `--windows-validation-ids`, a JSON list of fixed
+episode IDs, wired through `AVCS_STEP4_VALIDATION_IDS`. The list takes
+precedence over split generation for sequential Windows training.
+Missing IDs, duplicate IDs, absent training support and contaminated resume
+checkpoints fail before training. The 17 current IDs are saved in
+`runs/kaggle_move_balance_results/locked_validation_ids.json`.
+Future trials can retain this split while varying a training setting.
+The current candidate still requires better discrimination of movement,
+clicking and stopping before live deployment.
+
+## V15 click and WAIT experiment (2026-12-22)
+
+Kaggle completed three epochs on pinned source
+`36e95082d497d77eba411957ad21658a93c1a95dcbc7c415d70bfc50ba0fda67`.
+The epoch 3 selected checkpoint is
+`ba10342d89f1589ce9d7423a9444bd671082233d5f6862c182eb5f7193037bf5`.
+Both Windows reports cover the same 16 held-out episodes, all 1,042 decoded
+nonuniform RGB frames, 752,640 pixels and recorded prior context.
+
+| Offline measure | V14 corrected | V15 |
+|---|---:|---:|
+| All action labels correct | 399/1,042 | 170/1,042 |
+| Interaction labels correct (excludes move and wait) | 26/123 | 47/123 |
+| Left clicks correct | 4/52 | 23/52 |
+| True left click predicted as WAIT | 31/52 | 21/52 |
+| True move predicted as left click | 81/827 | 364/827 |
+| True WAIT predicted as a click | 7/92 | 17/92 |
+| True WAIT predicted as WAIT | 52/92 | 38/92 |
+| True STOP predicted as STOP | 0/5 | 0/5 |
+| Macro action recall | 24.16% | 24.64% |
+| Showdown Dev subpixel strict / within 15 px (100 samples) | 68% / 73% | 65% / 73% |
+
+V15 Showdown model-call P50 was 1,912.03 ms on T4 at 1,003,520 pixels.
+The offline action counts precede local authorization and motor execution.
+Keep V15 as an experiment. Gate A3 remains open. The training log confirms
+that 62 repeat WAIT rows were removed. The train-only Parquet audit counted
+3,633 moves across 93 episodes. Step 4 retained 279 moves and all 353 left
+clicks. The next controlled sampling comparison should test preserving more
+pre-click approach moves, measuring both missed and spurious clicks on the
+same split. A train-only count with the original 93 IDs fixed yields 279,
+555, 732 and 1,076 move rows at caps of 3, 6, 8 and 12 per episode.
+These are data counts. No alternative cap has been trained in this experiment.
+Several training settings changed since V14, so this run cannot
+isolate the effect of WAIT deduplication.
+
+Matching predictions to held-out Parquet event times by episode and step, only
+6 of the 364 move-to-left-click errors had any recorded left click in the next
+500 ms of that episode. This look-ahead is for offline error analysis only.
+The production model receives no future events.
+
+## Corrected V14 Windows evaluation (2026-12-21)
+
+The user approved one V14 evaluation-only GPU run. Kaggle accepted
+[kernel version 6](https://www.kaggle.com/code/nandkishorrathod/avcs-step-4-windows-gate-3-sequential-evaluation) and
+reported `COMPLETE`. Its
+[private source dataset](https://www.kaggle.com/datasets/nandkishorrathod/avcs-step4-v14-rgb-eval-source)
+reported ready with the expanded source tree. The run pins evaluator source
+SHA-256 `075b45a5927d45ab81fb069f6cde778111fd1d10bb4e08df557101711aad414a`
+and V14 checkpoint SHA-256
+`44d569ee3f00b2d32a4b174e58d561e738943e4a6c6af35479e74f7f3d024392`.
+The downloaded `runs/kaggle_step4_v14_corrected_v6/windows_gate3_sequential.json`
+(SHA-256 `f7c89ede7edbea35df834fa76e9cd77853782cffb99c578201a95e1505cfe104`)
+passed the staged evaluator's provenance, split, RGB coverage and confusion
+matrix checks. This offline run used all 1,042 steps across 16 held-out
+episodes, 752,640 pixels, recorded previous context and zero training steps.
+
+| Ground-truth action | Correct / support |
+|---|---:|
+| Left click | 4/52 |
+| Right click | 0/6 |
+| Double click | 0/9 |
+| Mouse move | 321/827 |
+| Drag start | 0/11 |
+| Scroll | 1/11 |
+| Hotkey | 4/9 |
+| Type text | 17/20 |
+| Wait | 52/92 |
+| Stop | 0/5 |
+
+Overall action accuracy was 399/1,042 (38.29%) and macro recall was 24.16%.
+On the 123 interaction steps excluding move and wait, 26 were correct
+(21.14%) and 59 were predicted as wait, including 31 of 52 left clicks.
+Action-label accuracy measures neither executed actions nor typed contents.
+
+Across 905 spatial labels, sharp/subpixel hit rates were 26.96%/26.74%
+inside a box extending 0.035 of screen width and height on either side of
+the recorded target. On the 67 click rows (left/right/double), the sharp
+point hit that box 66 times, fell within 15 px of the target 22 times,
+and matched both action class and box 4 times. Joining diagnostic rows to
+the original Parquet by episode and step showed the recorded pre-action
+cursor already inside the box on all 67 clicks. Autonomous target acquisition
+and capture-to-decision latency require a closed-loop Windows test.
+Gate A2 passed and Gate A3 remains open.
+
+### Click and WAIT data corrections after kernel v6
+
+The native trajectory cleaner now preserves a menu click followed by a
+normal Escape dismissal. Undo attribution stops at intervening typing or
+another command. This affects newly curated recordings. The exported corpus
+does not contain a record of every row previously removed by the cleaner.
+
+Sequential training now takes one example from adjacent WAIT rows sharing
+the same source capture timestamp, episode, cursor, previous motor action
+and instruction. Raw step indices must be consecutive. The filter runs
+after the split and the existing sampling caps. Replaying this rule on the
+verified V14 split gives 2,141 training rows from 2,203 before the filter
+across 93 episodes. WAIT supervision falls from 587 to 525. All 353 left
+clicks and every other non-WAIT row survive. All 1,042 full evaluation steps
+remain available. This CPU result measures training data coverage only.
+Compare the next checkpoint's interaction accuracy, predicted WAIT count
+on interactions, correct WAIT count, and spurious clicks on true WAITs to
+the v6 baseline (26/123, 59/123, 52/92 and 7/92 respectively).
+
+The private three-epoch training bundle is staged locally under
+`runs/kaggle_step4_click_wait_train_ready/` with evaluator/trainer source
+tree SHA-256 `36e95082d497d77eba411957ad21658a93c1a95dcbc7c415d70bfc50ba0fda67`.
+It uses recorded prior context for the post-training offline comparison
+at 752,640 pixels. On 2026-12-22 the private source dataset reported ready
+and Kaggle accepted [training kernel version 15](https://www.kaggle.com/code/nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9)
+and reported `RUNNING`. The completed checkpoint comparison is recorded above.
+Live Windows task completion and latency remain unmeasured.
+
+### Training data available for the next experiment
+
+A CPU audit of the verified corpus excluded the 16 V14 evaluation episode IDs
+before counting raw Parquet rows. The remaining 93 episodes contain 5,668
+steps before sampling or replay. All 24 drag labels have at least two distinct
+trajectory points, all 173 scroll labels have a nonzero delta, all 354 hotkey
+labels carry an ID, and all 385 typing labels contain text. These checks
+establish payload presence only. Correct targets and execution outcomes still
+need separate checks.
+
+Only 10 training rows carry STOP and zero rows have `is_recovery_step=true`.
+The recorder sets `task_success=True` when constructing a step, so this field
+alone cannot verify task completion. Prioritize outcome-checked STOP and
+recovery examples for new training data. Keep the existing 16 episodes held
+out. Compare action recall and pointer accuracy separately when the corrected
+V14 baseline arrives.
+
 ## Latest completed Stage 2 run: Kaggle v14
+
+The checkpoint-only sequential evaluation subsequently completed on source
+`7e0e224`. The report at
+`runs/kaggle_step4_v14_sequential_report/windows_gate3_sequential.json` matches
+the v14 checkpoint hash below and its 16 disjoint validation episodes. It scored
+22.84% action accuracy, 15.71% macro recall, and 1.88% sharp / 0% subpixel bbox
+accuracy on 905 spatial steps. The full evaluation includes 1,042 steps
+including 827 mouse moves. Of 123 interaction steps excluding mouse movement
+and wait, 8 (6.50%) matched the action label and 53 were predicted as wait.
+Across all steps, 652 predictions were wait, including 606 on non-wait labels.
+The training guard below covers a smaller, capped sequence. The standalone
+report used recorded previous actions and cursor values, so the metrics are
+offline diagnostics. Every spatial prediction used the same sharpened center
+point. **The Windows results cannot establish V14 desktop accuracy.** The
+materializer at `7e0e224` used external video symlinks on Kaggle. The loader
+resolved each link outside its episode directory, rejected it, and suppressed
+the decode error. Rows without image bytes then received a uniform gray frame.
+The separate V14 Stage 2 output contains 15 saved evaluation overlays. Below
+their HUD (rows 25 onward), 99.88–100% of pixels in each are RGB (128,128,128).
+The subsequent 1,042-step JSON omitted per-frame RGB provenance.
+
+The materializer now copies the required MP4s inside each held-out shard.
+The local preflight reselected all 16 checkpoint validation IDs from the
+verified corpus, strictly decoded all 1,042 frames at 1920×1200, and found
+spatial variation in each frame. Per-episode evidence is in
+`runs/kaggle_step4_v14_sequential_report/heldout_rgb_preflight.json`.
+Checkpoint evaluation keeps frames compressed until their inference batch and
+records decoded and nonuniform frame counts by episode. Strict decoding also
+applies to production training. The corrected run is reported above.
+Gate A2 passed. Gate A3 remains open.
+
+The local sampler replay on 109 verified episodes (seed 42, move cap 3,
+wait cap 8) reproduced the V14 training and validation ID sets. Shuffling
+replay copies together with original episodes before truncation displaced
+18 of 93 training episodes. Only 6 of 10 training episodes with STOP
+survived. The corrected sampler allocates original blocks first and shuffles
+the selected blocks, preserving the order inside each episode. At the same
+budget it included all 93 training IDs and kept all 16 validation IDs
+disjoint and unchanged. The capped validation set still contains 244 steps.
+See `sampling_before.json` and `sampling_after.json` alongside the preflight.
+These are changes to the next training dataset. V14 weights are unchanged.
+
+Run `python kaggle/prepare_step4_rgb_eval.py` to stage the private source
+archive and evaluation kernel locally in `runs/kaggle_step4_v14_rgb_eval_ready`.
+The builder performs no uploads. The runner checks the source digest and
+checkpoint SHA-256, uses recorded prior context with action suffixes disabled
+at 752,640 pixels, and requires decoded, spatially nonuniform RGB for every
+expected step of each V14 validation episode before publishing the report.
+The runner accepts a mounted source tree or its ZIP. It checks per-action
+support and confusion against the held-out data. The 1,042 rows include
+827 mouse moves, 92 waits and just 5 STOP labels. Inspect per-action
+denominators and interaction accuracy when judging readiness.
+This is an offline checkpoint diagnostic. Its split verification is separate
+from the overfit gate and Gate A3.
+
+The next Step 4 trainer uses 25% probability of masking the recorded previous
+action and cursor during supervised rolling-memory training. Drag flow retains
+its measured start point. Both training and evaluation strip trailing recorder
+stop shortcuts from goal prompts. The evaluator can additionally score the
+same chronological frames with missing prior action and cursor values, and
+reports interaction accuracy with mouse moves and waits excluded. These code
+changes have no measured impact on checkpoint quality yet.
+The Windows evaluation also uses the training pixel budget for new runs. V14
+trained at 752,640 pixels while the standalone evaluator defaulted to
+1,003,520 pixels.
+
+The trainer now keeps the last motor action across recorded WAIT steps, before
+any sampling. The chronological evaluator exposes this replay through
+`--eval-prior-context motor` and the new Step 4 runner uses it. The V14
+evaluation still uses recorded labels for its corrected baseline. On the
+V14 held-out split, using the previous label in place of the last motor
+action affected 86 of 1,042 steps, including 21 of 123 interaction steps and
+all 5 STOP examples. In the other 93 episodes it affected 660 of 5,668 steps.
+This is a metadata audit. The offline replay assumes recorded commands
+completed and still uses the recorded cursor. It does not measure task
+success under model-generated actions.
 
 The supplied v14 log uses private source revision
 `3f6e412feacc5aa056ecc164b81f050ee67f9615`; Kaggle reports the kernel as
@@ -31,8 +330,8 @@ benchmark leakage.
 
 The run completed and produced `/kaggle/working/avcs_step4_windows_stage2_results.zip`.
 The downloaded best checkpoint is `153,501,376` bytes and its SHA-256 matches
-the value recorded by the run. Archive CRC verification is still pending while
-the Kaggle output download completes. This run does not pass the Windows
+the value recorded by the run. The retrieved V14 ZIP is 142,047,878 bytes.
+All 21 archive members passed CRC verification. This run does not pass the Windows
 multi-step or `<350 ms` gates.
 
 ## Retrieved completed real-Windows run artifact (2026-12-20)

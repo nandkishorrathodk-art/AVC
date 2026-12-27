@@ -423,6 +423,8 @@ class LocalVLABridge:
         """Convert a normalized engine/server response dict into a VLACommand."""
         raw_act = str(res.get("action") or res.get("action_name") or "wait").strip().lower()
         mapped = _map_action_name(raw_act)
+        if mapped not in ("finish", "abort", "wait") and "authorized" in res and res["authorized"] is not True:
+            return VLACommand(action="wait", reason="VLA declined the proposed action", source="local_vla", confidence=0.0)
         coord = _coerce_coord(res.get("coordinate"))
         start_coord = _coerce_coord(res.get("start_coordinate"))
         end_coord = _coerce_coord(res.get("end_coordinate"))

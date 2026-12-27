@@ -2758,10 +2758,12 @@ class UnifiedMultiTaskLoss(nn.Module):
 
                     px = patch_coords_exp[:, :, 0]
                     py = patch_coords_exp[:, :, 1]
-                    in_bbox = (px >= x_min) & (px <= x_max) & (py >= y_min) & (py <= y_max)
+                    valid_pc = torch.isfinite(patch_coords_exp).all(dim=-1) & (px >= 0.0) & (py >= 0.0)
+                    in_bbox = valid_pc & (px >= x_min) & (px <= x_max) & (py >= y_min) & (py <= y_max)
                     num_pos = in_bbox.sum(dim=1, keepdim=True)
 
                     dists = torch.sum((patch_coords_exp - actual_target_xy.unsqueeze(1)) ** 2, dim=-1)
+                    dists = dists.masked_fill(~valid_pc, float("inf"))
                     nearest_idx = torch.argmin(dists, dim=1, keepdim=True)
                     nearest_one_hot = torch.zeros_like(attn_logits_2d, dtype=torch.float32).scatter_(1, nearest_idx, 1.0)
 
@@ -3054,6 +3056,16 @@ class UnifiedMultiTaskLoss(nn.Module):
                 )
                 total_loss = total_loss + self.weight_pruner * loss_pruner
 
+            action_active_count = (
+                (action_loss_mask.to(device=dev, dtype=torch.float32).reshape(-1) > 0.0).float().sum()
+                if action_loss_mask is not None
+                else torch.tensor(float(actual_target_act.shape[0]), device=dev, dtype=torch.float32)
+            )
+            spatial_active_count = (
+                sp_mask.float().sum()
+                if (sp_mask is not None and sp_mask.numel() == pred_xy.shape[0])
+                else torch.tensor(float(pred_xy.shape[0]), device=dev, dtype=torch.float32)
+            )
             return {
                 "loss": total_loss,
                 "total_loss": total_loss,
@@ -3079,6 +3091,8 @@ class UnifiedMultiTaskLoss(nn.Module):
                 "loss_subpixel_gated": loss_subpixel_gated,
                 "subpixel_pos_frac": subpixel_pos_frac,
                 "subpixel_local_supervision_frac": subpixel_local_supervision_frac,
+                "action_active_count": action_active_count,
+                "spatial_active_count": spatial_active_count,
             }
 
 
@@ -3216,11 +3230,13 @@ class VerifiableGUIRewardLoss(nn.Module):
         # Joint reward: matching the action unlocks the spatial bonus on spatial steps.
         rewards = self.action_reward_weight * act_match * row_scale + r_spatial.detach().unsqueeze(1) * (0.25 + 0.75 * act_match)
 
-        # Group-relative centering (bounded; falls back to batch mean when G == 1)
+        # Group-relative centering with fixed reference scale so r_spatial,
+        # distance_sigma, and class_reward_scales are preserved (per-row std
+        # division cancels any positive affine scaling of binary act_match).
         if self.group_size > 1:
             mean_r = rewards.mean(dim=1, keepdim=True)
-            std_r = rewards.std(dim=1, keepdim=True, unbiased=False)
-            adv = torch.where(std_r > 1e-6, (rewards - mean_r) / std_r.clamp_min(1e-6), torch.zeros_like(rewards))
+            norm_scale = max(0.5, self.action_reward_weight)
+            adv = (rewards - mean_r) / norm_scale
         else:
             adv = rewards - rewards.mean(dim=0, keepdim=True)
         adv = adv.clamp(-2.0, 2.0).detach()

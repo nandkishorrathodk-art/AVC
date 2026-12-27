@@ -208,7 +208,7 @@ def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
     lora = payload.get("lora_config") or {}
     if not isinstance(lora, dict):
         raise ValueError("Checkpoint lora_config must be a mapping")
-    return {
+    kwargs: Dict[str, Any] = {
         "lora_layers": int(lora.get("lora_layers", 0)),
         "lora_r": int(lora.get("r", 16)),
         "lora_alpha": float(lora.get("lora_alpha", 32.0)),
@@ -218,10 +218,26 @@ def _checkpoint_model_kwargs(payload: Dict[str, Any]) -> Dict[str, Any]:
         "enable_flow_drag": bool(payload.get("flow_drag_trained", False)),
         "enable_action_context_fusion": bool(payload.get("action_context_fusion_enabled", False)),
         "memory_recency_decay": float(payload.get("memory_recency_decay", 1.0)),
+        "temporal_residual_decay": float(payload.get("temporal_residual_decay", 1.0)),
+        "detach_action_from_backbone": bool(payload.get("detach_action_from_backbone", True)),
         # Token pruning is intentionally disabled until trained weights exist.
         "enable_token_pruning": False,
         "train_token_pruner": False,
     }
+    state = payload.get("model_state_dict")
+    if isinstance(state, dict):
+        qp = state.get("query_proj.0.weight")
+        if qp is None:
+            qp = state.get("query_proj.weight")
+        if hasattr(qp, "ndim") and qp.ndim == 2:
+            kwargs["query_dim"] = int(qp.shape[0])
+            kwargs["backbone_hidden_dim"] = int(qp.shape[1])
+        pp = state.get("patch_proj.0.weight")
+        if pp is None:
+            pp = state.get("patch_proj.weight")
+        if hasattr(pp, "ndim") and pp.ndim == 2:
+            kwargs["backbone_hidden_dim"] = int(pp.shape[1])
+    return kwargs
 
 
 def _ensure_writable_cache_dir(cache_dir: str) -> Path:
@@ -254,7 +270,7 @@ def run_evaluation(
     temperature: float = 0.05,
     model_name: str = "avcs",
     backbone_dtype: str = "auto",
-    max_pixels: int = 560 * 896,
+    max_pixels: Optional[int] = None,
     allow_untrained: bool = False,
     legacy_ms_generate: bool = False,
     preloaded_model: Optional[Any] = None,
@@ -501,8 +517,10 @@ def run_evaluation(
 
         ms_processor = AutoProcessor.from_pretrained(model_name)
         ms_tokenizer = ms_processor.tokenizer
+        if max_pixels is None:
+            max_pixels = 1_003_520
         if max_pixels > 0:
-            min_px = min(256 * 28 * 28, int(max_pixels))
+            min_px = 0 if max_pixels < 784 else min(256 * 28 * 28, int(max_pixels))
             ip = getattr(ms_processor, "image_processor", None)
             if ip is not None:
                 if hasattr(ip, "min_pixels"):
@@ -654,7 +672,14 @@ def run_evaluation(
             raw_ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
             if isinstance(raw_ckpt, dict) and raw_ckpt.get("model_backend") == "gui_actor_3b":
                 model_kwargs = _checkpoint_model_kwargs(raw_ckpt)
+                ckpt_px = raw_ckpt.get("training_max_pixels")
+                if max_pixels is None:
+                    if isinstance(ckpt_px, int) and not isinstance(ckpt_px, bool) and ckpt_px > 0:
+                        max_pixels = ckpt_px
+                        print(f"[BENCHMARK] Using checkpoint training_max_pixels={max_pixels}.")
                 checkpoint_sha256 = hashlib.sha256(ckpt_file.read_bytes()).hexdigest()
+        if max_pixels is None:
+            max_pixels = 1_003_520
         model = MSGUIActorSinglePassVLA(
             model_name=model_name,
             max_pixels=max_pixels,
@@ -699,6 +724,8 @@ def run_evaluation(
                     f"{raw_ckpt.get('model_backend') if isinstance(raw_ckpt, dict) else type(raw_ckpt).__name__}"
                 )
     else:
+        if max_pixels is None:
+            max_pixels = 1_003_520
         print(f"Initializing QwenGUIActorModel on {device}...")
         model = QwenGUIActorModel(
             dry_run=not torch.cuda.is_available(),
@@ -732,6 +759,14 @@ def run_evaluation(
 
     soft_strict_hits = 0
     soft_15_hits = 0
+
+    region_strict_hits = 0
+    region_15_hits = 0
+
+    try:
+        from avcs.models.gui_actor_singlepass import ms_region_point_from_attn
+    except ImportError:
+        ms_region_point_from_attn = None
 
     total_latency_ms = 0.0
     latencies: List[float] = []
@@ -779,11 +814,13 @@ def run_evaluation(
         else:
             model_img = pil_img
 
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         t0 = time.perf_counter()
         if use_legacy_ms_gen:
             img_entry: Dict[str, Any] = {"type": "image", "image": model_img}
             if max_pixels > 0:
-                img_entry["min_pixels"] = min(256 * 28 * 28, int(max_pixels))
+                img_entry["min_pixels"] = 0 if max_pixels < 784 else min(256 * 28 * 28, int(max_pixels))
                 img_entry["max_pixels"] = int(max_pixels)
             conversation = [
                 {
@@ -831,7 +868,16 @@ def run_evaluation(
             sharp_py = sub_py
             soft_px = sub_px
             soft_py = sub_py
+            region_px = sub_px
+            region_py = sub_py
         else:
+            # Discard warmup passes on the first evaluated image so CUDA kernel init does not skew P50.
+            if idx == 0 and device.type == "cuda":
+                with torch.no_grad():
+                    for _ in range(2):
+                        _ = model(images=model_img, queries=[instruction])
+                    torch.cuda.synchronize()
+                t0 = time.perf_counter()
             # Single-pass model forward step (measure pure inference latency)
             with torch.no_grad():
                 out = model(images=model_img, queries=[instruction])
@@ -860,6 +906,18 @@ def run_evaluation(
             soft_px = float(soft_norm_xy[0] * raw_w)
             soft_py = float(soft_norm_xy[1] * raw_h)
 
+            # 4. Upstream GUI-Actor connected-component region center (diagnostic parity vs Base 3B)
+            grid_hw = out.get("grid_hw")
+            if ms_region_point_from_attn is not None and grid_hw and len(grid_hw) == 2:
+                gh, gw = int(grid_hw[0]), int(grid_hw[1])
+                probs_1d = out.get("attn_probs", soft_weights)[0].reshape(-1)
+                rx, ry = ms_region_point_from_attn(probs_1d, gw, gh)
+                region_px = float(rx * raw_w)
+                region_py = float(ry * raw_h)
+            else:
+                region_px = sub_px
+                region_py = sub_py
+
         latencies.append(infer_ms)
         total_latency_ms += infer_ms
 
@@ -879,6 +937,10 @@ def run_evaluation(
         dist_soft = compute_edge_distance(soft_px, soft_py, bx1, by1, bx2, by2)
         is_soft_15 = is_soft_strict or (dist_soft <= 15.0)
 
+        is_region_strict = (bx1 <= region_px <= bx2) and (by1 <= region_py <= by2)
+        dist_region = compute_edge_distance(region_px, region_py, bx1, by1, bx2, by2)
+        is_region_15 = is_region_strict or (dist_region <= 15.0)
+
         if is_sub_strict:
             sub_strict_hits += 1
         if is_sub_15:
@@ -894,6 +956,11 @@ def run_evaluation(
         if is_soft_15:
             soft_15_hits += 1
 
+        if is_region_strict:
+            region_strict_hits += 1
+        if is_region_15:
+            region_15_hits += 1
+
         results_detail.append({
             "id": sample_id,
             "instruction": instruction,
@@ -905,6 +972,9 @@ def run_evaluation(
             "sharpened_strict": is_sharp_strict,
             "soft_px": [round(soft_px, 1), round(soft_py, 1)],
             "soft_strict": is_soft_strict,
+            "region_center_px": [round(region_px, 1), round(region_py, 1)],
+            "region_center_strict": is_region_strict,
+            "region_center_edge_dist": round(dist_region, 2),
             "latency_ms": round(infer_ms, 2),
         })
 
@@ -941,6 +1011,10 @@ def run_evaluation(
     acc_soft = (soft_strict_hits / max(1, evaluated_count)) * 100.0
     acc_soft_15 = (soft_15_hits / max(1, evaluated_count)) * 100.0
     wilson_soft = wilson_interval(soft_strict_hits, evaluated_count)
+
+    acc_region = (region_strict_hits / max(1, evaluated_count)) * 100.0
+    acc_region_15 = (region_15_hits / max(1, evaluated_count)) * 100.0
+    wilson_region = wilson_interval(region_strict_hits, evaluated_count)
 
     primary_strategy, primary_accuracy = _primary_pointer_metric(
         PRIMARY_POINTER_STRATEGY, subpixel=acc_sub, sharpened=acc_sharp, soft=acc_soft
@@ -1030,6 +1104,18 @@ def run_evaluation(
             "development_threshold_met": acc_soft >= 65.0,
             "pass_gate_65_pct": gate_eligible and acc_soft >= 65.0,
         },
+        "ms_region_center": {
+            "name": "ms_connected_component_region_center",
+            "hits": region_strict_hits,
+            "accuracy_percent": round(acc_region, 2),
+            "hit_15px_percent": round(acc_region_15, 2),
+            "wilson_95_ci": wilson_region,
+            "bootstrap_95_ci": bootstrap_interval(
+                [bool(row["region_center_strict"]) for row in results_detail]
+            ),
+            "development_threshold_met": acc_region >= 65.0,
+            "pass_gate_65_pct": gate_eligible and acc_region >= 65.0,
+        },
         "latency_telemetry": {
             "scope": "model_inference_call_only; excludes image fetch, decode, resize, capture, and action safety checks",
             "mean_ms": round(mean_lat, 2),
@@ -1058,6 +1144,7 @@ def run_evaluation(
     print(f"Subpixel (Argmax + Offset):     {acc_sub:.2f}% (Wilson 95% CI: [{wilson_sub[0]}%, {wilson_sub[1]}%]) | 15px: {acc_sub_15:.2f}%")
     print(f"Sharpened Centroid (T={temperature}): {acc_sharp:.2f}% (Wilson 95% CI: [{wilson_sharp[0]}%, {wilson_sharp[1]}%]) | 15px: {acc_sharp_15:.2f}%")
     print(f"Soft Centroid (T=1.0):          {acc_soft:.2f}% (Wilson 95% CI: [{wilson_soft[0]}%, {wilson_soft[1]}%]) | 15px: {acc_soft_15:.2f}%")
+    print(f"MS Region Center (diagnostic):  {acc_region:.2f}% (Wilson 95% CI: [{wilson_region[0]}%, {wilson_region[1]}%]) | 15px: {acc_region_15:.2f}%")
     print(f"Latency per Step:               {mean_lat:.2f}ms (P50: {p50_lat:.2f}ms, P90: {p90_lat:.2f}ms)")
     print("Speed comparison:               not measured (no matched end-to-end baseline)")
     gate_str = "PASS (>= 65.0%)" if gate_eligible and primary_accuracy >= 65.0 else "NOT CONFIRMATORY (development set; locked full-coverage test required)"
@@ -1099,7 +1186,7 @@ def main():
     parser.add_argument("--resize-canvas", action="store_true", help="Force downscaling to eval-size instead of native resolution")
     parser.add_argument("--temperature", type=float, default=0.05, help="Attention sharpening temperature (default: 0.05)")
     parser.add_argument("--backbone-dtype", type=str, default="auto", choices=["auto", "fp16", "bf16"], help="Frozen Qwen2.5-VL backbone precision")
-    parser.add_argument("--max-pixels", type=int, default=560 * 896, help="Max visual pixels for Qwen2.5-VL processor (default: 501760; 0=uncapped)")
+    parser.add_argument("--max-pixels", type=int, default=None, help="Max visual pixels for Qwen2.5-VL processor (default: checkpoint training_max_pixels or 1003520; 0=uncapped)")
     parser.add_argument("--allow-untrained", action="store_true", help="Explicitly allow evaluating un-finetuned weights if --checkpoint is missing")
     parser.add_argument("--legacy-ms-generate", action="store_true", help="Use upstream gui_actor.inference(use_placeholder=True) generate() wrapper instead of 0-generate single-pass")
     parser.add_argument("--disable-fp16-guards", action="store_true", help="Disable per-layer FP16 clamp hooks for A/B latency benchmarking on CUDA")

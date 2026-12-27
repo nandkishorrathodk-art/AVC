@@ -7,10 +7,12 @@ import zipfile
 import pytest
 
 
-def test_v14_eval_verifies_rgb_counts_and_protocol(tmp_path: Path):
+@pytest.mark.parametrize("prior_context", ["recorded", "motor"])
+def test_v14_eval_verifies_rgb_counts_and_protocol(tmp_path: Path, prior_context):
     kernel = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                 "kaggle/kernels/step4_windows_gate3_eval/run_kernel.py"))
-    verify = kernel["verify_report"]
+    def verify(report):
+        kernel["verify_report"](report, prior_context=prior_context)
     steps = kernel["EXPECTED_STEPS"]
     assert len(steps) == 16 and sum(steps.values()) == 1042
     actions = kernel["EXPECTED_ACTIONS"]
@@ -20,7 +22,7 @@ def test_v14_eval_verifies_rgb_counts_and_protocol(tmp_path: Path):
         "sampling_mode": "all_sequential_steps", "checkpoint_loaded": True,
         "training_performed": False, "dry_run": False, "model_backend": "gui_actor_3b",
         "held_out_validation_passed": True, "micro_batch_size": 1,
-        "evaluation_action_suffix_enabled": False, "evaluation_prior_context": "recorded",
+        "evaluation_action_suffix_enabled": False, "evaluation_prior_context": prior_context,
         "max_pixels": 752640, "evaluation_episode_ids": sorted(steps),
         "episode_count": 16, "evaluation_samples": 1042,
         "evaluated_rgb_by_episode": {
@@ -38,6 +40,7 @@ def test_v14_eval_verifies_rgb_counts_and_protocol(tmp_path: Path):
         ("evaluated_rgb_by_episode", None), ("checkpoint_provenance", {}),
         ("max_pixels", 1003520), ("evaluation_action_suffix_enabled", True),
         ("evaluation_prior_context", "missing"), ("training_performed", True),
+        ("evaluation_prior_context", "motor" if prior_context == "recorded" else "recorded"),
         ("held_out_validation_passed", False), ("evaluation_samples", 1041),
         ("per_primitive_recall", {}), ("confusion_matrix", {"stop": {"stop": 5}}),
     ):
@@ -182,6 +185,9 @@ def test_step4_training_options_default_to_lora_and_trainable_pointer():
         "normalize_masked_loss": False,
         "enable_stp_aux": False,
         "weight_stp_aux": 0.25,
+        "windows_bbox_half_width": 0.015,
+        "weight_pointer_kl": 0.0,
+        "hf_preserve_native_res": False,
         "weight_verifiable_reward": 0.0,
         "reward_distance_sigma": 0.05,
         "exclude_mouse_move_spatial_loss": False,

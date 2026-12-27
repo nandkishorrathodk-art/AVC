@@ -237,6 +237,10 @@ class H264StreamDecoder:
         ctx.open()
         self._ctx = ctx
 
+    def _latch_recovery(self) -> None:
+        self._reset_context()
+        self.synced_idr = False
+
     def reset(self) -> None:
         self._reset_context()
         self.synced_idr = False
@@ -258,22 +262,37 @@ class H264StreamDecoder:
         if self._ctx is None:
             raise RuntimeError("H264StreamDecoder is closed")
         if not annex_b:
+            self._latch_recovery()
             self.pli_requests += 1
             return None, True
 
         is_idr = contains_h264_idr(annex_b)
         if seq is not None:
+            if isinstance(seq, bool):
+                self._latch_recovery()
+                self.pli_requests += 1
+                return None, True
             try:
                 seq_int = int(seq)
+                if str(seq).strip() != str(seq_int) and not isinstance(seq, int):
+                    raise ValueError("non-integer seq")
             except (TypeError, ValueError):
-                seq_int = None
+                self._latch_recovery()
+                self.pli_requests += 1
+                return None, True
         else:
             seq_int = None
+
+        # Never let a reordered/duplicate older packet rewind last_seq or decode stale refs.
+        if self.last_seq is not None and seq_int is not None and seq_int <= self.last_seq:
+            self._latch_recovery()
+            self.pli_requests += 1
+            return None, True
 
         # Detect sequence gap -> reference buffer may be stale until a new IDR.
         if self.last_seq is not None and seq_int is not None and seq_int != self.last_seq + 1:
             if not is_idr:
-                self.synced_idr = False
+                self._latch_recovery()
                 self.last_seq = seq_int
                 self.pli_requests += 1
                 return None, True
@@ -295,6 +314,7 @@ class H264StreamDecoder:
             return None, True
 
         if not frames:
+            self._latch_recovery()
             self.pli_requests += 1
             return None, True
 
@@ -426,11 +446,11 @@ class H264VideoStreamClient:
                     self._force_idr.set()
 
                 want_idr = self._force_idr.is_set()
-                if want_idr:
-                    self._force_idr.clear()
                 nal_bytes, is_key = self._encoder.encode_frame(rgb, force_idr=want_idr)
                 if not nal_bytes:
                     continue
+                if want_idr and is_key:
+                    self._force_idr.clear()
                 self._seq += 1
                 header: Dict[str, Any] = {
                     "seq": self._seq,
@@ -465,7 +485,10 @@ class H264VideoStreamClient:
                 assert self._ws is not None
                 msg = self._ws.recv()
                 if not msg:
-                    continue
+                    if not self._stop_event.is_set():
+                        self.error = ConnectionError("H.264 stream closed by server")
+                        self._stop_event.set()
+                    break
                 payload = json.loads(msg) if isinstance(msg, str) else json.loads(msg.decode("utf-8"))
                 if payload.get("type") == "pli":
                     self.pli_received += 1
@@ -491,7 +514,7 @@ class H264VideoStreamClient:
             self._send_thread.join(timeout=2.0)
         if self._recv_thread is not None:
             self._recv_thread.join(timeout=2.0)
-        if self._encoder is not None:
+        if self._encoder is not None and (self._send_thread is None or not self._send_thread.is_alive()):
             self._encoder.close()
             self._encoder = None
 

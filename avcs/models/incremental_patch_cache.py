@@ -48,22 +48,27 @@ class IncrementalVisualPatchCache:
         dilate_radius: int = 0,
         full_recompute_ratio: float = 0.70,
         max_stale_steps: int = 16,
+        input_range: str = "auto",
     ) -> None:
         if patch_size < 1:
             raise ValueError("patch_size must be >= 1")
         if not 0.0 < full_recompute_ratio <= 1.0:
             raise ValueError("full_recompute_ratio must be in (0, 1]")
+        if input_range not in ("auto", "0_1", "0_255"):
+            raise ValueError(f"input_range must be 'auto', '0_1', or '0_255', got {input_range!r}")
         self.patch_size = int(patch_size)
         self.mean_diff_threshold = float(mean_diff_threshold)
         self.max_diff_threshold = float(max_diff_threshold)
         self.dilate_radius = max(0, int(dilate_radius))
         self.full_recompute_ratio = float(full_recompute_ratio)
         self.max_stale_steps = max(1, int(max_stale_steps))
+        self.input_range = input_range
 
         self._prev_frame: Optional[torch.Tensor] = None
         self._cached_features: Optional[torch.Tensor] = None
         self._grid_hw: Optional[Tuple[int, int]] = None
         self._steps_since_full: int = 0
+        self._pending_commit: Optional[Tuple[PatchDiffResult, torch.Tensor, int, bool]] = None
 
     def clear(self) -> None:
         """Invalidate cached frame pixels and patch embeddings."""
@@ -71,9 +76,9 @@ class IncrementalVisualPatchCache:
         self._cached_features = None
         self._grid_hw = None
         self._steps_since_full = 0
+        self._pending_commit = None
 
-    @staticmethod
-    def _normalize_frame(frame: torch.Tensor) -> torch.Tensor:
+    def _normalize_frame(self, frame: torch.Tensor) -> torch.Tensor:
         """Convert (3,H,W) or (1,3,H,W) tensor to float32 in [0, 1] shaped (1,3,H,W)."""
         if frame.dim() == 3:
             f = frame.unsqueeze(0)
@@ -83,11 +88,11 @@ class IncrementalVisualPatchCache:
             raise ValueError(f"Expected frame shape (3,H,W) or (1,3,H,W), got {tuple(frame.shape)}")
         is_uint8 = f.dtype == torch.uint8
         f = f.detach().float()
-        if is_uint8:
+        if is_uint8 or self.input_range == "0_255":
             f = f / 255.0
-        elif f.numel() > 0 and float(f.max().item()) > 1.5:
+        elif self.input_range == "auto" and f.numel() > 0 and bool(torch.isfinite(f).all()) and float(f.max().item()) > 1.5:
             f = f / 255.0
-        return f.clamp(0.0, 1.0)
+        return f
 
     def _pad_to_grid(self, frame: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
         _, _, h, w = frame.shape
@@ -103,19 +108,35 @@ class IncrementalVisualPatchCache:
     def plan(self, frame: torch.Tensor) -> PatchDiffResult:
         """Determine which merged patches must be recomputed for ``frame``."""
         cur_raw = self._normalize_frame(frame)
-        cur, (gh, gw) = self._pad_to_grid(cur_raw)
+        is_finite = bool(torch.isfinite(cur_raw).all())
+        if not is_finite:
+            # Fail closed: never reuse cached pixels or poison _prev_frame with NaN/Inf.
+            cur_safe, (gh, gw) = self._pad_to_grid(torch.nan_to_num(cur_raw, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0))
+            total = gh * gw
+            device = cur_safe.device
+            self._pending_commit = None
+            all_idx = torch.arange(total, device=device, dtype=torch.long)
+            return PatchDiffResult(
+                full_recompute=True,
+                reason="non_finite_frame",
+                grid_hw=(gh, gw),
+                total_patches=total,
+                changed_indices=all_idx,
+                changed_mask=torch.ones((gh, gw), device=device, dtype=torch.bool),
+                changed_fraction=1.0,
+                mean_patch_diff=1.0,
+                max_patch_diff=1.0,
+                stale_step_count=0,
+            )
+        cur, (gh, gw) = self._pad_to_grid(cur_raw.clamp(0.0, 1.0))
         total = gh * gw
         device = cur.device
 
         # Fail-closed full recompute on first frame, resolution shift, or stale ceiling.
         if self._prev_frame is None or self._grid_hw != (gh, gw) or self._prev_frame.device != device:
             reason = "initial_frame" if self._prev_frame is None else "grid_changed"
-            self._prev_frame = cur.clone()
-            self._grid_hw = (gh, gw)
-            self._cached_features = None
-            self._steps_since_full = 0
             all_idx = torch.arange(total, device=device, dtype=torch.long)
-            return PatchDiffResult(
+            res = PatchDiffResult(
                 full_recompute=True,
                 reason=reason,
                 grid_hw=(gh, gw),
@@ -127,6 +148,8 @@ class IncrementalVisualPatchCache:
                 max_patch_diff=1.0,
                 stale_step_count=0,
             )
+            self._pending_commit = (res, cur.clone(), 0, True)
+            return res
 
         # Compute per-patch L1 statistics directly on RGB pixels against last recomputed state.
         ps = self.patch_size
@@ -138,11 +161,8 @@ class IncrementalVisualPatchCache:
         max_d = float(patch_max.max().item())
 
         if self._steps_since_full >= self.max_stale_steps:
-            self._prev_frame = cur.clone()
-            self._cached_features = None
-            self._steps_since_full = 0
             all_idx = torch.arange(total, device=device, dtype=torch.long)
-            return PatchDiffResult(
+            res = PatchDiffResult(
                 full_recompute=True,
                 reason="max_stale_refresh",
                 grid_hw=(gh, gw),
@@ -154,6 +174,8 @@ class IncrementalVisualPatchCache:
                 max_patch_diff=max_d,
                 stale_step_count=0,
             )
+            self._pending_commit = (res, cur.clone(), 0, True)
+            return res
 
         mask = (patch_mean > self.mean_diff_threshold) | (patch_max > self.max_diff_threshold)
         if self.dilate_radius > 0 and bool(mask.any()):
@@ -170,11 +192,8 @@ class IncrementalVisualPatchCache:
         frac = float(changed_indices.numel()) / max(1, total)
 
         if frac >= self.full_recompute_ratio:
-            self._prev_frame = cur.clone()
-            self._cached_features = None
-            self._steps_since_full = 0
             all_idx = torch.arange(total, device=device, dtype=torch.long)
-            return PatchDiffResult(
+            res = PatchDiffResult(
                 full_recompute=True,
                 reason="high_change_ratio",
                 grid_hw=(gh, gw),
@@ -186,14 +205,17 @@ class IncrementalVisualPatchCache:
                 max_patch_diff=max_d,
                 stale_step_count=0,
             )
+            self._pending_commit = (res, cur.clone(), 0, True)
+            return res
 
-        # Update _prev_frame strictly at recomputed (dirty) patches so slow
-        # sub-threshold drift accumulates until it crosses threshold.
+        # Defer committing _prev_frame and _steps_since_full until apply() succeeds.
         if bool(mask.any()):
             pix_mask = mask.repeat_interleave(ps, dim=0).repeat_interleave(ps, dim=1)
-            self._prev_frame = torch.where(pix_mask.view(1, 1, gh * ps, gw * ps), cur, self._prev_frame)
-        self._steps_since_full += 1
-        return PatchDiffResult(
+            next_prev = torch.where(pix_mask.view(1, 1, gh * ps, gw * ps), cur, self._prev_frame)
+        else:
+            next_prev = self._prev_frame
+        next_stale = self._steps_since_full + 1
+        res = PatchDiffResult(
             full_recompute=False,
             reason="incremental" if changed_indices.numel() > 0 else "static_reuse",
             grid_hw=(gh, gw),
@@ -203,8 +225,10 @@ class IncrementalVisualPatchCache:
             changed_fraction=frac,
             mean_patch_diff=mean_d,
             max_patch_diff=max_d,
-            stale_step_count=self._steps_since_full,
+            stale_step_count=next_stale,
         )
+        self._pending_commit = (res, next_prev, next_stale, False)
+        return res
 
     def apply(
         self,
@@ -224,6 +248,12 @@ class IncrementalVisualPatchCache:
                     f"Full recompute expected {diff.total_patches} patches, got {feats.shape[1]}"
                 )
             self._cached_features = feats.detach().clone()
+            if self._pending_commit is not None and self._pending_commit[0] is diff:
+                _, next_prev, next_stale, _ = self._pending_commit
+                self._prev_frame = next_prev
+                self._grid_hw = diff.grid_hw
+                self._steps_since_full = next_stale
+                self._pending_commit = None
             return self._cached_features.clone()
 
         if feats.shape[1] != diff.changed_indices.numel():
@@ -235,6 +265,12 @@ class IncrementalVisualPatchCache:
             idx = diff.changed_indices.to(device=feats.device)
             out[:, idx, :] = feats.detach()
         self._cached_features = out.detach().clone()
+        if self._pending_commit is not None and self._pending_commit[0] is diff:
+            _, next_prev, next_stale, _ = self._pending_commit
+            self._prev_frame = next_prev
+            self._grid_hw = diff.grid_hw
+            self._steps_since_full = next_stale
+            self._pending_commit = None
         return out
 
 

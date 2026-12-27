@@ -455,16 +455,12 @@ def _build_tiny_synthetic_qwen_components(
     """Builds a tiny (<20 MB) Qwen2.5-VL model + VisionHeadMultiPatch for fast local verification."""
     from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
         Qwen2_5_VLConfig,
-        Qwen2_5_VLTextConfig,
         Qwen2_5_VLVisionConfig,
     )
-    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
-        Qwen2_5_VLTextModel,
-        Qwen2_5_VisionTransformerPretrainedModel,
-    )
+    from transformers.models.qwen2_5_vl import modeling_qwen2_5_vl as qwen
 
     patch_dim = 3 * 2 * 14 * 14  # 1176
-    text_cfg = Qwen2_5_VLTextConfig(
+    text_options = dict(
         vocab_size=vocab_size,
         hidden_size=hidden_size,
         intermediate_size=hidden_size * 2,
@@ -472,7 +468,6 @@ def _build_tiny_synthetic_qwen_components(
         num_attention_heads=4,
         num_key_value_heads=2,
         max_position_embeddings=512,
-        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [2, 3, 3]},
     )
     vis_cfg = Qwen2_5_VLVisionConfig(
         depth=2,
@@ -488,17 +483,26 @@ def _build_tiny_synthetic_qwen_components(
         fullatt_block_indexes=[1],
         tokens_per_second=2,
     )
-    full_cfg = Qwen2_5_VLConfig(
-        text_config=text_cfg.to_dict(),
+    config_options = dict(
         vision_config=vis_cfg.to_dict(),
         image_token_id=image_token_id,
         video_token_id=image_token_id + 2,
     )
-    full_cfg.hidden_size = hidden_size
+    rope = {"rope_type": "default", "mrope_section": [2, 3, 3]}
+    if hasattr(qwen, "Qwen2_5_VLTextModel"):
+        from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLTextConfig
+
+        text_cfg = Qwen2_5_VLTextConfig(**text_options, rope_parameters={**rope, "rope_theta": 10000.0})
+        full_cfg = Qwen2_5_VLConfig(**config_options, text_config=text_cfg.to_dict())
+        full_cfg.hidden_size = hidden_size
+        text_model = qwen.Qwen2_5_VLTextModel(text_cfg).eval()
+    else:
+        # The SDK's pinned Transformers 4.51.3 uses a flat text config.
+        full_cfg = Qwen2_5_VLConfig(**config_options, **text_options, rope_scaling=rope, rope_theta=10000.0)
+        text_model = qwen.Qwen2_5_VLModel(full_cfg).eval()
     full_cfg.pointer_pad_token_id = pointer_pad_token_id
 
-    text_model = Qwen2_5_VLTextModel(text_cfg).eval()
-    vis_model = Qwen2_5_VisionTransformerPretrainedModel(vis_cfg).eval()
+    vis_model = qwen.Qwen2_5_VisionTransformerPretrainedModel(vis_cfg).eval()
     ptr_head = VisionHeadMultiPatch(d_model=hidden_size, projection_dim=hidden_size, num_attention_heads=4, dropout_rate=0.0).eval()
     return full_cfg, text_model.embed_tokens, vis_model, text_model, ptr_head, patch_dim
 

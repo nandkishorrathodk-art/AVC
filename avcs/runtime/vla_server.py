@@ -649,6 +649,40 @@ async def health_check() -> Dict[str, Any]:
     }
 
 
+_MAX_BASE64_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+def _decode_base64_image(b64_str: str) -> bytes:
+    max_b64_chars = ((_MAX_BASE64_IMAGE_BYTES + 2) // 3) * 4 + 1024
+    if len(b64_str) > max_b64_chars:
+        raise ValueError(f"base64 payload exceeds maximum allowed size ({_MAX_BASE64_IMAGE_BYTES} bytes)")
+    raw = base64.b64decode(b64_str, validate=True)
+    if len(raw) > _MAX_BASE64_IMAGE_BYTES:
+        raise ValueError(f"decoded image exceeds maximum allowed size ({_MAX_BASE64_IMAGE_BYTES} bytes)")
+    return raw
+
+
+def _parse_positive_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be a positive integer")
+    if val <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return val
+
+
+def _parse_stream_config(
+    obj: Dict[str, Any],
+    cur_inst: str,
+    cur_w: int,
+    cur_h: int,
+) -> Tuple[str, int, int]:
+    """Atomically parse optional instruction/width/height updates from a WS message."""
+    new_inst = str(obj["instruction"]) if obj.get("instruction") is not None else cur_inst
+    new_w = _parse_positive_int(obj["width"], "width") if obj.get("width") is not None else cur_w
+    new_h = _parse_positive_int(obj["height"], "height") if obj.get("height") is not None else cur_h
+    return new_inst, new_w, new_h
+
+
 @app.post("/act", response_model=ActResponse)
 async def http_act(req: ActRequest, request: Request) -> ActResponse:
     """HTTP POST /act endpoint for single-turn actuation."""
@@ -660,7 +694,7 @@ async def http_act(req: ActRequest, request: Request) -> ActResponse:
     t0 = time.perf_counter()
     loop = asyncio.get_running_loop()
     try:
-        raw_bytes = base64.b64decode(req.image_base64)
+        raw_bytes = _decode_base64_image(req.image_base64)
         t_dec_0 = time.perf_counter()
         image = await loop.run_in_executor(_inference_executor, decode_turbo_jpeg, raw_bytes)
         decode_ms = (time.perf_counter() - t_dec_0) * 1000.0
@@ -749,7 +783,7 @@ async def websocket_act(
         skipped_during_action = 0
 
         def decode_payload(payload: Union[memoryview, str]) -> Any:
-            frame = base64.b64decode(payload) if isinstance(payload, str) else payload.tobytes()
+            frame = _decode_base64_image(payload) if isinstance(payload, str) else payload.tobytes()
             return decode_turbo_jpeg(frame)
 
         while True:
@@ -873,24 +907,15 @@ async def websocket_act(
                                     raise ValueError("Header JSON must be an object")
                                 req_seq = header_json.get("seq")
                                 motor_context = MotorContext.from_frame(header_json)
-                                inst_val = header_json.get("instruction")
-                                if inst_val is not None:
-                                    session_instruction = str(inst_val)
-                                w_val = header_json.get("width")
-                                if w_val is not None:
-                                    w_int = int(w_val)
-                                    if w_int <= 0:
-                                        raise ValueError("width must be positive")
-                                    session_width = w_int
-                                h_val = header_json.get("height")
-                                if h_val is not None:
-                                    h_int = int(h_val)
-                                    if h_int <= 0:
-                                        raise ValueError("height must be positive")
-                                    session_height = h_int
-                                if header_json.get("session_id"):
-                                    req_sess_id = str(header_json["session_id"])
+                                new_inst, new_w, new_h = _parse_stream_config(
+                                    header_json, session_instruction, session_width, session_height
+                                )
+                                next_sess_id = str(header_json["session_id"]) if header_json.get("session_id") else ws_session_id
                                 frame_bytes = mv[4 + header_len :]
+                                session_instruction = new_inst
+                                session_width = new_w
+                                session_height = new_h
+                                req_sess_id = next_sess_id
                             except Exception as exc:
                                 header_error = f"Invalid binary frame header: {exc}"
                         else:
@@ -930,21 +955,27 @@ async def websocket_act(
 
                 # Session configuration update message
                 if payload.get("type") == "config":
-                    if payload.get("instruction") is not None:
-                        session_instruction = str(payload["instruction"])
-                    if payload.get("width") is not None and int(payload["width"]) > 0:
-                        session_width = int(payload["width"])
-                    if payload.get("height") is not None and int(payload["height"]) > 0:
-                        session_height = int(payload["height"])
+                    try:
+                        session_instruction, session_width, session_height = _parse_stream_config(
+                            payload, session_instruction, session_width, session_height
+                        )
+                    except ValueError as exc:
+                        await _send_json_safe({
+                            "error": f"Invalid config message: {exc}",
+                            "action": "wait",
+                            "authorized": False,
+                        })
+                        continue
                     await _send_json_safe({"status": "configured", "instruction": session_instruction})
                     continue
 
-                req_instruction = str(payload.get("instruction") or session_instruction)
-                req_w = int(payload.get("width") or session_width)
-                req_h = int(payload.get("height") or session_height)
-                if req_w <= 0 or req_h <= 0:
+                try:
+                    req_instruction, req_w, req_h = _parse_stream_config(
+                        payload, session_instruction, session_width, session_height
+                    )
+                except ValueError as exc:
                     await _send_json_safe({
-                        "error": "width and height must be positive integers",
+                        "error": str(exc),
                         "action": "wait",
                         "coordinate": None,
                         "authorized": False,
@@ -1054,6 +1085,7 @@ async def websocket_h264_stream(
     ] = None
     frames_coalesced = 0
     closed = False
+    cancel_through_seq = 0
     send_lock = asyncio.Lock()
 
     async def _send_json_safe(payload: Dict[str, Any]) -> None:
@@ -1061,7 +1093,7 @@ async def websocket_h264_stream(
             await websocket.send_json(payload)
 
     async def _inference_worker() -> None:
-        nonlocal latest_item, frames_coalesced
+        nonlocal latest_item, frames_coalesced, cancel_through_seq
         pending_action: Optional[Tuple[str, int]] = None
         skipped_during_action = 0
         while True:
@@ -1074,10 +1106,23 @@ async def websocket_h264_stream(
                     break
                 continue
             rgb_arr, inst, cw, ch, seq, received_at, item_sess_id, motor_ctx, dec_ms, is_key, h264_len, wire_seq = item
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq <= cancel_through_seq:
+                await _send_json_safe({
+                    "action": "wait",
+                    "coordinate": None,
+                    "authorized": False,
+                    "cancelled": True,
+                    "cancel_through_seq": cancel_through_seq,
+                    "seq": seq,
+                    "stream_codec": "h264",
+                })
+                continue
             resolved = motor_ctx.resolved_seq if motor_ctx is not None else None
             if pending_action is not None:
                 expected_session, expected_seq = pending_action
-                if item_sess_id != expected_session or resolved is None or resolved > expected_seq:
+                if expected_seq <= cancel_through_seq:
+                    pending_action = None
+                elif item_sess_id != expected_session or resolved is None or resolved > expected_seq:
                     await _send_json_safe({
                         "error": "Invalid action resolution for this stream",
                         "action": "wait",
@@ -1086,10 +1131,11 @@ async def websocket_h264_stream(
                         "stream_codec": "h264",
                     })
                     continue
-                if resolved < expected_seq:
+                elif resolved < expected_seq:
                     skipped_during_action += 1
                     continue
-                pending_action = None
+                else:
+                    pending_action = None
             dropped, frames_coalesced = frames_coalesced, 0
             pending_ms = (time.perf_counter() - received_at) * 1000.0
             try:
@@ -1105,6 +1151,17 @@ async def websocket_h264_stream(
                     motor_context=motor_ctx,
                     clip_frame_seq=wire_seq,
                 )
+                if isinstance(seq, int) and not isinstance(seq, bool) and seq <= cancel_through_seq:
+                    await _send_json_safe({
+                        "action": "wait",
+                        "coordinate": None,
+                        "authorized": False,
+                        "cancelled": True,
+                        "cancel_through_seq": cancel_through_seq,
+                        "seq": seq,
+                        "stream_codec": "h264",
+                    })
+                    continue
                 if motor_ctx is not None:
                     res["motor_context_seq"] = motor_ctx.seq
                 if resolved is not None:
@@ -1155,23 +1212,16 @@ async def websocket_h264_stream(
                     req_seq = header.get("seq")
                     wire_seq = header.get("h264_seq", req_seq)
                     motor_ctx = MotorContext.from_frame(header)
-                    if header.get("instruction") is not None:
-                        session_instruction = str(header["instruction"])
-                    if header.get("width") is not None:
-                        w_int = int(header["width"])
-                        if w_int <= 0:
-                            raise ValueError("width must be positive")
-                        session_width = w_int
-                    if header.get("height") is not None:
-                        h_int = int(header["height"])
-                        if h_int <= 0:
-                            raise ValueError("height must be positive")
-                        session_height = h_int
-                    req_sess_id = str(header.get("session_id") or ws_session_id)
-                    orig_wh = (
-                        int(header.get("orig_w") or session_width),
-                        int(header.get("orig_h") or session_height),
+                    new_inst, new_w, new_h = _parse_stream_config(
+                        header, session_instruction, session_width, session_height
                     )
+                    req_sess_id = str(header.get("session_id") or ws_session_id)
+                    orig_w = _parse_positive_int(header["orig_w"], "orig_w") if header.get("orig_w") is not None else new_w
+                    orig_h = _parse_positive_int(header["orig_h"], "orig_h") if header.get("orig_h") is not None else new_h
+                    orig_wh = (orig_w, orig_h)
+                    session_instruction = new_inst
+                    session_width = new_w
+                    session_height = new_h
                     is_key = bool(header.get("is_keyframe", False))
                 except Exception as exc:
                     await _send_json_safe({
@@ -1200,13 +1250,24 @@ async def websocket_h264_stream(
                     })
                     continue
 
-                if _fast_engine is not None and getattr(_fast_engine, "clip_frames", 1) > 1:
-                    await loop.run_in_executor(
-                        decode_executor,
-                        lambda sid=req_sess_id, arr=rgb_arr, ws=wire_seq: _fast_engine.push_clip_frame(
-                            sid, arr, frame_seq=ws
-                        ),
-                    )
+                engine = _fast_engine
+                if engine is not None and getattr(engine, "clip_frames", 1) > 1:
+                    try:
+                        await loop.run_in_executor(
+                            decode_executor,
+                            lambda eng=engine, sid=req_sess_id, arr=rgb_arr, ws=wire_seq: eng.push_clip_frame(
+                                sid, arr, frame_seq=ws
+                            ),
+                        )
+                    except Exception as exc:
+                        await _send_json_safe({
+                            "error": f"Failed to buffer clip frame: {exc}",
+                            "action": "wait",
+                            "authorized": False,
+                            "seq": req_seq,
+                            "stream_codec": "h264",
+                        })
+                        continue
                 if latest_item is not None:
                     frames_coalesced += 1
                 latest_item = (
@@ -1230,21 +1291,24 @@ async def websocket_h264_stream(
                     if not isinstance(payload, dict):
                         raise ValueError("JSON control message must be an object")
                     if payload.get("type") == "config":
-                        new_inst = str(payload["instruction"]) if payload.get("instruction") is not None else session_instruction
-                        new_w = session_width
-                        new_h = session_height
-                        if payload.get("width") is not None:
-                            new_w = int(payload["width"])
-                            if isinstance(payload["width"], bool) or new_w <= 0:
-                                raise ValueError("width must be a positive integer")
-                        if payload.get("height") is not None:
-                            new_h = int(payload["height"])
-                            if isinstance(payload["height"], bool) or new_h <= 0:
-                                raise ValueError("height must be a positive integer")
-                        session_instruction = new_inst
-                        session_width = new_w
-                        session_height = new_h
+                        session_instruction, session_width, session_height = _parse_stream_config(
+                            payload, session_instruction, session_width, session_height
+                        )
                         await _send_json_safe({"status": "configured", "stream_codec": "h264"})
+                    elif payload.get("type") == "cancel":
+                        raw_through = payload.get("through_seq", payload.get("seq"))
+                        if isinstance(raw_through, bool) or not isinstance(raw_through, int) or raw_through < 0:
+                            raise ValueError("through_seq must be a non-negative integer")
+                        cancel_through_seq = max(cancel_through_seq, raw_through)
+                        if latest_item is not None:
+                            queued_seq = latest_item[4]
+                            if isinstance(queued_seq, int) and not isinstance(queued_seq, bool) and queued_seq <= cancel_through_seq:
+                                latest_item = None
+                        await _send_json_safe({
+                            "type": "cancelled",
+                            "through_seq": cancel_through_seq,
+                            "stream_codec": "h264",
+                        })
                 except Exception as exc:
                     await _send_json_safe({
                         "error": f"Invalid JSON control message: {exc}",
@@ -1314,7 +1378,7 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
         help="Load untouched microsoft/GUI-Actor-3B-Qwen2.5-VL without a custom .pt checkpoint",
     )
     parser.add_argument("--dry-run", action="store_true", help="Boot dry single-pass engine without 3B weights")
-    parser.add_argument("--api-key", type=str, default=None, help="Require API key on /act and /ws/act")
+    parser.add_argument("--api-key", type=str, default=None, help="Require API key on /act, /ws/act, and /ws/stream")
     parser.add_argument(
         "--allow-unauthenticated",
         action="store_true",

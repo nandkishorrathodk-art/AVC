@@ -97,6 +97,7 @@ class BenchmarkSample:
     target_center: Tuple[int, int]          # (cx, cy)
     domain: str = "desktop"
     image_bytes: Optional[bytes] = None
+    canonical_size: Tuple[int, int] = (1280, 800)
 
 
 @dataclass
@@ -111,6 +112,7 @@ class SampleResult:
     distance_error: float
     latency_ms: float
     strict_hit: bool = False
+    error: Optional[str] = None
 
 
 def load_showdown_clicks_dev(
@@ -160,7 +162,9 @@ def load_showdown_clicks_dev(
             img_bytes: Optional[bytes] = None
             nat_w = float(row.get("width") or cw)
             nat_h = float(row.get("height") or ch)
-            if rel_img and img_file.exists():
+            if rel_img:
+                if not img_file.exists():
+                    raise FileNotFoundError(f"Showdown image missing: {img_file}")
                 with Image.open(img_file) as pil_img:
                     nat_w, nat_h = float(pil_img.width), float(pil_img.height)
                     resized = pil_img.convert("RGB").resize((cw, ch), Image.Resampling.BILINEAR)
@@ -190,6 +194,7 @@ def load_showdown_clicks_dev(
                     target_center=((bx1 + bx2) // 2, (by1 + by2) // 2),
                     domain=str(row.get("domain") or "desktop"),
                     image_bytes=img_bytes,
+                    canonical_size=(cw, ch),
                 )
             )
     return samples
@@ -255,21 +260,24 @@ def evaluate_sample(
 ) -> SampleResult:
     """Evaluates an agent on a single Showdown click sample."""
     img_bytes = sample.image_bytes or b""
+    cw, ch = sample.canonical_size
     obs = Observation(
         image_bytes=img_bytes,
         format="jpeg",
-        width=1280,
-        height=800,
-        native_width=1280,
-        native_height=800,
+        width=cw,
+        height=ch,
+        native_width=cw,
+        native_height=ch,
     )
 
     t0 = time.time()
+    error_msg: Optional[str] = None
     try:
         action, agent_latency = agent.step(obs, goal=sample.instruction)
     except Exception as e:
         logger.warning(f"Agent failed on sample {sample.id}: {e}")
-        action = Action(kind=ActionKind.WAIT, reason=str(e))
+        error_msg = str(e)
+        action = Action(kind=ActionKind.WAIT, reason=error_msg)
         agent_latency = (time.time() - t0) * 1000.0
 
     hit = False
@@ -309,6 +317,7 @@ def evaluate_sample(
         distance_error=dist_error if dist_error != float("inf") else -1.0,
         latency_ms=agent_latency,
         strict_hit=strict_hit,
+        error=error_msg,
     )
 
 
@@ -342,6 +351,8 @@ def run_benchmark(
 
     acc_rate = (hits / total) if total > 0 else 0.0
     strict_hits = sum(1 for r in results if r.strict_hit)
+    error_count = sum(1 for r in results if r.error is not None)
+    left_click_hits = sum(1 for r in results if r.hit and r.action_kind == ActionKind.LEFT_CLICK.value)
     strict_rate = (strict_hits / total) if total > 0 else 0.0
     w_low, w_high = wilson_score_interval(hits, total, confidence=0.95)
     b_low, b_high = bootstrap_confidence_interval([r.hit for r in results], n_resamples=1000, confidence=0.95, seed=42)
@@ -359,6 +370,8 @@ def run_benchmark(
         "tolerance_px": tolerance_px,
         "hits": hits,
         "strict_hits": strict_hits,
+        "left_click_hits": left_click_hits,
+        "error_count": error_count,
         "accuracy": round(acc_rate * 100.0, 2),
         "strict_accuracy": round(strict_rate * 100.0, 2),
         "wilson_95_ci": [round(w_low * 100.0, 2), round(w_high * 100.0, 2)],
@@ -391,11 +404,15 @@ def main() -> None:
     args = parser.parse_args()
 
     # 1. Load dataset samples
-    if args.data_path and os.path.exists(args.data_path):
+    if args.data_path:
+        if not os.path.exists(args.data_path):
+            raise FileNotFoundError(f"Showdown dataset not found: {args.data_path}")
         logger.info(f"Loading custom dataset from {args.data_path}...")
         samples = load_showdown_clicks_dev(args.data_path, limit=args.limit)
     elif args.split == "dev":
         dev_csv = args.data_path or "data/showdown-clicks-dev/data.csv"
+        if not os.path.exists(dev_csv):
+            raise FileNotFoundError(f"Showdown-Clicks dev split not found: {dev_csv}")
         logger.info(f"Loading Showdown-Clicks dev split from {dev_csv}...")
         samples = load_showdown_clicks_dev(dev_csv, limit=args.limit)
     else:
@@ -414,7 +431,7 @@ def main() -> None:
     client = LocalVAMClient(
         endpoint=endpoint,
         model=args.model or "Qwen2.5-VL-3B-Instruct",
-        allow_offline_mock=True,
+        allow_offline_mock=False,
     )
     agent = AceAgent(client=client)
 

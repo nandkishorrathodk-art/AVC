@@ -72,11 +72,36 @@ class GUIKVCompressor:
     @staticmethod
     def _extract_layers(kv_cache: Any) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], str]:
         if hasattr(kv_cache, "layers") and kv_cache.layers:
-            return [(layer.keys, layer.values) for layer in kv_cache.layers], "v5_layers"
+            layers: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for idx, layer in enumerate(kv_cache.layers):
+                k = getattr(layer, "keys", None)
+                v = getattr(layer, "values", None)
+                if not (torch.is_tensor(k) and torch.is_tensor(v)):
+                    raise ValueError(f"KV cache layer {idx} is uninitialized or non-tensor")
+                if k.shape != v.shape:
+                    raise ValueError(f"KV shape mismatch at layer {idx}: {tuple(k.shape)} vs {tuple(v.shape)}")
+                layers.append((k, v))
+            return layers, "v5_layers"
         if hasattr(kv_cache, "key_cache") and hasattr(kv_cache, "value_cache"):
-            return list(zip(kv_cache.key_cache, kv_cache.value_cache)), "v4_lists"
+            kc, vc = kv_cache.key_cache, kv_cache.value_cache
+            if len(kc) != len(vc):
+                raise ValueError(f"KV cache length mismatch: {len(kc)} keys vs {len(vc)} values")
+            layers = []
+            for idx, (k, v) in enumerate(zip(kc, vc)):
+                if not (torch.is_tensor(k) and torch.is_tensor(v)) or k.shape != v.shape:
+                    raise ValueError(f"Invalid KV pair at layer {idx}")
+                layers.append((k, v))
+            return layers, "v4_lists"
         if isinstance(kv_cache, (list, tuple)):
-            return [(k, v) for k, v in kv_cache], "tuples"
+            layers = []
+            for idx, entry in enumerate(kv_cache):
+                if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                    raise ValueError(f"Invalid KV tuple at layer {idx}")
+                k, v = entry[0], entry[1]
+                if not (torch.is_tensor(k) and torch.is_tensor(v)) or k.shape != v.shape:
+                    raise ValueError(f"Invalid KV tensors at layer {idx}")
+                layers.append((k, v))
+            return layers, "tuples"
         raise TypeError(f"Unsupported KV cache type: {type(kv_cache).__name__}")
 
     def _compute_layer_scores(
@@ -86,25 +111,30 @@ class GUIKVCompressor:
         hidden_norms: Optional[torch.Tensor] = None,  # (B, T) optional residual L2 norms
     ) -> List[torch.Tensor]:
         """Return per-frame importance scores shaped ``(len_frame,)`` for batch item 0."""
-        # Aggregate key energy across heads for spatial saliency fallback when hidden_norms absent.
-        key_f = keys[0].detach().float()  # (H, T, D)
-        k_norm = key_f.norm(dim=-1).mean(dim=0)  # (T,)
+        seq_len = int(keys.shape[2])
         if hidden_norms is not None:
-            saliency_all = hidden_norms[0].detach().float()
+            if hidden_norms.ndim != 2 or hidden_norms.shape[0] < 1 or hidden_norms.shape[1] != seq_len:
+                raise ValueError(
+                    f"Expected hidden_norms shape (B, {seq_len}), got {tuple(hidden_norms.shape)}"
+                )
+            saliency_src = hidden_norms[0].detach()
         else:
-            saliency_all = k_norm
+            saliency_src = None
 
-        # Current (latest) frame normalized keys for temporal redundancy projection.
+        # Slice only visual spans before FP32 cast; score cosine novelty per-head
+        # (never average opposite-sign KV heads before normalization).
         cur_start, cur_end = visual_ranges[-1]
-        cur_k = key_f[:, cur_start:cur_end, :]  # (H, Tc, D)
-        cur_k_mean = F.normalize(cur_k.mean(dim=0), dim=-1, eps=self.eps)  # (Tc, D)
+        cur_kh = F.normalize(keys[0, :, cur_start:cur_end, :].detach().float(), dim=-1, eps=self.eps)  # (H, Tc, D)
+        cur_kh_t = cur_kh.transpose(1, 2)  # (H, D, Tc)
 
-        # Compact orthonormal-like prototype summary via mean-pooled current subspace (O(T * D), fast!).
-        cur_proto = cur_k_mean  # (Tc, D)
+        # Complexity: O(H * T_past * T_cur * D), chunked over Tc to bound temp memory.
         frame_scores: List[torch.Tensor] = []
         n_frames = len(visual_ranges)
         for idx, (st, en) in enumerate(visual_ranges):
-            sal = saliency_all[st:en]
+            if saliency_src is not None:
+                sal = saliency_src[st:en].float()
+            else:
+                sal = keys[0, :, st:en, :].detach().float().norm(dim=-1).mean(dim=0)
             sal_min, sal_max = sal.min(), sal.max()
             sal_n = (sal - sal_min) / (sal_max - sal_min + self.eps)
 
@@ -112,14 +142,13 @@ class GUIKVCompressor:
                 # Latest frame carries zero temporal redundancy penalty.
                 nov_n = torch.ones_like(sal_n)
             else:
-                past_k = F.normalize(key_f[:, st:en, :].mean(dim=0), dim=-1, eps=self.eps)  # (Tp, D)
-                # Novelty = 1 - max cosine similarity against current frame keys (chunked for low RAM).
-                max_sim = torch.full((past_k.shape[0],), -1.0, device=past_k.device, dtype=past_k.dtype)
+                past_kh = F.normalize(keys[0, :, st:en, :].detach().float(), dim=-1, eps=self.eps)  # (H, Tp, D)
+                max_sim = torch.full((past_kh.shape[0], past_kh.shape[1]), -1.0, device=past_kh.device, dtype=past_kh.dtype)
                 chunk = 256
-                for c0 in range(0, cur_proto.shape[0], chunk):
-                    sim = past_k @ cur_proto[c0 : c0 + chunk].t()
-                    max_sim = torch.maximum(max_sim, sim.max(dim=1).values)
-                nov = (1.0 - max_sim).clamp(min=0.0)
+                for c0 in range(0, cur_kh_t.shape[2], chunk):
+                    sim = torch.bmm(past_kh, cur_kh_t[:, :, c0 : c0 + chunk])  # (H, Tp, chunk)
+                    max_sim = torch.maximum(max_sim, sim.max(dim=2).values)
+                nov = (1.0 - max_sim.mean(dim=0)).clamp(min=0.0)
                 nov_min, nov_max = nov.min(), nov.max()
                 nov_n = (nov - nov_min) / (nov_max - nov_min + self.eps)
 
@@ -167,16 +196,13 @@ class GUIKVCompressor:
 
         return torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
 
-    def compress(
+    def compress_with_indices(
         self,
         kv_cache: Any,
         visual_ranges: Sequence[Tuple[int, int]],
         hidden_norms: Optional[Sequence[torch.Tensor]] = None,
-    ) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], GUIKVStats]:
-        """Compress a multi-frame KV cache with uniform per-layer budget.
-
-        Returns ``(compressed_layer_tuples, stats)`` without mutating inputs.
-        """
+    ) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], List[torch.Tensor], GUIKVStats]:
+        """Compress a multi-frame KV cache and also return per-layer kept token indices."""
         layers, _ = self._extract_layers(kv_cache)
         if not layers:
             raise ValueError("KV cache contains zero layers")
@@ -187,6 +213,7 @@ class GUIKVCompressor:
         bytes_before = 0
         bytes_after = 0
         out_layers: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        kept_indices: List[torch.Tensor] = []
         ref_kept_len = 0
 
         for i, (k, v) in enumerate(layers):
@@ -195,6 +222,7 @@ class GUIKVCompressor:
             k_new = k.index_select(2, idx).contiguous()
             v_new = v.index_select(2, idx).contiguous()
             out_layers.append((k_new, v_new))
+            kept_indices.append(idx)
             bytes_before += k.numel() * k.element_size() + v.numel() * v.element_size()
             bytes_after += k_new.numel() * k_new.element_size() + v_new.numel() * v_new.element_size()
             if i == 0:
@@ -212,6 +240,21 @@ class GUIKVCompressor:
             kv_bytes_before=bytes_before,
             kv_bytes_after=bytes_after,
             bytes_saved_pct=round(100.0 * (1.0 - bytes_after / max(1, bytes_before)), 2),
+        )
+        return out_layers, kept_indices, stats
+
+    def compress(
+        self,
+        kv_cache: Any,
+        visual_ranges: Sequence[Tuple[int, int]],
+        hidden_norms: Optional[Sequence[torch.Tensor]] = None,
+    ) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], GUIKVStats]:
+        """Compress a multi-frame KV cache with uniform per-layer budget.
+
+        Returns ``(compressed_layer_tuples, stats)`` without mutating inputs.
+        """
+        out_layers, _kept_indices, stats = self.compress_with_indices(
+            kv_cache, visual_ranges, hidden_norms=hidden_norms
         )
         return out_layers, stats
 

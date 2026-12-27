@@ -4,6 +4,25 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+
+
+def _wilson_95_ci(successes: int, total: int) -> Optional[List[float]]:
+    if total <= 0:
+        return None
+    z = 1.95996
+    p = float(successes) / float(total)
+    denom = 1.0 + (z * z) / float(total)
+    center = p + (z * z) / (2.0 * float(total))
+    margin = z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * float(total))) / float(total))
+    return [
+        round(max(0.0, (center - margin) / denom), 6),
+        round(min(1.0, (center + margin) / denom), 6),
+    ]
+
 
 def _roc_auc(scores: Sequence[float], labels: Sequence[bool]) -> Optional[float]:
     """Computes exact rank-based AUROC with tie averaging, or None if single-class."""
@@ -73,44 +92,60 @@ def evaluate_pointer_calibration(
     """
     if isinstance(threshold, bool) or not math.isfinite(float(threshold)) or not (0.0 <= float(threshold) <= 1.0):
         raise ValueError("threshold must be finite and within [0, 1]")
+    if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins < 1:
+        raise ValueError("num_bins must be an integer >= 1")
     thresh = float(threshold)
 
+    bool_types = (bool, np.bool_) if np is not None else (bool,)
     scores: List[float] = []
     labels: List[bool] = []
+    skipped_records = 0
     for rec in records:
         if not isinstance(rec, dict) or hit_key not in rec or score_key not in rec:
+            skipped_records += 1
             continue
         raw_score = rec.get(score_key)
         raw_hit = rec.get(hit_key)
-        if raw_score is None or isinstance(raw_score, bool) or not isinstance(raw_hit, bool):
+        if raw_score is None or isinstance(raw_score, bool_types) or not isinstance(raw_hit, bool_types):
+            skipped_records += 1
             continue
-        val = float(raw_score)
-        if not math.isfinite(val):
+        try:
+            val = float(raw_score)
+        except (TypeError, ValueError):
+            skipped_records += 1
+            continue
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            skipped_records += 1
             continue
         scores.append(val)
-        labels.append(raw_hit)
+        labels.append(bool(raw_hit))
 
     if not scores:
         raise ValueError(f"No valid calibration records with finite {score_key!r} and bool {hit_key!r}")
 
     hits = [s for s, y in zip(scores, labels) if y]
     misses = [s for s, y in zip(scores, labels) if not y]
+    hit_pass = sum(1 for s in hits if s >= thresh)
+    miss_pass = sum(1 for s in misses if s >= thresh)
     ece, brier = _ece_and_brier(scores, labels, num_bins=num_bins)
-    true_pass_rate = round(sum(1 for s in hits if s >= thresh) / len(hits), 6) if hits else None
-    false_auth_rate = round(sum(1 for s in misses if s >= thresh) / len(misses), 6) if misses else None
+    true_pass_rate = round(hit_pass / len(hits), 6) if hits else None
+    false_auth_rate = round(miss_pass / len(misses), 6) if misses else None
 
     return {
         "score_key": score_key,
         "hit_key": hit_key,
         "threshold": thresh,
         "total": len(scores),
+        "skipped_records": skipped_records,
         "hits": len(hits),
         "misses": len(misses),
         "auroc": _roc_auc(scores, labels),
         "ece": ece,
         "brier": brier,
         "true_pass_rate": true_pass_rate,
+        "true_pass_rate_wilson_95_ci": _wilson_95_ci(hit_pass, len(hits)),
         "false_authorization_rate": false_auth_rate,
+        "false_authorization_rate_wilson_95_ci": _wilson_95_ci(miss_pass, len(misses)),
         "hit_mean": round(sum(hits) / len(hits), 6) if hits else None,
         "hit_min": round(min(hits), 6) if hits else None,
         "miss_mean": round(sum(misses) / len(misses), 6) if misses else None,

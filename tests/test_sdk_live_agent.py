@@ -535,7 +535,7 @@ def test_click_and_drag_verification_recovery_and_unverified_halt(tmp_path, monk
     monkeypatch.setattr(run_live_agent, "ensure_windows_dpi_awareness", lambda: "fixture")
     monkeypatch.setattr(run_live_agent.time, "sleep", lambda _: None)
 
-    # 1) Failed click -> settle recheck fails -> retries once -> still unverified -> halts on streak=2
+    # 1) Failed click -> settle recheck fails -> no blind stale retry -> halts on streak=2
     motor = Mock()
     motor.click.return_value = True
     motor.drag.return_value = True
@@ -556,7 +556,8 @@ def test_click_and_drag_verification_recovery_and_unverified_halt(tmp_path, monk
         max_verify_retries=1, max_unverified_streak=2,
     )
     out = capsys.readouterr().out
-    assert motor.click.call_count == 2  # initial + 1 bounded retry
+    assert motor.click.call_count == 1  # P1-08: never blindly retries with stale frame/peak
+    assert "blind stale retry disabled" in out
     assert motor.drag.call_count == 1   # never blindly re-drags
     assert "[Ripple Verifier][drag]: Verified=False" in out
     assert "Halting after 2 consecutive unverified actions." in out
@@ -598,6 +599,7 @@ def test_scroll_handles_vertical_and_horizontal_axes_separately(monkeypatch):
     monkeypatch.setattr(hm, "_mouse_event", lambda flags, dx, dy, data, extra: events.append((flags, data)))
     monkeypatch.setattr(hm.CornerBreakoutFailSafe, "get_screen_dimensions", staticmethod(lambda: (800, 600)))
     motor = hm.HandMotor()
+    monkeypatch.setattr(motor.failsafe, "poll_hardware", lambda: False)
     assert motor.scroll(-2, horizontal_delta=3) is True
     assert events == [(hm.MOUSEEVENTF_WHEEL, -240), (hm.MOUSEEVENTF_HWHEEL, 360)]
     events.clear()

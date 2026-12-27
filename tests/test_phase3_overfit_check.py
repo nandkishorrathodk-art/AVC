@@ -13,6 +13,7 @@ from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_sha
 from avcs.data.native_recorder import run_recorder_smoke_test
 from avcs.train.overfit_check import (
     audit_recorded_coverage,
+    _decode_sample_rgb,
     _extract_training_samples,
     load_dry_run_diagnostic_checkpoint,
     run_phase3_overfit_check,
@@ -52,6 +53,12 @@ def test_checkpoint_evaluation_sampling_covers_every_validation_episode():
 
     samples = _extract_training_samples(episodes, max_samples=2, require_episode_coverage=True)
     assert {sample["episode_id"] for sample in samples} == {"val_a", "val_b"}
+    compressed = _extract_training_samples(episodes, all_samples=True, keep_encoded_rgb=True)
+    for sample in compressed:
+        source = next(ep[0] for ep in episodes if ep[0].episode_id == sample["episode_id"])
+        assert sample["image"] is source.image_bytes
+        rgb = _decode_sample_rgb(sample["image"], (400, 640), True)
+        assert rgb.size == (640, 400) and any(lo < hi for lo, hi in rgb.getextrema())
     with pytest.raises(ValueError, match="cannot cover all 2 evaluation episodes"):
         _extract_training_samples(episodes, max_samples=1, require_episode_coverage=True)
 
@@ -99,6 +106,15 @@ def test_all_sample_evaluation_preserves_every_step_in_episode_order():
     ]
     assert [sample["action_idx"] for sample in samples] == [7, 9, 8, 3, 0]
     assert [sample["prev_action_idx"] for sample in samples] == [10, 7, 10, 8, 3]
+    replay = _extract_training_samples(episodes, all_samples=True, motor_prior=True)
+    assert [sample["prev_action_idx"] for sample in replay] == [10, 7, 10, 10, 3]
+    frames = [step for episode in episodes for step in episode]
+    import dataclasses
+    # A STOP after WAIT must still see the last motor action.
+    sequence = [dataclasses.replace(frames[0], step_index=i, action_kind=action)
+                for i, action in enumerate((6, 8, 8, 9))]
+    replay = _extract_training_samples([sequence], all_samples=True, motor_prior=True)
+    assert [sample["prev_action_idx"] for sample in replay] == [10, 6, 6, 6]
 
 
 def test_dry_run_checkpoint_restore_tracks_episode_provenance_and_rejects_real_checkpoints(tmp_path):

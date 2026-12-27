@@ -1,4 +1,4 @@
-# GOAL_AVC.md — Unified Real-Time Desktop Agent Target
+# GOAL_AVCS.md — Unified Real-Time Desktop Agent Target
 
 > **Mission:** Build a single unified multimodal desktop agent (**Skydive-class experience**) designed **Windows 11-first** for private/self-hosted GPU infrastructure — processing live desktop video, native audio, compressed thinking, and desktop actions **inside one unified model**, gated by a deterministic fail-closed `CapabilityKernel`.
 

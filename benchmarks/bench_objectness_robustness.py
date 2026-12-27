@@ -38,7 +38,7 @@ from avcs.perception.edge_preprocessor import (
     compute_edge_iou,
     compute_edge_map,
 )
-from benchmarks.benchmark_cross_generator_grounding import CleanroomSystem1Dataset
+from benchmarks.bench_cross_generator_grounding import CleanroomSystem1Dataset
 
 DEFAULT_CHECKPOINT = "runs/weights/avcs_v2_weights.pt"
 CONFIDENCE_THRESHOLD = 0.35

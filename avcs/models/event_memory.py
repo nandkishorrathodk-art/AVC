@@ -70,18 +70,22 @@ class EventMemoryForest:
         self._step_counter = 0
 
     def _archive_to_forest(self, step: int, embed: torch.Tensor, action_idx: int, diff: float) -> None:
+        # L2-normalize before weighted centroid averaging so outlier norms never dominate.
+        norm_embed = F.normalize(embed.unsqueeze(0), dim=-1, eps=1e-8).squeeze(0)
         # Try merging with the most recent similar event first (collapses static idle stretches).
         best_idx = -1
         best_score = self.merge_threshold
         for i in range(len(self.events) - 1, -1, -1):
-            sc = self.events[i].similarity(embed, step, time_penalty=self.time_penalty)
+            sc = self.events[i].similarity(norm_embed, step, time_penalty=self.time_penalty)
             if sc >= best_score:
                 best_score = sc
                 best_idx = i
         if best_idx >= 0:
             node = self.events[best_idx]
             w_old = float(node.count)
-            node.embed = (node.embed * w_old + embed) / (w_old + 1.0)
+            merged = (node.embed * w_old + norm_embed) / (w_old + 1.0)
+            node.embed = F.normalize(merged.unsqueeze(0), dim=-1, eps=1e-8).squeeze(0)
+            node.action_idx = int(action_idx)  # keep most-recent action_idx consistently
             node.last_step = max(node.last_step, step)
             node.count += 1
             node.peak_diff = max(node.peak_diff, diff)
@@ -89,8 +93,8 @@ class EventMemoryForest:
 
         new_node = EventNode(
             node_id=self._next_node_id,
-            embed=embed.clone(),
-            action_idx=action_idx,
+            embed=norm_embed.clone(),
+            action_idx=int(action_idx),
             first_step=step,
             last_step=step,
             count=1,
@@ -113,6 +117,7 @@ class EventMemoryForest:
             right = self.events.pop(pair_idx + 1)
             total = left.count + right.count
             merged_emb = (left.embed * left.count + right.embed * right.count) / float(total)
+            merged_emb = F.normalize(merged_emb.unsqueeze(0), dim=-1, eps=1e-8).squeeze(0)
             self.events[pair_idx] = EventNode(
                 node_id=self._next_node_id,
                 embed=merged_emb,
@@ -128,8 +133,18 @@ class EventMemoryForest:
     def push(self, embed: torch.Tensor, *, action_idx: int = 8, frame_diff: float = 0.0) -> None:
         """Append one observation summary into FSTW, archiving evicted entries into PEMF."""
         vec = embed.detach().float().reshape(-1).cpu()
+        if vec.numel() == 0:
+            raise ValueError("EventMemoryForest.push received empty embedding")
         if not torch.isfinite(vec).all():
             raise ValueError("EventMemoryForest.push received non-finite embedding")
+        if self.fstw and vec.shape[0] != self.fstw[-1][1].shape[0]:
+            raise ValueError(
+                f"EventMemoryForest.push dimension mismatch: {vec.shape[0]} vs {self.fstw[-1][1].shape[0]}"
+            )
+        if not self.fstw and self.events and vec.shape[0] != self.events[-1].embed.shape[0]:
+            raise ValueError(
+                f"EventMemoryForest.push dimension mismatch: {vec.shape[0]} vs {self.events[-1].embed.shape[0]}"
+            )
         self._step_counter += 1
         self.fstw.append((self._step_counter, vec, int(action_idx), float(frame_diff)))
         while len(self.fstw) > self.window_size:
@@ -141,6 +156,11 @@ class EventMemoryForest:
         if not self.events or top_k <= 0:
             return []
         q = query_embed.detach().float().reshape(1, -1).cpu()
+        if q.numel() == 0 or not torch.isfinite(q).all():
+            raise ValueError("EventMemoryForest.retrieve received empty or non-finite query")
+        expected_dim = self.events[0].embed.shape[0]
+        if q.shape[1] != expected_dim:
+            raise ValueError(f"EventMemoryForest.retrieve dimension mismatch: {q.shape[1]} vs {expected_dim}")
         scored = []
         for node in self.events:
             sim = float(F.cosine_similarity(q, node.embed.unsqueeze(0)).item())
@@ -156,7 +176,7 @@ class EventMemoryForest:
                 "last_step": node.last_step,
                 "count": node.count,
                 "peak_diff": round(node.peak_diff, 4),
-                "embed": node.embed,
+                "embed": node.embed.clone(),
             })
         return out
 

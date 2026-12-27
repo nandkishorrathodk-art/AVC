@@ -36,7 +36,7 @@ from avcs.models.vla_cortex import (
     ShowUITokenPruner,
 )
 from avcs.runtime.turbo_jpeg import decode_turbo_jpeg, encode_turbo_jpeg
-from avcs.protocol.motor_context import MotorContext
+from avcs.protocol.motor_context import MotorContext, model_hid_to_vk, vk_to_model_hid
 
 logger = logging.getLogger("avcs.runtime.vla_engine")
 
@@ -62,6 +62,22 @@ HID_VK_TO_KEY: Dict[int, str] = {
     **{code: chr(code).lower() for code in range(48, 58)},
     **{code: chr(code).lower() for code in range(65, 91)},
     **{111 + i: f"f{i}" for i in range(1, 13)},
+    **{
+        vk_to_model_hid(vk): ch
+        for vk, ch in (
+            (0xBA, ";"),
+            (0xBB, "="),
+            (0xBC, ","),
+            (0xBD, "-"),
+            (0xBE, "."),
+            (0xBF, "/"),
+            (0xC0, "`"),
+            (0xDB, "["),
+            (0xDC, "\\"),
+            (0xDD, "]"),
+            (0xDE, "'"),
+        )
+    },
 }
 
 
@@ -105,6 +121,8 @@ class FastVLAInferenceEngine:
         clip_history_max_pixels: int = 0,
         enable_clip_kv_compression: bool = False,
         clip_kv_keep_ratio: float = 0.45,
+        enable_low_conf_zoom: bool = False,
+        zoom_crop_ratio: float = 0.40,
     ) -> None:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -156,11 +174,16 @@ class FastVLAInferenceEngine:
             raise ValueError("clip_history_max_pixels must be >= 0")
         if not 0.0 < float(clip_kv_keep_ratio) <= 1.0:
             raise ValueError("clip_kv_keep_ratio must be in (0, 1]")
+        if not 0.2 <= float(zoom_crop_ratio) <= 0.8:
+            raise ValueError("zoom_crop_ratio must be in [0.2, 0.8]")
+        self.enable_low_conf_zoom = bool(enable_low_conf_zoom)
+        self.zoom_crop_ratio = float(zoom_crop_ratio)
         self.clip_frames = int(clip_frames)
         self.clip_history_max_pixels = int(clip_history_max_pixels)
         self.enable_clip_kv_compression = bool(enable_clip_kv_compression)
         self.clip_kv_keep_ratio = float(clip_kv_keep_ratio)
         self._session_clip_frames: OrderedDict[str, deque] = OrderedDict()
+        self._session_clip_seqs: Dict[str, deque] = {}
         self._session_clip_last_seq: Dict[str, Any] = {}
         self._clip_kv_compressor: Optional[Any] = None
         if self.enable_clip_kv_compression and self.clip_frames > 1:
@@ -173,6 +196,7 @@ class FastVLAInferenceEngine:
         self.session_memories: OrderedDict[str, RollingMemoryState] = OrderedDict()
         self._session_cursors: Dict[str, Tuple[int, Tuple[float, float]]] = {}
         self._memory_lock = threading.Lock()
+        self._model_lock = threading.Lock()
         # Per-session locks serialize inference through the memory/cursor update
         # without blocking unrelated desktop sessions from running concurrently.
         self._session_inference_locks: Dict[str, threading.Lock] = {}
@@ -715,6 +739,35 @@ class FastVLAInferenceEngine:
             return Image.fromarray(arr.astype(np.uint8), mode="RGB")
         raise ValueError(f"Unsupported image type: {type(image)}")
 
+    def _evict_lru_unpinned(
+        self,
+        store: OrderedDict,
+        *,
+        on_evict: Optional[Callable[[str], None]] = None,
+        raise_if_pinned: bool = False,
+    ) -> bool:
+        """Evict the least-recently-used unpinned session from ``store`` (caller holds ``_memory_lock``)."""
+        evicted = next(
+            (cid for cid in store if self._session_lock_users.get(cid, 0) == 0),
+            None,
+        )
+        if evicted is None:
+            if raise_if_pinned:
+                raise RuntimeError(
+                    "VLA session capacity is full and every retained session is active; "
+                    "retry after an inference finishes."
+                )
+            return False
+        store.pop(evicted, None)
+        if on_evict is not None:
+            on_evict(evicted)
+        return True
+
+    def _drop_clip_session_locked(self, session_id: str) -> None:
+        self._session_clip_frames.pop(session_id, None)
+        self._session_clip_seqs.pop(session_id, None)
+        self._session_clip_last_seq.pop(session_id, None)
+
     def _get_session_state(self, session_id: Optional[str]) -> Tuple[Optional[RollingMemoryState], int, Tuple[float, float]]:
         """Fetches bounded per-session RollingMemoryState and prior action/cursor context."""
         if not self.enable_rolling_kv or not session_id:
@@ -722,24 +775,18 @@ class FastVLAInferenceEngine:
         with self._memory_lock:
             if session_id not in self.session_memories:
                 if len(self.session_memories) >= self._max_sessions:
-                    evicted = next(
-                        (
-                            candidate
-                            for candidate in self.session_memories
-                            if self._session_lock_users.get(candidate, 0) == 0
-                        ),
-                        None,
+                    def _cleanup_evicted(evicted: str) -> None:
+                        self._session_cursors.pop(evicted, None)
+                        self._session_event_memories.pop(evicted, None)
+                        self._drop_clip_session_locked(evicted)
+                        if self._session_lock_users.get(evicted, 0) == 0:
+                            self._session_inference_locks.pop(evicted, None)
+
+                    self._evict_lru_unpinned(
+                        self.session_memories,
+                        on_evict=_cleanup_evicted,
+                        raise_if_pinned=True,
                     )
-                    if evicted is None:
-                        raise RuntimeError(
-                            "VLA session capacity is full and every retained session is active; "
-                            "retry after an inference finishes."
-                        )
-                    self.session_memories.pop(evicted)
-                    self._session_cursors.pop(evicted, None)
-                    self._session_event_memories.pop(evicted, None)
-                    if self._session_lock_users.get(evicted, 0) == 0:
-                        self._session_inference_locks.pop(evicted, None)
                 self.session_memories[session_id] = RollingMemoryState(
                     max_history_steps=self.max_history_steps
                 )
@@ -768,6 +815,61 @@ class FastVLAInferenceEngine:
             else:
                 self._session_lock_users[session_id] = remaining
 
+    def _update_clip_ring_locked(
+        self,
+        session_id: str,
+        pil_img: Image.Image,
+        frame_seq: Optional[Union[int, str]],
+        *,
+        return_snapshot: bool,
+    ) -> Tuple[int, Optional[List[Image.Image]]]:
+        """Insert a frame causally into the session clip ring (caller holds ``_memory_lock``)."""
+        if isinstance(frame_seq, bool):
+            raise ValueError("frame_seq must not be a boolean")
+        dq = self._session_clip_frames.get(session_id)
+        seq_dq = self._session_clip_seqs.get(session_id)
+        if dq is None or dq.maxlen != self.clip_frames or seq_dq is None or seq_dq.maxlen != self.clip_frames:
+            if session_id not in self._session_clip_frames:
+                while len(self._session_clip_frames) >= self._max_sessions:
+                    evicted = self._evict_lru_unpinned(
+                        self._session_clip_frames,
+                        on_evict=lambda cid: (
+                            self._session_clip_seqs.pop(cid, None),
+                            self._session_clip_last_seq.pop(cid, None),
+                        ),
+                    )
+                    if not evicted:
+                        return 0, ([pil_img.copy()] if return_snapshot else None)
+            dq = deque(maxlen=self.clip_frames)
+            seq_dq = deque(maxlen=self.clip_frames)
+            self._session_clip_frames[session_id] = dq
+            self._session_clip_seqs[session_id] = seq_dq
+            self._session_clip_last_seq.pop(session_id, None)
+        else:
+            self._session_clip_frames.move_to_end(session_id)
+
+        last_seq = self._session_clip_last_seq.get(session_id)
+        if isinstance(frame_seq, int) and isinstance(last_seq, int):
+            if frame_seq < last_seq:
+                if not return_snapshot:
+                    return len(dq), None
+                causal = [img for s, img in zip(seq_dq, dq) if isinstance(s, int) and s <= frame_seq]
+                if not causal or not any(s == frame_seq for s in seq_dq if isinstance(s, int)):
+                    return len(dq), [pil_img.copy()]
+                return len(dq), causal
+            if frame_seq == last_seq:
+                if not return_snapshot:
+                    return len(dq), None
+                causal = [img for s, img in zip(seq_dq, dq) if isinstance(s, int) and s <= frame_seq]
+                return len(dq), (causal if causal else list(dq))
+
+        if frame_seq is None or last_seq != frame_seq:
+            dq.append(pil_img.copy())
+            seq_dq.append(frame_seq)
+            if frame_seq is not None:
+                self._session_clip_last_seq[session_id] = frame_seq
+        return len(dq), (list(dq) if return_snapshot else None)
+
     def push_clip_frame(
         self,
         session_id: str,
@@ -778,26 +880,19 @@ class FastVLAInferenceEngine:
         """Buffer an arrival-order decoded frame into the session's multi-frame clip ring.
 
         No-op unless ``clip_frames > 1`` and ``session_id`` is provided. Deduplicates
-        consecutive pushes carrying the same non-None ``frame_seq``.
+        consecutive pushes carrying the same non-None ``frame_seq`` and ignores stale
+        older integer ``frame_seq`` values without rewinding ``last_seq``.
         """
         if self.clip_frames <= 1 or not session_id:
             return 0
+        if isinstance(frame_seq, bool):
+            raise ValueError("frame_seq must not be a boolean")
         pil_img = self._to_native_pil(image).copy()
         with self._memory_lock:
-            dq = self._session_clip_frames.get(session_id)
-            if dq is None or dq.maxlen != self.clip_frames:
-                while len(self._session_clip_frames) >= self._max_sessions:
-                    evicted_id, _ = self._session_clip_frames.popitem(last=False)
-                    self._session_clip_last_seq.pop(evicted_id, None)
-                dq = deque(maxlen=self.clip_frames)
-                self._session_clip_frames[session_id] = dq
-            else:
-                self._session_clip_frames.move_to_end(session_id)
-            if frame_seq is None or self._session_clip_last_seq.get(session_id) != frame_seq:
-                dq.append(pil_img)
-                if frame_seq is not None:
-                    self._session_clip_last_seq[session_id] = frame_seq
-            return len(dq)
+            n_frames, _ = self._update_clip_ring_locked(
+                session_id, pil_img, frame_seq, return_snapshot=False
+            )
+            return n_frames
 
     def act(
         self,
@@ -810,7 +905,7 @@ class FastVLAInferenceEngine:
         frame_seq: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Run one observation, optionally conditioned on client-confirmed motor history."""
-        if (self.enable_rolling_kv or self.clip_frames > 1) and session_id:
+        if (self.enable_rolling_kv or self.clip_frames > 1 or self.enable_event_memory) and session_id:
             session_lock = self._acquire_session_inference_lock(session_id)
             try:
                 return self._act_unlocked(
@@ -831,10 +926,15 @@ class FastVLAInferenceEngine:
         session_id: Optional[str],
         motor_context: Optional[MotorContext] = None,
         frame_seq: Optional[Union[int, str]] = None,
+        _allow_zoom: bool = True,
+        _stateless_crop: bool = False,
     ) -> Dict[str, Any]:
         """Run one forward step; caller serializes shared session state when needed."""
         t0 = time.perf_counter()
-        mem_state, prev_act_idx, prev_xy = self._get_session_state(session_id)
+        if _stateless_crop:
+            mem_state, prev_act_idx, prev_xy = None, len(ACTION_VOCAB_10), (0.5, 0.5)
+        else:
+            mem_state, prev_act_idx, prev_xy = self._get_session_state(session_id)
         if motor_context is not None:
             prev_act_idx, prev_xy = motor_context.action_index, motor_context.cursor_xy
 
@@ -850,27 +950,17 @@ class FastVLAInferenceEngine:
                 sp_kwargs["prev_actions"] = torch.tensor([prev_act_idx], dtype=torch.long, device=self.device)
                 sp_kwargs["cursor_pre_xy"] = torch.tensor([prev_xy], dtype=torch.float32, device=self.device)
             use_clip_ctx = (
-                self.clip_frames > 1
+                not _stateless_crop
+                and self.clip_frames > 1
                 and bool(session_id)
                 and hasattr(self.model, "forward_clip")
             )
             clip_snapshot: Optional[List[Image.Image]] = None
             if use_clip_ctx and session_id is not None:
                 with self._memory_lock:
-                    dq = self._session_clip_frames.get(session_id)
-                    if dq is None or dq.maxlen != self.clip_frames:
-                        while len(self._session_clip_frames) >= self._max_sessions:
-                            evicted_id, _ = self._session_clip_frames.popitem(last=False)
-                            self._session_clip_last_seq.pop(evicted_id, None)
-                        dq = deque(maxlen=self.clip_frames)
-                        self._session_clip_frames[session_id] = dq
-                    else:
-                        self._session_clip_frames.move_to_end(session_id)
-                    if frame_seq is None or self._session_clip_last_seq.get(session_id) != frame_seq:
-                        dq.append(pil_img.copy())
-                        if frame_seq is not None:
-                            self._session_clip_last_seq[session_id] = frame_seq
-                    clip_snapshot = list(dq)
+                    _, clip_snapshot = self._update_clip_ring_locked(
+                        session_id, pil_img, frame_seq, return_snapshot=True
+                    )
             comp_arg = (
                 self._clip_kv_compressor
                 if (
@@ -880,7 +970,7 @@ class FastVLAInferenceEngine:
                 )
                 else None
             )
-            with torch.no_grad():
+            with self._model_lock, torch.no_grad():
                 try:
                     if use_clip_ctx and clip_snapshot is not None:
                         out = self.model.forward_clip(
@@ -941,7 +1031,7 @@ class FastVLAInferenceEngine:
             except (TypeError, ValueError):
                 pass
 
-            with torch.no_grad():
+            with self._model_lock, torch.no_grad():
                 # Resolve supported arguments before invocation (above). A TypeError
                 # raised inside forward is a model failure, not evidence that its
                 # signature differs. Retrying can mutate rolling memory multiple
@@ -1047,8 +1137,24 @@ class FastVLAInferenceEngine:
                 and len(grid_hw_out) == 2
             ):
                 g_h, g_w = int(grid_hw_out[0]), int(grid_hw_out[1])
-                if g_h > 0 and g_w > 0 and g_h * g_w == n_patches:
-                    tc_out = self._topological_consensus_gate(unsharpened_probs[:1], grid_hw=(g_h, g_w))
+                tc_probs: Optional[torch.Tensor] = None
+                if g_h > 0 and g_w > 0:
+                    if g_h * g_w == n_patches:
+                        tc_probs = unsharpened_probs[:1]
+                    else:
+                        kept_idx = out.get("kept_indices") if isinstance(out, dict) else getattr(out, "kept_indices", None)
+                        if torch.is_tensor(kept_idx) and kept_idx.numel() == n_patches:
+                            dense = torch.zeros(
+                                (1, g_h * g_w),
+                                dtype=unsharpened_probs.dtype,
+                                device=unsharpened_probs.device,
+                            )
+                            idx_flat = kept_idx.reshape(1, -1).long()
+                            if int(idx_flat.min().item()) >= 0 and int(idx_flat.max().item()) < g_h * g_w:
+                                dense.scatter_(1, idx_flat, unsharpened_probs[:1])
+                                tc_probs = dense
+                if tc_probs is not None:
+                    tc_out = self._topological_consensus_gate(tc_probs, grid_hw=(g_h, g_w))
                     topological_consensus_info = {
                         "consensus_xy": [
                             round(float(tc_out.consensus_coords[0, 0].item()), 6),
@@ -1069,6 +1175,9 @@ class FastVLAInferenceEngine:
             ):
                 pcoords_3d = patch_coords.unsqueeze(0).expand(logits_2d.shape[0], -1, -1) if patch_coords.dim() == 2 else patch_coords
                 sharpened_coords = torch.bmm(probs.unsqueeze(1), pcoords_3d.float()).squeeze(1)
+
+        if attn_logits is None and torch.is_tensor(action_logits) and not bool(torch.isfinite(action_logits).all().item()):
+            overflow = True
 
         if self.coord_strategy == "subpixel" and subpixel_coords is not None:
             target_coords = subpixel_coords
@@ -1108,10 +1217,13 @@ class FastVLAInferenceEngine:
             authorized = False
             peak_probability = 0.0
             act_name = "wait"
-            if session_id and self.enable_rolling_kv:
+            if session_id:
                 with self._memory_lock:
                     self.session_memories.pop(session_id, None)
                     self._session_cursors.pop(session_id, None)
+                    self._session_event_memories.pop(session_id, None)
+                    self._drop_clip_session_locked(session_id)
+        raw_act_name = act_name
         if act_name is None or (self.fail_closed_wait and not authorized):
             act_name = "wait"
 
@@ -1140,13 +1252,70 @@ class FastVLAInferenceEngine:
                 act_name = "wait"
                 authorized = False
 
+        zoom_refined = False
+        zoom_crop_box: Optional[List[int]] = None
+        coarse_peak_probability: Optional[float] = None
+        if (
+            _allow_zoom
+            and self.enable_low_conf_zoom
+            and not overflow
+            and raw_act_name in point_ops
+            and peak_probability < self.min_peak_probability
+            and coord is not None
+        ):
+            base_pil = self._to_native_pil(image)
+            bw, bh = base_pil.size
+            if bw >= 32 and bh >= 32:
+                crop_w = max(28, min(bw, int(round(bw * self.zoom_crop_ratio))))
+                crop_h = max(28, min(bh, int(round(bh * self.zoom_crop_ratio))))
+                cx_px = int(round(nx * bw))
+                cy_px = int(round(ny * bh))
+                x0 = max(0, min(bw - crop_w, cx_px - crop_w // 2))
+                y0 = max(0, min(bh - crop_h, cy_px - crop_h // 2))
+                x1, y1 = x0 + crop_w, y0 + crop_h
+                zoom_crop = base_pil.crop((x0, y0, x1, y1))
+                coarse_peak_probability = peak_probability
+                zoom_crop_box = [x0, y0, x1, y1]
+                # Stateless 2nd pass: never mutate self flags, rolling memory, or clip ring.
+                z_res = self._act_unlocked(
+                    zoom_crop,
+                    instruction,
+                    canvas_w=crop_w,
+                    canvas_h=crop_h,
+                    session_id=None,
+                    motor_context=motor_context,
+                    frame_seq=None,
+                    _allow_zoom=False,
+                    _stateless_crop=True,
+                )
+                z_peak = float(z_res.get("peak_probability", 0.0) or 0.0)
+                z_nxy = z_res.get("normalized_xy")
+                if (
+                    not bool(z_res.get("backbone_overflow", False))
+                    and z_peak >= self.min_peak_probability
+                    and isinstance(z_nxy, list)
+                    and len(z_nxy) == 2
+                    and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in z_nxy)
+                ):
+                    nx = max(0.0, min(1.0, (x0 + float(z_nxy[0]) * crop_w) / float(bw)))
+                    ny = max(0.0, min(1.0, (y0 + float(z_nxy[1]) * crop_h) / float(bh)))
+                    pixel_x = min(int(round(nx * eff_w)), max(0, eff_w - 1))
+                    pixel_y = min(int(round(ny * eff_h)), max(0, eff_h - 1))
+                    coord = [pixel_x, pixel_y]
+                    peak_probability = z_peak
+                    act_name = raw_act_name
+                    authorized = True
+                    zoom_refined = True
+
         raw_sd = out.get("scroll_delta") if isinstance(out, dict) else getattr(out, "scroll_delta", None)
         scroll_delta_val: Optional[List[int]] = None
         if self.scroll_head_trained and torch.is_tensor(raw_sd) and raw_sd.numel() >= 2:
             sd_list = raw_sd.reshape(-1)[:2].detach().cpu().float().tolist()
             if all(math.isfinite(v) for v in sd_list):
-                sx_d = int(round(sd_list[0] * 10.0))
-                sy_d = int(round(sd_list[1] * 10.0))
+                sx_c = max(-1.0, min(1.0, float(sd_list[0])))
+                sy_c = max(-1.0, min(1.0, float(sd_list[1])))
+                sx_d = int(round(sx_c * 10.0))
+                sy_d = int(round(sy_c * 10.0))
                 if sx_d != 0 or sy_d != 0:
                     scroll_delta_val = [sx_d, sy_d]
 
@@ -1155,16 +1324,17 @@ class FastVLAInferenceEngine:
         end_coordinate_val: Optional[List[int]] = None
         if self.flow_drag_trained and act_name in ("drag", "drag_start", "left_click_drag") and torch.is_tensor(raw_drag) and raw_drag.dim() >= 2 and raw_drag.shape[-1] == 2:
             flat_drag = raw_drag.reshape(-1, 2)
-            start_pt = flat_drag[0].detach().cpu().float().tolist()
-            end_pt = flat_drag[-1].detach().cpu().float().tolist()
-            if all(math.isfinite(v) for v in start_pt):
-                sx = min(int(round(max(0.0, min(1.0, start_pt[0])) * eff_w)), max(0, eff_w - 1))
-                sy = min(int(round(max(0.0, min(1.0, start_pt[1])) * eff_h)), max(0, eff_h - 1))
-                start_coordinate_val = [sx, sy]
-            if all(math.isfinite(v) for v in end_pt):
-                ex = min(int(round(max(0.0, min(1.0, end_pt[0])) * eff_w)), max(0, eff_w - 1))
-                ey = min(int(round(max(0.0, min(1.0, end_pt[1])) * eff_h)), max(0, eff_h - 1))
-                end_coordinate_val = [ex, ey]
+            if flat_drag.shape[0] > 0:
+                start_pt = flat_drag[0].detach().cpu().float().tolist()
+                end_pt = flat_drag[-1].detach().cpu().float().tolist()
+                if all(math.isfinite(v) for v in start_pt):
+                    sx = min(int(round(max(0.0, min(1.0, start_pt[0])) * eff_w)), max(0, eff_w - 1))
+                    sy = min(int(round(max(0.0, min(1.0, start_pt[1])) * eff_h)), max(0, eff_h - 1))
+                    start_coordinate_val = [sx, sy]
+                if all(math.isfinite(v) for v in end_pt):
+                    ex = min(int(round(max(0.0, min(1.0, end_pt[0])) * eff_w)), max(0, eff_w - 1))
+                    ey = min(int(round(max(0.0, min(1.0, end_pt[1])) * eff_h)), max(0, eff_h - 1))
+                    end_coordinate_val = [ex, ey]
         if act_name in ("drag", "drag_start", "left_click_drag") and start_coordinate_val is None and coord is not None:
             start_coordinate_val = list(coord)
 
@@ -1174,11 +1344,26 @@ class FastVLAInferenceEngine:
             raw_mod = out.get("modifier_flags") if isinstance(out, dict) else getattr(out, "modifier_flags", None)
             hid_int = int(raw_hid.reshape(-1)[0].item()) if torch.is_tensor(raw_hid) and raw_hid.numel() > 0 else -1
             key_name = HID_VK_TO_KEY.get(hid_int)
+            if key_name is None and model_hid_to_vk(hid_int) != -1:
+                key_name = HID_VK_TO_KEY.get(model_hid_to_vk(hid_int))
             if key_name:
-                mods_dict = raw_mod[0] if isinstance(raw_mod, list) and raw_mod else {}
+                mods_dict = raw_mod[0] if isinstance(raw_mod, list) and raw_mod and isinstance(raw_mod[0], dict) else {}
                 combo = [m for m in ("ctrl", "alt", "shift", "cmd") if mods_dict.get(m)]
                 combo.append(key_name)
                 keys_val = combo
+
+        if (
+            (self.scroll_head_trained and act_name == "scroll" and scroll_delta_val is None)
+            or (self.key_payload_trained and act_name == "hotkey" and keys_val is None)
+            or (
+                self.flow_drag_trained
+                and act_name in ("drag", "drag_start", "left_click_drag")
+                and (start_coordinate_val is None or end_coordinate_val is None)
+            )
+        ):
+            authorized = False
+            if self.fail_closed_wait:
+                act_name = "wait"
 
         if motor_context is None and self.enable_rolling_kv and session_id and authorized and (coord is not None or act_name not in point_ops):
             act_idx_cur = ACTION_VOCAB_10.index(act_name) if act_name in ACTION_VOCAB_10 else len(ACTION_VOCAB_10)
@@ -1201,7 +1386,7 @@ class FastVLAInferenceEngine:
         text_payload_val = out.get("type_text_payload") if isinstance(out, dict) else None
         dt_ms = (time.perf_counter() - t0) * 1000.0
         event_memory_stats: Optional[Dict[str, int]] = None
-        if self.enable_event_memory and session_id:
+        if self.enable_event_memory and session_id and not overflow:
             ctx_t = out.get("context") if isinstance(out, dict) else getattr(out, "context", None)
             if torch.is_tensor(ctx_t) and ctx_t.numel() > 0:
                 vec = ctx_t.detach().float().reshape(ctx_t.shape[0], -1)[0].cpu()
@@ -1211,17 +1396,22 @@ class FastVLAInferenceEngine:
                     with self._memory_lock:
                         em = self._session_event_memories.get(session_id)
                         if em is None:
+                            allocated = True
                             while len(self._session_event_memories) >= self._max_sessions:
-                                self._session_event_memories.popitem(last=False)
-                            em = EventMemoryForest(
-                                window_size=self.max_history_steps,
-                                max_events=self.event_memory_max_events,
-                            )
-                            self._session_event_memories[session_id] = em
+                                if not self._evict_lru_unpinned(self._session_event_memories):
+                                    allocated = False
+                                    break
+                            if allocated:
+                                em = EventMemoryForest(
+                                    window_size=self.max_history_steps,
+                                    max_events=self.event_memory_max_events,
+                                )
+                                self._session_event_memories[session_id] = em
                         else:
                             self._session_event_memories.move_to_end(session_id)
-                        em.push(vec, action_idx=act_idx_em)
-                        event_memory_stats = em.stats()
+                        if em is not None:
+                            em.push(vec, action_idx=act_idx_em)
+                            event_memory_stats = em.stats()
 
         res = {
             "action": act_name,
@@ -1240,6 +1430,9 @@ class FastVLAInferenceEngine:
             "authorized": authorized,
             "backbone_overflow": overflow,
             "coord_strategy": self.coord_strategy,
+            "zoom_refined": zoom_refined,
+            "zoom_crop_box": zoom_crop_box,
+            "coarse_peak_probability": coarse_peak_probability,
             "checkpoint_loaded": self.checkpoint_loaded,
             "checkpoint_sha256": self.checkpoint_sha256 if self.checkpoint_loaded else None,
             "model_backend": self.model_backend,
@@ -1285,8 +1478,7 @@ class FastVLAInferenceEngine:
                 self.session_memories.pop(session_id, None)
                 self._session_cursors.pop(session_id, None)
                 self._session_event_memories.pop(session_id, None)
-                self._session_clip_frames.pop(session_id, None)
-                self._session_clip_last_seq.pop(session_id, None)
+                self._drop_clip_session_locked(session_id)
         finally:
             self._release_session_inference_lock(session_id, lock)
 
