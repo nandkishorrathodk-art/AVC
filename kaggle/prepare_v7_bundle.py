@@ -253,15 +253,27 @@ def main() -> None:
     input_root = Path("/kaggle/input")
     mounted_root = input_root / "{source_ds_name}"
     source_root = Path("/tmp/avcs_source")
-    rev_file = mounted_root / "avcs_source" / "SOURCE_REVISION"
-    if rev_file.is_file() and rev_file.read_text(encoding="utf-8").strip() == expected:
-        source_root = mounted_root / "avcs_source"
+    tree_matches = [
+        p.parent for p in input_root.rglob("SOURCE_REVISION")
+        if p.is_file() and p.read_text(encoding="utf-8").strip() == expected
+    ]
+    if len(tree_matches) == 1:
+        source_root = tree_matches[0]
+    elif len(tree_matches) > 1:
+        raise RuntimeError(f"Multiple SOURCE_REVISION trees match {{expected[:12]}}: {{tree_matches}}")
     else:
         archive = mounted_root / "avcs_source.zip"
         if not archive.is_file():
             matches = list(input_root.rglob("avcs_source.zip"))
             if len(matches) != 1:
-                raise RuntimeError(f"Expected avcs_source.zip matching {{expected[:12]}}")
+                found_revs = [
+                    f"{{p.parent}}:{{p.read_text(encoding='utf-8').strip()[:12]}}"
+                    for p in input_root.rglob("SOURCE_REVISION") if p.is_file()
+                ]
+                raise RuntimeError(
+                    f"Expected avcs_source.zip or SOURCE_REVISION matching {{expected[:12]}}; "
+                    f"found_zips={{len(matches)}}, found_trees={{found_revs}}"
+                )
             archive = matches[0]
         with zipfile.ZipFile(archive) as zf:
             if zf.testzip() is not None:
