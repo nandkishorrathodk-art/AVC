@@ -448,6 +448,8 @@ class H264VideoStreamClient:
                 want_idr = self._force_idr.is_set()
                 nal_bytes, is_key = self._encoder.encode_frame(rgb, force_idr=want_idr)
                 if not nal_bytes:
+                    self._stop_event.wait(period)
+                    next_at = time.monotonic() + period
                     continue
                 if want_idr and is_key:
                     self._force_idr.clear()

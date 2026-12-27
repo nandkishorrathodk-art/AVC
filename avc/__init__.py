@@ -18,12 +18,21 @@ from typing import Optional, Union
 
 import torch
 
-from avc.config import CortexConfig, ModelConfig, RetinaConfig, TrainingConfig, realtime_config
+try:
+    from avc.config import CortexConfig, ModelConfig, RetinaConfig, TrainingConfig, realtime_config
+except ModuleNotFoundError:  # pragma: no cover - legacy module removed in c26bd39
+    CortexConfig = ModelConfig = RetinaConfig = TrainingConfig = realtime_config = None  # type: ignore[assignment]
 from avc.core.dorsal import AFFORDANCE_CLASSES, INTERACTIVE_CLASSES
 from avc.core.predictive import STABILITY_STATES
 from avc.core.ventral import UI_CATEGORIES
-from avc.eye import ScreenEye, default_weights_path
-from avc.model import ArtificialVisualCortex, CortexState
+try:
+    from avc.eye import ScreenEye, default_weights_path
+except ModuleNotFoundError:  # pragma: no cover - legacy module removed in c26bd39
+    ScreenEye = default_weights_path = None  # type: ignore[assignment]
+try:
+    from avc.model import ArtificialVisualCortex, CortexState
+except ModuleNotFoundError:  # pragma: no cover - legacy module removed in c26bd39
+    ArtificialVisualCortex = CortexState = None  # type: ignore[assignment]
 from avc.telemetry import (
     AffordanceKind,
     RecommendedAction,
@@ -55,6 +64,10 @@ def load_cortex(
     Returns:
         ArtificialVisualCortex loaded in eval() mode.
     """
+    if ArtificialVisualCortex is None or default_weights_path is None:
+        raise ImportError(
+            "Legacy avc.config/avc.eye/avc.model modules were removed; use avcs.models.gui_actor_singlepass instead."
+        )
     target_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     cortex = ArtificialVisualCortex(config=config).to(target_device).eval()
 
