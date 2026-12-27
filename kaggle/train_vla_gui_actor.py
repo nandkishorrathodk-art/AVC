@@ -3762,22 +3762,35 @@ def precompute_anchor_pointer_probs(
     device: torch.device,
     *,
     max_replay_rows: int = 2000,
+    shard_rank: int = 0,
+    shard_world_size: int = 1,
 ) -> Dict[str, torch.Tensor]:
     """Snapshot untouched base pointer distributions once for HF replay rows (no extra VRAM at train time)."""
+    if shard_world_size < 1 or not (0 <= shard_rank < shard_world_size):
+        raise ValueError(f"Invalid shard config: rank={shard_rank}, world_size={shard_world_size}")
+    candidates: List[Tuple[int, str, str]] = []
+    seen_keys: set[str] = set()
+    limit = max(0, int(max_replay_rows))
+    for idx, raw_s in enumerate(getattr(dataset, "samples", [])):
+        if len(candidates) >= limit:
+            break
+        if float(raw_s.get("action_loss_mask", 1.0)) > 0.0:
+            continue
+        ep_key = str(raw_s.get("episode_id") or raw_s.get("image_id") or "default")
+        instr = str(raw_s.get("instruction") or "")
+        cache_key = f"{ep_key}::{instr}"
+        if cache_key in seen_keys:
+            continue
+        seen_keys.add(cache_key)
+        candidates.append((idx, cache_key, instr))
+
     cache: Dict[str, torch.Tensor] = {}
     was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
-            for idx, raw_s in enumerate(getattr(dataset, "samples", [])):
-                if len(cache) >= max(0, int(max_replay_rows)):
-                    break
-                if float(raw_s.get("action_loss_mask", 1.0)) > 0.0:
-                    continue
-                ep_key = str(raw_s.get("episode_id") or raw_s.get("image_id") or "default")
-                instr = str(raw_s.get("instruction") or "")
-                cache_key = f"{ep_key}::{instr}"
-                if cache_key in cache:
+            for pos, (idx, cache_key, instr) in enumerate(candidates):
+                if pos % shard_world_size != shard_rank:
                     continue
                 item = dataset[idx]
                 img_t = item["image"].unsqueeze(0)
@@ -4355,7 +4368,22 @@ def run_ddp_training(
     anchor_pointer_probs: Dict[str, torch.Tensor] = {}
     if float(weight_pointer_kl) > 0.0 and model_backend == "gui_actor_3b":
         raw_for_anchor = model.module if hasattr(model, "module") else model
-        anchor_pointer_probs = precompute_anchor_pointer_probs(raw_for_anchor, train_dataset, device)
+        anchor_pointer_probs = precompute_anchor_pointer_probs(
+            raw_for_anchor,
+            train_dataset,
+            device,
+            max_replay_rows=max(2000, int(hf_samples)),
+            shard_rank=(rank if is_distributed else 0),
+            shard_world_size=(world_size if is_distributed else 1),
+        )
+        if is_distributed:
+            gathered_anchors: List[Dict[str, torch.Tensor]] = [{} for _ in range(world_size)]
+            dist.all_gather_object(gathered_anchors, anchor_pointer_probs)
+            merged_anchors: Dict[str, torch.Tensor] = {}
+            for shard_dict in gathered_anchors:
+                if isinstance(shard_dict, dict):
+                    merged_anchors.update(shard_dict)
+            anchor_pointer_probs = merged_anchors
         if rank == 0:
             logger.info(
                 "[POINTER-ANCHOR-KL] Cached %d base pointer distributions (weight=%.3f).",
@@ -4534,6 +4562,11 @@ def run_ddp_training(
                                 if enable_flow_drag:
                                     drop_cursor = drop_cursor & (sub_actions != ACTION_VOCAB_10.index("drag_start"))
                                 model_cursor_pre = model_cursor_pre.masked_fill(drop_cursor.reshape(-1, 1), 0.5)
+                        sub_act_active = (
+                            (sub_act_mask.reshape(-1) > 0.0)
+                            if sub_act_mask is not None
+                            else torch.ones_like(sub_actions, dtype=torch.bool)
+                        )
                         outputs = model(
                             sub_images,
                             queries=sub_queries,
@@ -4541,9 +4574,14 @@ def run_ddp_training(
                             prev_actions=(model_prev_act if (use_rolling_kv or enable_flow_drag) else None),
                             cursor_pre_xy=model_cursor_pre,
                             target_drag=(sub_drag if enable_flow_drag else None),
-                            drag_mask=((sub_actions == 4) if enable_flow_drag else None),
+                            drag_mask=(((sub_actions == 4) & sub_act_active) if enable_flow_drag else None),
                         )
                     else:
+                        sub_act_active = (
+                            (sub_act_mask.reshape(-1) > 0.0)
+                            if sub_act_mask is not None
+                            else torch.ones_like(sub_actions, dtype=torch.bool)
+                        )
                         outputs = model(sub_images, queries=sub_queries)
                     loss_dict = criterion(
                         model_out=outputs,
@@ -4557,11 +4595,11 @@ def run_ddp_training(
                         action_class_weights=action_class_weights,
                         action_loss_mask=sub_act_mask,
                         spatial_loss_mask=sub_sp_mask,
-                        scroll_mask=(sub_actions == 5),
-                        drag_mask=(sub_actions == 4),
+                        scroll_mask=((sub_actions == 5) & sub_act_active),
+                        drag_mask=((sub_actions == 4) & sub_act_active),
                         target_hid=sub_hid,
                         target_modifiers=sub_mod,
-                        key_mask=(sub_actions == 6),
+                        key_mask=((sub_actions == 6) & sub_act_active),
                     )
                     step_overflow = bool(outputs.get("backbone_overflow", False))
                     loss = loss_dict["loss"]
@@ -4611,6 +4649,15 @@ def run_ddp_training(
                             and cur_stp_t.shape[0] == 1
                         ):
                             cur_stp_f = cur_stp_t.float()
+                            if (
+                                cur_stp_f.shape[-1] != stp_aux_model.state_dim
+                                and cur_stp_t is outputs.get("raw_pointer_hidden")
+                                and getattr(unwrapped_model, "query_proj", None) is not None
+                                and cur_stp_f.shape[-1] == int(getattr(unwrapped_model, "backbone_hidden_dim", -1))
+                            ):
+                                q_proj = unwrapped_model.query_proj
+                                q_dtype = next(q_proj.parameters()).dtype
+                                cur_stp_f = q_proj(cur_stp_f.to(dtype=q_dtype)).float()
                             if cur_stp_f.shape[-1] != stp_aux_model.state_dim:
                                 if cur_stp_f.shape[-1] > stp_aux_model.state_dim:
                                     cur_stp_f = cur_stp_f[..., : stp_aux_model.state_dim]
@@ -4933,6 +4980,11 @@ def run_ddp_training(
                         )
                     else:
                         v_out = unwrapped(v_imgs, queries=v_batch.get("instruction"))
+                    v_act_active = (
+                        (v_act_mask.reshape(-1) > 0.0)
+                        if v_act_mask is not None
+                        else torch.ones_like(v_actions, dtype=torch.bool)
+                    )
                     v_loss_dict = criterion(
                         model_out=v_out,
                         target_actions=v_actions,
@@ -4945,11 +4997,11 @@ def run_ddp_training(
                         action_class_weights=action_class_weights,
                         action_loss_mask=v_act_mask,
                         spatial_loss_mask=v_sp_mask,
-                        scroll_mask=(v_actions == 5),
-                        drag_mask=(v_actions == 4),
+                        scroll_mask=((v_actions == 5) & v_act_active),
+                        drag_mask=((v_actions == 4) & v_act_active),
                         target_hid=v_hid,
                         target_modifiers=v_mod,
-                        key_mask=(v_actions == 6),
+                        key_mask=((v_actions == 6) & v_act_active),
                     )
                     local_loss_acc += v_loss_dict["loss"].item()
                     local_batches += 1

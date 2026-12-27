@@ -729,14 +729,16 @@ class FastVLAInferenceEngine:
         if isinstance(image, bytes):
             image = decode_turbo_jpeg(image)
         if isinstance(image, Image.Image):
-            return image.convert("RGB")
+            return image if image.mode == "RGB" else image.convert("RGB")
         if isinstance(image, np.ndarray):
             arr = image
             if arr.ndim == 2:
-                return Image.fromarray(arr.astype(np.uint8), mode="L").convert("RGB")
+                arr_u8 = arr if arr.dtype == np.uint8 else arr.astype(np.uint8)
+                return Image.fromarray(arr_u8, mode="L").convert("RGB")
             if arr.shape[-1] == 4:
                 arr = arr[:, :, :3]
-            return Image.fromarray(arr.astype(np.uint8), mode="RGB")
+            arr_u8 = arr if arr.dtype == np.uint8 else arr.astype(np.uint8)
+            return Image.fromarray(arr_u8, mode="RGB")
         raise ValueError(f"Unsupported image type: {type(image)}")
 
     def _evict_lru_unpinned(

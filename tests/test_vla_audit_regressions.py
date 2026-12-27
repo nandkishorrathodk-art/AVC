@@ -446,3 +446,102 @@ def test_pointer_calibration_and_showdown_fail_closed(tmp_path: Path):
         BenchmarkSample("s1", "click", (1, 1, 5, 5), (3, 3), image_bytes=b"", canonical_size=(640, 480)),
     )
     assert sr.error == "boom"
+
+
+def test_lora_guards_flag_and_patch_coords_cache(monkeypatch):
+    from avcs.models import gui_actor_singlepass as sp
+
+    base = torch.nn.Linear(4, 4, bias=False).half()
+    calls = {"n": 0}
+    orig_sanitize = sp._sanitize_fp16
+
+    def _counting_sanitize(x, max_abs=32768.0):
+        calls["n"] += 1
+        return orig_sanitize(x, max_abs=max_abs)
+
+    monkeypatch.setattr(sp, "_sanitize_fp16", _counting_sanitize)
+    x = torch.ones((1, 4), dtype=torch.float16)
+
+    lora_on = sp.LoRALinear(base, r=2, fp16_guards_enabled=True)
+    _ = lora_on(x)
+    assert calls["n"] == 1
+
+    calls["n"] = 0
+    lora_off = sp.LoRALinear(base, r=2, fp16_guards_enabled=False)
+    _ = lora_off(x)
+    assert calls["n"] == 0
+
+    model = sp.MSGUIActorSinglePassVLA(dry_run=True, backbone_hidden_dim=64, query_dim=32)
+    g1 = model._get_patch_coords_grid(4, 6, torch.device("cpu"))
+    g2 = model._get_patch_coords_grid(4, 6, torch.device("cpu"))
+    assert g1 is g2 and g1.shape == (24, 2)
+    for gh in range(1, 20):
+        model._get_patch_coords_grid(gh, 2, torch.device("cpu"))
+    assert len(model._patch_coords_cache) <= 16
+
+
+def test_stp_aux_uses_query_proj_not_slice():
+    src = Path("kaggle/train_vla_gui_actor.py").read_text(encoding="utf-8")
+    assert 'cur_stp_t is outputs.get("raw_pointer_hidden")' in src
+    assert "q_proj(cur_stp_f.to(dtype=q_dtype)).float()" in src
+    assert "max_replay_rows=max(2000, int(hf_samples))" in src
+    assert "scroll_mask=((sub_actions == 5) & sub_act_active)" in src
+    assert "drag_mask=((sub_actions == 4) & sub_act_active)" in src
+    assert "key_mask=((sub_actions == 6) & sub_act_active)" in src
+
+
+def test_anchor_precompute_sharding_and_zero_copy_pil():
+    import importlib.util
+    from PIL import Image
+    from avcs.runtime.vla_engine import FastVLAInferenceEngine
+
+    spec = importlib.util.spec_from_file_location("train_vla_gui_actor_shard", Path("kaggle/train_vla_gui_actor.py"))
+    assert spec is not None and spec.loader is not None
+    trainer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trainer)
+
+    class _MiniDS:
+        def __init__(self) -> None:
+            self.samples = [
+                {"episode_id": f"ep{i}", "instruction": f"click {i}", "action_loss_mask": 0.0}
+                for i in range(5)
+            ] + [{"episode_id": "win", "instruction": "skip", "action_loss_mask": 1.0}]
+
+        def __getitem__(self, idx: int):
+            return {"image": torch.zeros((3, 8, 8))}
+
+    class _MiniModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dry_run = True
+            self.calls = 0
+
+        def forward(self, img, queries=None):
+            self.calls += 1
+            base = float(int(queries[0].split()[-1]))
+            return {
+                "attn_logits": torch.tensor([[base, 0.0, 1.0]]),
+                "patch_coords": torch.tensor([[0.1, 0.1], [0.5, 0.5], [0.9, 0.9]]),
+                "backbone_overflow": False,
+            }
+
+    ds = _MiniDS()
+    with pytest.raises(ValueError, match="Invalid shard"):
+        trainer.precompute_anchor_pointer_probs(_MiniModel(), ds, torch.device("cpu"), shard_rank=2, shard_world_size=2)
+
+    m_full = _MiniModel()
+    full = trainer.precompute_anchor_pointer_probs(m_full, ds, torch.device("cpu"))
+    m0, m1 = _MiniModel(), _MiniModel()
+    s0 = trainer.precompute_anchor_pointer_probs(m0, ds, torch.device("cpu"), shard_rank=0, shard_world_size=2)
+    s1 = trainer.precompute_anchor_pointer_probs(m1, ds, torch.device("cpu"), shard_rank=1, shard_world_size=2)
+    assert m_full.calls == 5 and m0.calls == 3 and m1.calls == 2
+    assert set(s0).isdisjoint(s1)
+    assert set(s0) | set(s1) == set(full)
+    for k, v in full.items():
+        assert torch.equal({**s0, **s1}[k], v)
+
+    eng = FastVLAInferenceEngine(model=torch.nn.Linear(1, 1), precision="fp32")
+    rgb = Image.new("RGB", (16, 12), (10, 20, 30))
+    assert eng._to_native_pil(rgb) is rgb
+    rgba = Image.new("RGBA", (16, 12), (10, 20, 30, 255))
+    assert eng._to_native_pil(rgba).mode == "RGB"

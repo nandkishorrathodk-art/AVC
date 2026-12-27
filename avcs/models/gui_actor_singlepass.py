@@ -8,7 +8,7 @@ preserving mathematical parity with `GUI-Actor-3B-Qwen2.5-VL` and attaching AVCS
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import nullcontext
 import functools
 import inspect
@@ -264,6 +264,7 @@ class LoRALinear(nn.Module):
         r: int = 16,
         lora_alpha: float = 32.0,
         lora_dropout: float = 0.05,
+        fp16_guards_enabled: bool = True,
     ) -> None:
         super().__init__()
         self.base_layer = base_layer
@@ -274,6 +275,7 @@ class LoRALinear(nn.Module):
         self.r = int(r)
         self.lora_alpha = float(lora_alpha)
         self.scaling = self.lora_alpha / float(max(1, self.r))
+        self.fp16_guards_enabled = bool(fp16_guards_enabled)
         self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
 
         dev = getattr(getattr(base_layer, "weight", None), "device", torch.device("cpu"))
@@ -283,7 +285,11 @@ class LoRALinear(nn.Module):
         nn.init.zeros_(self.lora_B.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_safe = _sanitize_fp16(x, max_abs=32768.0) if x.dtype == torch.float16 else x
+        x_safe = (
+            _sanitize_fp16(x, max_abs=32768.0)
+            if (self.fp16_guards_enabled and x.dtype == torch.float16)
+            else x
+        )
         base_out = self.base_layer(x_safe)
         lora_in = self.lora_dropout(x_safe.to(dtype=self.lora_A.weight.dtype))
         lora_delta = self.lora_B(self.lora_A(lora_in)) * self.scaling
@@ -646,7 +652,7 @@ def load_ms_gui_actor_backbone(
 
 def _pil_from_image_item(item: Any) -> Image.Image:
     if isinstance(item, Image.Image):
-        return item.convert("RGB")
+        return item if item.mode == "RGB" else item.convert("RGB")
     if isinstance(item, torch.Tensor):
         t = item.detach().cpu()
         arr = t.permute(1, 2, 0).numpy()
@@ -655,12 +661,14 @@ def _pil_from_image_item(item: Any) -> Image.Image:
                 arr = (arr * 255.0).clip(0, 255).astype(np.uint8)
             else:
                 arr = arr.clip(0, 255).astype(np.uint8)
-        return Image.fromarray(arr).convert("RGB")
+        img = Image.fromarray(arr)
+        return img if img.mode == "RGB" else img.convert("RGB")
     if isinstance(item, np.ndarray):
         arr = item
         if arr.dtype != np.uint8:
             arr = (arr * 255.0).clip(0, 255).astype(np.uint8) if arr.max() <= 1.0 else arr.clip(0, 255).astype(np.uint8)
-        return Image.fromarray(arr).convert("RGB")
+        img = Image.fromarray(arr)
+        return img if img.mode == "RGB" else img.convert("RGB")
     return Image.new("RGB", (1280, 800), color=(128, 128, 128))
 
 
@@ -1216,6 +1224,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         self._static_prefix_uses_dynamic_cache: bool = False
         self.static_prefix_cache_hits: int = 0
         self.static_prefix_cache_misses: int = 0
+        self._patch_coords_cache: "OrderedDict[Tuple[int, int, str], torch.Tensor]" = OrderedDict()
         if not 0.0 < self.memory_recency_decay <= 1.0:
             raise ValueError(f"memory_recency_decay must be in (0, 1], got {memory_recency_decay}")
         self.conditional_drag_inference = conditional_drag_inference
@@ -1406,7 +1415,13 @@ class MSGUIActorSinglePassVLA(nn.Module):
                     setattr(
                         attn,
                         proj_name,
-                        LoRALinear(proj, r=r, lora_alpha=lora_alpha, lora_dropout=lora_dropout),
+                        LoRALinear(
+                            proj,
+                            r=r,
+                            lora_alpha=lora_alpha,
+                            lora_dropout=lora_dropout,
+                            fp16_guards_enabled=self.enable_fp16_guards,
+                        ),
                     )
                     wrapped += 1
         self.lora_config = {
@@ -1959,6 +1974,25 @@ class MSGUIActorSinglePassVLA(nn.Module):
         offsets = features.new_zeros((features.shape[0], 2), dtype=torch.float32)
         return attention.new_tensor(point, dtype=torch.float32), offsets, stride
 
+    def _get_patch_coords_grid(self, gh: int, gw: int, device: torch.device) -> torch.Tensor:
+        """Return a cached read-only normalized (gh*gw, 2) patch-center grid."""
+        cache = getattr(self, "_patch_coords_cache", None)
+        key = (int(gh), int(gw), str(device))
+        if cache is not None:
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
+        xs = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) / gw
+        ys = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh
+        my, mx = torch.meshgrid(ys, xs, indexing="ij")
+        coords = torch.stack([mx.flatten(), my.flatten()], dim=-1)
+        if cache is not None:
+            cache[key] = coords
+            while len(cache) > 16:
+                cache.popitem(last=False)
+        return coords
+
     def _forward_dry(
         self,
         images: Any,
@@ -1980,10 +2014,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
         b = img_t.shape[0]
         gh, gw = 10, 16
         pooled = F.adaptive_avg_pool2d(img_t, (gh, gw)).permute(0, 2, 3, 1).reshape(b, gh * gw, 3)
-        xs = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) / gw
-        ys = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh
-        my, mx = torch.meshgrid(ys, xs, indexing="ij")
-        coords = torch.stack([mx.flatten(), my.flatten()], dim=-1)  # (K, 2)
+        coords = self._get_patch_coords_grid(gh, gw, device)
 
         patch_feats = self.dry_img_proj(pooled)
         # Add deterministic spatial basis so linear attention can distinguish patches
@@ -2150,16 +2181,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
         # tower. CUDA nonzero() would synchronize the entire forward stream.
         img_tok_id = getattr(self.backbone.config, "image_token_id", 151655)
         ptr_pad_id = getattr(self.backbone.config, "pointer_pad_token_id", 151669)
+        input_ids_cpu = inputs["input_ids"]
         grid_sizes = inputs.get("image_grid_thw")
-        visual_indices = [
-            torch.nonzero(row == img_tok_id, as_tuple=True)[0].to(device, non_blocking=True)
-            for row in inputs["input_ids"]
+        visual_indices_cpu = [
+            torch.nonzero(row == img_tok_id, as_tuple=True)[0]
+            for row in input_ids_cpu
         ]
-        pointer_indices = [
-            torch.nonzero(row == ptr_pad_id, as_tuple=True)[0][:1].to(device, non_blocking=True)
-            for row in inputs["input_ids"]
+        pointer_indices_cpu = [
+            torch.nonzero(row == ptr_pad_id, as_tuple=True)[0][:1]
+            for row in input_ids_cpu
         ]
-        original_visual_token_count = max(idx.numel() for idx in visual_indices)
+        visual_indices = [idx.to(device, non_blocking=True) for idx in visual_indices_cpu]
+        pointer_indices = [idx.to(device, non_blocking=True) for idx in pointer_indices_cpu]
+        original_visual_token_count = max(idx.numel() for idx in visual_indices_cpu)
         inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
 
         input_ids = inputs["input_ids"]
@@ -2241,6 +2275,9 @@ class MSGUIActorSinglePassVLA(nn.Module):
             )
             input_ids = compressed.input_ids
             # Compression changes both the visual span and the pointer offset.
+            input_ids_cpu = None
+            visual_indices_cpu = None
+            pointer_indices_cpu = None
             visual_indices = [torch.nonzero(row == img_tok_id, as_tuple=True)[0] for row in input_ids]
             pointer_indices = [torch.nonzero(row == ptr_pad_id, as_tuple=True)[0][:1] for row in input_ids]
             inputs_embeds = compressed.inputs_embeds
@@ -2257,9 +2294,19 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 and visual_indices[0].numel() > 0
                 and pointer_indices[0].numel() > 0
             )
-            prefix_len = int(visual_indices[0][0].item()) if can_use_prefix_cache else 0
-            if can_use_prefix_cache and prefix_len >= 4 and int(pointer_indices[0][0].item()) >= prefix_len:
-                prefix_key = tuple(int(tok) for tok in input_ids[0, :prefix_len].detach().cpu().tolist())
+            prefix_len = (
+                int(visual_indices_cpu[0][0].item())
+                if (can_use_prefix_cache and visual_indices_cpu is not None)
+                else (int(visual_indices[0][0].item()) if can_use_prefix_cache else 0)
+            )
+            pointer_pos_0 = (
+                int(pointer_indices_cpu[0][0].item())
+                if (can_use_prefix_cache and pointer_indices_cpu is not None)
+                else (int(pointer_indices[0][0].item()) if can_use_prefix_cache else -1)
+            )
+            if can_use_prefix_cache and prefix_len >= 4 and pointer_pos_0 >= prefix_len:
+                prefix_src = input_ids_cpu[0, :prefix_len] if input_ids_cpu is not None else input_ids[0, :prefix_len].detach().cpu()
+                prefix_key = tuple(int(tok) for tok in prefix_src.tolist())
                 seq_len = int(inputs_embeds.shape[1])
                 full_mask = attention_mask if attention_mask is not None else torch.ones((1, seq_len), device=device, dtype=torch.long)
                 prefix_pos = position_ids[..., :prefix_len] if position_ids is not None else None
@@ -2421,10 +2468,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
             if pruned_visual_coords is not None:
                 coords_i = pruned_visual_coords[i].to(device=device, dtype=torch.float32)
             else:
-                xs = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) / gw
-                ys = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh
-                my, mx = torch.meshgrid(ys, xs, indexing="ij")
-                coords_i = torch.stack([mx.flatten(), my.flatten()], dim=-1)
+                coords_i = self._get_patch_coords_grid(gh, gw, device)
             if coords_i.shape[0] != attn_f.shape[-1]:
                 k_len = attn_f.shape[-1]
                 coords_i = (
@@ -2724,10 +2768,7 @@ class MSGUIActorSinglePassVLA(nn.Module):
                 attn_f = torch.full_like(attn_f, 1.0 / float(k_safe))
 
             gh, gw = latest_grid_hws[i]
-            xs = (torch.arange(gw, device=device, dtype=torch.float32) + 0.5) / gw
-            ys = (torch.arange(gh, device=device, dtype=torch.float32) + 0.5) / gh
-            my, mx = torch.meshgrid(ys, xs, indexing="ij")
-            coords_i = torch.stack([mx.flatten(), my.flatten()], dim=-1)
+            coords_i = self._get_patch_coords_grid(gh, gw, device)
 
             coords_list.append(coords_i)
             attn_list.append(attn_f)
