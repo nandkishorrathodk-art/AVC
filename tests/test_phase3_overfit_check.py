@@ -13,6 +13,7 @@ from avcs.data.lerobot_v3 import LeRobotV3TrajectoryEpisode, save_lerobot_v3_sha
 from avcs.data.native_recorder import run_recorder_smoke_test
 from avcs.train.overfit_check import (
     audit_recorded_coverage,
+    _decode_sample_rgb,
     _extract_training_samples,
     load_dry_run_diagnostic_checkpoint,
     run_phase3_overfit_check,
@@ -52,8 +53,68 @@ def test_checkpoint_evaluation_sampling_covers_every_validation_episode():
 
     samples = _extract_training_samples(episodes, max_samples=2, require_episode_coverage=True)
     assert {sample["episode_id"] for sample in samples} == {"val_a", "val_b"}
+    compressed = _extract_training_samples(episodes, all_samples=True, keep_encoded_rgb=True)
+    for sample in compressed:
+        source = next(ep[0] for ep in episodes if ep[0].episode_id == sample["episode_id"])
+        assert sample["image"] is source.image_bytes
+        rgb = _decode_sample_rgb(sample["image"], (400, 640), True)
+        assert rgb.size == (640, 400) and any(lo < hi for lo, hi in rgb.getextrema())
     with pytest.raises(ValueError, match="cannot cover all 2 evaluation episodes"):
         _extract_training_samples(episodes, max_samples=1, require_episode_coverage=True)
+
+
+def test_all_sample_evaluation_preserves_every_step_in_episode_order():
+    t0 = 95_000_000
+    episodes = []
+    for episode_index, (episode_id, actions) in enumerate((
+        ("val_b", (8, 3, 0)),
+        ("val_a", (7, 9)),
+    )):
+        episode = []
+        for step, action in enumerate(actions):
+            frame_ns = t0 + episode_index * 100_000_000 + step * 10_000_000
+            episode.append(LeRobotV3TrajectoryEpisode(
+                episode_id=episode_id,
+                step_index=step,
+                video_frame_index=step,
+                frame_present_ns=frame_ns,
+                action_event_ns=frame_ns + 2_000_000,
+                screen_width=640,
+                screen_height=400,
+                dpi_scale=1.0,
+                task_instruction=f"step {step}",
+                action_kind=action,
+                target_xy=(0.5, 0.5),
+                pixel_diff_ratio=0.05,
+                image_bytes=_make_distinct_ui_jpeg(
+                    640, 400, 0.5, 0.5, (60 + step * 30, 120, 240)
+                ),
+            ))
+        episodes.append(list(reversed(episode)))
+
+    samples = _extract_training_samples(
+        episodes,
+        max_samples=1,
+        balance_classes=True,
+        sequential_order=True,
+        require_episode_coverage=True,
+        all_samples=True,
+    )
+
+    assert [(sample["episode_id"], sample["step_index"]) for sample in samples] == [
+        ("val_a", 0), ("val_a", 1), ("val_b", 0), ("val_b", 1), ("val_b", 2),
+    ]
+    assert [sample["action_idx"] for sample in samples] == [7, 9, 8, 3, 0]
+    assert [sample["prev_action_idx"] for sample in samples] == [10, 7, 10, 8, 3]
+    replay = _extract_training_samples(episodes, all_samples=True, motor_prior=True)
+    assert [sample["prev_action_idx"] for sample in replay] == [10, 7, 10, 10, 3]
+    frames = [step for episode in episodes for step in episode]
+    import dataclasses
+    # A STOP after WAIT must still see the last motor action.
+    sequence = [dataclasses.replace(frames[0], step_index=i, action_kind=action)
+                for i, action in enumerate((6, 8, 8, 9))]
+    replay = _extract_training_samples([sequence], all_samples=True, motor_prior=True)
+    assert [sample["prev_action_idx"] for sample in replay] == [10, 6, 6, 6]
 
 
 def test_dry_run_checkpoint_restore_tracks_episode_provenance_and_rejects_real_checkpoints(tmp_path):

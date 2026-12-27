@@ -1,0 +1,79 @@
+{
+  "train_pairs": 6062,
+  "val_pairs": 804,
+  "val_episodes": 17,
+  "state_dim": 195,
+  "baseline_no_stp": {
+    "causal_policy": {
+      "micro_acc_pct": 79.48,
+      "macro_recall_pct": 26.88,
+      "interaction_pct": 14.43,
+      "interaction_hits": "14/97",
+      "per_class": {
+        "left_click": "1/36",
+        "right_click": "0/3",
+        "double_click": "0/5",
+        "mouse_move": "550/575",
+        "drag_start": "0/9",
+        "scroll": "0/8",
+        "hotkey": "0/21",
+        "type_text": "13/15",
+        "wait": "75/132"
+      }
+    },
+    "offline_inverse_dynamics": {
+      "micro_acc_pct": 0.12,
+      "macro_recall_pct": 2.22,
+      "interaction_pct": 1.03,
+      "interaction_hits": "1/97",
+      "per_class": {
+        "left_click": "0/36",
+        "right_click": "0/3",
+        "double_click": "1/5",
+        "mouse_move": "0/575",
+        "drag_start": "0/9",
+        "scroll": "0/8",
+        "hotkey": "0/21",
+        "type_text": "0/15",
+        "wait": "0/132"
+      }
+    }
+  },
+  "stp_joint_aux": {
+    "causal_policy": {
+      "micro_acc_pct": 78.23,
+      "macro_recall_pct": 33.4,
+      "interaction_pct": 17.53,
+      "interaction_hits": "17/97",
+      "per_class": {
+        "left_click": "1/36",
+        "right_click": "2/3",
+        "double_click": "0/5",
+        "mouse_move": "555/575",
+        "drag_start": "0/9",
+        "scroll": "0/8",
+        "hotkey": "1/21",
+        "type_text": "13/15",
+        "wait": "57/132"
+      }
+    },
+    "offline_inverse_dynamics": {
+      "micro_acc_pct": 81.34,
+      "macro_recall_pct": 53.26,
+      "interaction_pct": 46.39,
+      "interaction_hits": "45/97",
+      "per_class": {
+        "left_click": "18/36",
+        "right_click": "3/3",
+        "double_click": "3/5",
+        "mouse_move": "556/575",
+        "drag_start": "0/9",
+        "scroll": "1/8",
+        "hotkey": "7/21",
+        "type_text": "13/15",
+        "wait": "53/132"
+      }
+    }
+  },
+  "honest_scope": "Causal policy reads ONLY state_t + cursor_pre/prev_action (no future pixels). Offline inverse dynamics reads (state_t, state_{t+1}) purely to measure transition signal strength and provide auxiliary representation supervision."
+}

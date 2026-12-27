@@ -1,8 +1,9 @@
 # Validation Packages and the Active VLA
 
 This repository contains several validation packages from different project
-milestones. They are not separate production models. The active GUI policy is
-the local `MSGUIActorSinglePassVLA` path documented in the root README.
+milestones. The active GUI policy is `MSGUIActorSinglePassVLA`, documented in
+the root README. This page includes the local checkpoint path. The deployment
+target uses the same policy on an AVCS-controlled cloud GPU.
 
 ## Active model
 
@@ -14,8 +15,9 @@ the local `MSGUIActorSinglePassVLA` path documented in the root README.
   or run `StreamingVisualCortexV2`.
 - Evaluation sources: `avcs/eval/`, `kaggle/eval_gui_actor_showdown.py`, and
   the gate reports under `docs/`.
-- Runtime inference must remain local and pure RGB. No cloud model, external
-  planner, DOM, accessibility tree, or OCR is part of the active control path.
+- Runtime screen inference uses Pure-RGB frames. The deployment path uses
+  AVCS-owned inference without a third-party hosted model, external planner,
+  DOM, accessibility tree, or OCR.
 - The model currently uses the GUI-Actor/Qwen2.5-VL-3B pretrained backbone.
   “Local inference” does not mean the backbone was pretrained from scratch by
   this repository.

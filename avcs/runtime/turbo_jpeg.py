@@ -1,9 +1,7 @@
 """Low-Latency Turbo JPEG Compression for AVCS Thin-Client Streaming.
 
-Optimized for:
-1. Encoding speed: <15ms on 1280x800 desktop frames.
-2. Compressed payload: <35KB for real-time cloud dispatch.
-3. Single-pass 4:2:0 chroma subsampling for low transmission latency.
+Uses single-pass 4:2:0 subsampling. Payload and encoding time depend on the
+resolution, image content, codec and host.
 """
 from __future__ import annotations
 
@@ -24,10 +22,8 @@ def encode_turbo_jpeg(
 ) -> bytes:
     """Encodes an RGB frame to JPEG bytes at native resolution using fast single-pass Turbo quantization.
 
-    Guarantees:
-    1. Zero downscaling: preserves 100% of native desktop pixels (1280x800) for sharp text/icon clarity.
-    2. Sub-5ms encoding latency via Pillow/libjpeg-turbo or simplejpeg.
-    3. Zero-copy passthrough if input is already JPEG compressed.
+    The optional simplejpeg codec avoids conversion to a Pillow image.
+    Native dimensions are preserved. JPEG compression is lossy.
 
     Args:
         frame: RGB image as numpy uint8 array (H, W, 3), PIL Image, or pre-compressed JPEG bytes.
@@ -50,8 +46,10 @@ def encode_turbo_jpeg(
         if simplejpeg is not None and arr.dtype == np.uint8 and arr.ndim == 3:
             try:
                 c_frame = np.ascontiguousarray(arr)
-                return simplejpeg.encode_jpeg(c_frame, quality=quality, colorspace="RGB", colorsubsamp="420", fastdct=True)
-            except Exception:
+                return simplejpeg.encode_jpeg(
+                    c_frame, quality=quality, colorspace="RGB", colorsubsampling="420", fastdct=False,
+                )
+            except (ValueError, RuntimeError):
                 pass
         img = Image.fromarray(arr)
     else:
@@ -71,11 +69,14 @@ def decode_turbo_jpeg(jpeg_bytes: Union[bytes, bytearray, memoryview]) -> Image.
     raw = bytes(jpeg_bytes) if isinstance(jpeg_bytes, memoryview) else jpeg_bytes
     if simplejpeg is not None:
         try:
-            arr = simplejpeg.decode_jpeg(raw, colorspace="RGB", fastdct=True)
+            arr = simplejpeg.decode_jpeg(raw, colorspace="RGB", fastdct=False)
             return Image.fromarray(arr)
         except Exception:
             pass
     img = Image.open(io.BytesIO(raw))
+    # Pillow defers pixel decoding until first access. Finish it inside the
+    # decode stage so it is included in server telemetry, even in dry runs.
+    img.load()
     return img if img.mode == "RGB" else img.convert("RGB")
 
 
@@ -84,7 +85,7 @@ def decode_turbo_jpeg_to_numpy(jpeg_bytes: Union[bytes, bytearray, memoryview]) 
     raw = bytes(jpeg_bytes) if isinstance(jpeg_bytes, memoryview) else jpeg_bytes
     if simplejpeg is not None:
         try:
-            return simplejpeg.decode_jpeg(raw, colorspace="RGB", fastdct=True)
+            return simplejpeg.decode_jpeg(raw, colorspace="RGB", fastdct=False)
         except Exception:
             pass
     img = decode_turbo_jpeg(raw)

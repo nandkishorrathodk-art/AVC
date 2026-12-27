@@ -16,6 +16,10 @@ from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from avcs.os_io.computer import INPUT, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL
+
+
+_SendInput = None
 
 # Pre-bind Win32 DLLs and APIs at module level to eliminate runtime lookup latency
 if sys.platform == "win32":
@@ -30,6 +34,9 @@ if sys.platform == "win32":
         _mouse_event = _user32.mouse_event
         _keybd_event = _user32.keybd_event
         _VkKeyScanW = _user32.VkKeyScanW
+        _SendInput = _user32.SendInput
+        _SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int]
+        _SendInput.restype = ctypes.c_uint
     except Exception:
         _user32 = None
         _winmm = None
@@ -41,6 +48,7 @@ if sys.platform == "win32":
         _mouse_event = None
         _keybd_event = None
         _VkKeyScanW = None
+        _SendInput = None
 else:
     _user32 = None
     _winmm = None
@@ -224,7 +232,13 @@ class CornerBreakoutFailSafe:
             raise SafetyBreakoutException("Fail-safe engaged: cursor moved to corner breakout region.")
 
         hit, corner_name = self.is_corner(
-            pixel_x, pixel_y, screen_width, screen_height, self.corner_margin_px
+            pixel_x,
+            pixel_y,
+            screen_width,
+            screen_height,
+            self.corner_margin_px,
+            exclude_top_right=self.exclude_top_right,
+            exclude_bottom_left=self.exclude_bottom_left,
         )
         if hit:
             self.trigger(corner_name, pixel_x, pixel_y)
@@ -344,6 +358,21 @@ class HandMotor:
         self._latched = False
         self._keybd_event = _keybd_event
         self._VkKeyScanW = _VkKeyScanW
+        # Set only by a live continuous session after its local grant checks
+        # are wired. The callback checks the exact frame again at dispatch.
+        self.stream_guard: Optional[Callable[[], bool]] = None
+
+    def _check_stream_pointer(self, expected: Optional[Tuple[int, int]] = None) -> None:
+        if self.stream_guard is None:
+            return
+        if self.failsafe.poll_hardware() or self.is_latched:
+            self._latched = True
+            raise SafetyBreakoutException("Corner breakout during streamed motion")
+        if not self.stream_guard():
+            raise RuntimeError("Stream stopped or source frame expired before pointer dispatch")
+        position = self.failsafe.get_hardware_cursor_pos()
+        if position is None or (expected is not None and position != expected):
+            raise RuntimeError("Cannot confirm streamed cursor position")
 
     @property
     def is_latched(self) -> bool:
@@ -366,6 +395,10 @@ class HandMotor:
 
         if sys.platform != "win32":
             return
+
+        if self.failsafe.poll_hardware():
+            self._latched = True
+            raise RuntimeError("Fail-safe engaged: cursor moved to corner breakout region.")
 
         w, h = CornerBreakoutFailSafe.get_screen_dimensions()
 
@@ -450,6 +483,15 @@ class HandMotor:
         if sys.platform != "win32":
             return False
 
+        if self.stream_guard is not None:
+            # Continuous control uses direct positioning. Do not consume the
+            # remaining frame lifetime interpolating a cosmetic approach.
+            self._check_stream_pointer()
+            if _SetCursorPos is None or not _SetCursorPos(target_x, target_y):
+                return False
+            self._check_stream_pointer((target_x, target_y))
+            return True
+
         start_pt = self.get_cursor_pos()
         waypoints = self.generate_trajectory(start_pt, (target_x, target_y), duration_s)
 
@@ -483,18 +525,41 @@ class HandMotor:
 
         self._check_failsafe()
 
+        if self.stream_guard is not None:
+            for index in range(clicks):
+                if index:
+                    time.sleep(0.04)
+                self._check_stream_pointer((target_x, target_y))
+                if not self._send_stream_click(down_flag, up_flag):
+                    return False
+            return True
+
         if _mouse_event is None:
             return False
 
-        for idx in range(clicks):
-            if idx > 0:
-                time.sleep(0.04)
-            else:
-                time.sleep(0.04)
+        for _ in range(clicks):
+            time.sleep(0.04)
             _mouse_event(down_flag, 0, 0, 0, 0)
-            time.sleep(0.06)
-            _mouse_event(up_flag, 0, 0, 0, 0)
+            try:
+                time.sleep(0.06)
+            finally:
+                _mouse_event(up_flag, 0, 0, 0, 0)
         return True
+
+    @staticmethod
+    def _send_stream_click(down_flag: int, up_flag: int) -> bool:
+        if _SendInput is None:
+            return False
+        events = (INPUT * 2)()
+        for event, flag in zip(events, (down_flag, up_flag)):
+            event.type = INPUT_MOUSE
+            event.union.mi.dwFlags = flag
+        event_size = ctypes.sizeof(INPUT)
+        inserted = _SendInput(2, events, event_size)
+        if inserted == 1:
+            # A partial insert may leave the button down. Retry only release.
+            _SendInput(1, ctypes.pointer(events[1]), event_size)
+        return inserted == 2
 
     def click(self, target_x: int, target_y: int) -> bool:
         """Moves cursor to target and issues native OS mouse click.
@@ -537,6 +602,7 @@ class HandMotor:
 
         self._check_failsafe()
         waypoints = self.generate_trajectory((start_x, start_y), (end_x, end_y), duration_s)
+        self._check_stream_pointer((start_x, start_y))
         _mouse_event(0x0002, 0, 0, 0, 0)  # Left down
         try:
             time.sleep(0.04)
@@ -544,6 +610,7 @@ class HandMotor:
                 if self.failsafe.poll_hardware() or self._latched or self.failsafe.is_latched:
                     self._latched = True
                     return False
+                self._check_stream_pointer(pt)
                 self.set_cursor_pos(pt[0], pt[1])
                 time.sleep(self.step_duration_ms / 1000.0)
             self.set_cursor_pos(end_x, end_y)
@@ -552,27 +619,51 @@ class HandMotor:
             _mouse_event(0x0004, 0, 0, 0, 0)  # Always release left button
         return True
 
+    @staticmethod
+    def _scale_wheel_delta(delta: int) -> int:
+        wheel_delta = int(delta)
+        if wheel_delta != 0 and abs(wheel_delta) <= 10:
+            wheel_delta *= 120
+        return wheel_delta
+
     def scroll(
         self,
         delta: int = -3,
         x: Optional[int] = None,
         y: Optional[int] = None,
+        *,
+        horizontal_delta: int = 0,
     ) -> bool:
-        """Scrolls the mouse wheel vertically (negative = down, positive = up)."""
+        """Scrolls vertically (delta) and/or horizontally (horizontal_delta) as separate Win32 wheel events."""
         check_pt = (int(x), int(y)) if (x is not None and y is not None) else None
         self._check_failsafe(check_pos=check_pt)
 
         if sys.platform != "win32" or _mouse_event is None:
             return False
 
+        vert_delta = self._scale_wheel_delta(delta)
+        horiz_delta = self._scale_wheel_delta(horizontal_delta)
+        if vert_delta == 0 and horiz_delta == 0:
+            return True
+
         if check_pt is not None and not self.move_to(check_pt[0], check_pt[1]):
             return False
 
-        wheel_delta = int(delta)
-        if wheel_delta != 0 and abs(wheel_delta) <= 10:
-            wheel_delta *= 120
-        _mouse_event(0x0800, 0, 0, wheel_delta, 0)  # MOUSEEVENTF_WHEEL
+        self._check_stream_pointer(check_pt)
+        if vert_delta != 0:
+            _mouse_event(MOUSEEVENTF_WHEEL, 0, 0, vert_delta, 0)
+        if horiz_delta != 0:
+            _mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, horiz_delta, 0)
         return True
+
+    def hscroll(
+        self,
+        delta: int = 3,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+    ) -> bool:
+        """Scrolls the mouse wheel horizontally (positive = right, negative = left)."""
+        return self.scroll(0, x=x, y=y, horizontal_delta=delta)
 
     @staticmethod
     def _resolve_vk(key_name: str) -> Tuple[Optional[int], bool]:
@@ -601,7 +692,11 @@ class HandMotor:
 
     def key(self, key_name: str) -> bool:
         """Presses a single key or '+'-delimited key chord (e.g. 'enter', 'ctrl+s')."""
-        parts = [p.strip() for p in str(key_name).split("+") if p.strip()]
+        raw = str(key_name)
+        if raw == " " or raw == "+":
+            parts = [raw]
+        else:
+            parts = [p.strip() for p in raw.split("+") if p.strip()]
         if not parts:
             return False
         if len(parts) > 1:
@@ -672,17 +767,21 @@ class HandMotor:
 
         for char in text:
             self._check_failsafe()
+            if self.stream_guard is not None and not self.stream_guard():
+                return False
             vk = _VkKeyScanW(ord(char))
             if vk != -1:
                 key_code = vk & 0xFF
                 shift = (vk >> 8) & 1
                 if shift:
                     _keybd_event(0x10, 0, 0, 0)
-                _keybd_event(key_code, 0, 0, 0)
-                time.sleep(0.02)
-                _keybd_event(key_code, 0, 2, 0)
-                if shift:
-                    _keybd_event(0x10, 0, 2, 0)
+                try:
+                    _keybd_event(key_code, 0, 0, 0)
+                    time.sleep(0.02)
+                    _keybd_event(key_code, 0, 2, 0)
+                finally:
+                    if shift:
+                        _keybd_event(0x10, 0, 2, 0)
             time.sleep(np.random.uniform(0.7, 1.3) * base_delay)
         return True
 
@@ -736,9 +835,14 @@ class HandMotor:
                 np.abs(diff_buf, out=diff_buf)
                 energy = float(np.sum(diff_buf)) * inv_norm
             else:
-                post_roi = post_crop.astype(np.float32)
-                diff = np.abs(post_roi - pre_roi) / 255.0
-                energy = float(np.mean(diff))
+                min_h = min(post_crop.shape[0], pre_roi.shape[0])
+                min_w = min(post_crop.shape[1], pre_roi.shape[1])
+                if min_h > 0 and min_w > 0 and post_crop.ndim == pre_roi.ndim and post_crop.shape[2:] == pre_roi.shape[2:]:
+                    post_roi = post_crop[:min_h, :min_w].astype(np.float32)
+                    diff = np.abs(post_roi - pre_roi[:min_h, :min_w]) / 255.0
+                    energy = float(np.mean(diff))
+                else:
+                    energy = 0.0
 
             if energy > max_diff:
                 max_diff = energy

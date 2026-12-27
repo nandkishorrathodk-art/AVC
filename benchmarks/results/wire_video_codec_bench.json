@@ -1,0 +1,73 @@
+{
+  "video": "ep_038e530890.mp4",
+  "resolution": [
+    1920,
+    1200
+  ],
+  "results": [
+    {
+      "codec": "jpeg_q68_420",
+      "frames": 33,
+      "bytes_mean": 92531.5,
+      "bytes_p50": 93327,
+      "bytes_p90": 95208.0,
+      "mbps_at_8fps": 5.92,
+      "mbps_at_30fps": 22.21,
+      "enc_p50_ms": 9.69,
+      "enc_p95_ms": 11.81,
+      "dec_p50_ms": 11.64,
+      "dec_p95_ms": 14.21,
+      "psnr_mean_db": 41.15,
+      "edge_mae_mean": 6.64
+    },
+    {
+      "codec": "jpeg_q85_420",
+      "frames": 33,
+      "bytes_mean": 115316.9,
+      "bytes_p50": 115556,
+      "bytes_p90": 118777.0,
+      "mbps_at_8fps": 7.38,
+      "mbps_at_30fps": 27.68,
+      "enc_p50_ms": 10.26,
+      "enc_p95_ms": 12.15,
+      "dec_p50_ms": 11.66,
+      "dec_p95_ms": 13.47,
+      "psnr_mean_db": 49.1,
+      "edge_mae_mean": 1.87
+    },
+    {
+      "codec": "libx264_crf22_gop60",
+      "frames": 33,
+      "bytes_mean": 12560.2,
+      "bytes_idr_mean": 144583,
+      "bytes_pframe_mean": 8434.5,
+      "bytes_p50": 5124,
+      "bytes_p90": 18253.0,
+      "mbps_at_8fps": 0.8,
+      "mbps_at_30fps": 3.01,
+      "enc_p50_ms": 32.31,
+      "enc_p95_ms": 43.34,
+      "dec_p50_ms": 11.8,
+      "dec_p95_ms": 22.21,
+      "psnr_mean_db": 45.82,
+      "edge_mae_mean": 1.74
+    },
+    {
+      "codec": "libx264rgb_crf18_gop60",
+      "frames": 33,
+      "bytes_mean": 46828,
+      "bytes_idr_mean": 496100,
+      "bytes_pframe_mean": 32788.2,
+      "bytes_p50": 17138,
+      "bytes_p90": 82844.0,
+      "mbps_at_8fps": 3.0,
+      "mbps_at_30fps": 11.24,
+      "enc_p50_ms": 22.15,
+      "enc_p95_ms": 33.51,
+      "dec_p50_ms": 10.72,
+      "dec_p95_ms": 34.44,
+      "psnr_mean_db": 60.13,
+      "edge_mae_mean": 0.56
+    }
+  ]
+}

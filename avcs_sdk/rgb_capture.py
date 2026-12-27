@@ -19,9 +19,13 @@ class DesktopGeometry:
     height: int
 
     def to_screen(self, nx: float, ny: float) -> Tuple[int, int]:
+        max_x = self.left + max(0, self.width - 1)
+        max_y = self.top + max(0, self.height - 1)
+        px = int(round(self.left + float(nx) * max(0, self.width - 1)))
+        py = int(round(self.top + float(ny) * max(0, self.height - 1)))
         return (
-            int(self.left + float(nx) * self.width),
-            int(self.top + float(ny) * self.height),
+            max(self.left, min(max_x, px)),
+            max(self.top, min(max_y, py)),
         )
 
 
@@ -41,6 +45,7 @@ class PureRGBFrameCapture:
     def __init__(self, fixture_frame: Optional[np.ndarray] = None) -> None:
         self._fixture_frame = self._validate_frame(fixture_frame) if fixture_frame is not None else None
         self._sct = None
+        self._bgra_to_rgb = None
         self._capture_lock = threading.Lock()
         if self._fixture_frame is not None:
             h, w = self._fixture_frame.shape[:2]
@@ -86,6 +91,13 @@ class PureRGBFrameCapture:
             self.close()
             raise RuntimeError("MSS reported invalid primary monitor dimensions")
 
+        try:
+            import cv2
+        except ImportError:
+            pass
+        else:
+            self._bgra_to_rgb = lambda frame: cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
+
     @staticmethod
     def _validate_frame(frame: np.ndarray) -> np.ndarray:
         array = np.asarray(frame, dtype=np.uint8)
@@ -104,16 +116,18 @@ class PureRGBFrameCapture:
             return self._fixture_frame.copy()
         if self._sct is None:
             raise RuntimeError("Desktop capture is closed")
-        monitor = self._sct.monitors[1]
         try:
             with self._capture_lock:
                 if self._sct is None:
                     raise RuntimeError("Desktop capture is closed")
+                monitor = self._sct.monitors[1]
                 shot = np.asarray(self._sct.grab(monitor))
         except Exception as exc:
             raise RuntimeError("MSS failed to capture the desktop; refusing synthetic-frame fallback") from exc
         if shot.ndim != 3 or shot.shape[-1] < 3:
             raise RuntimeError(f"MSS returned an invalid desktop frame shape: {shot.shape}")
+        if shot.shape[-1] == 4 and self._bgra_to_rgb is not None:
+            return self._bgra_to_rgb(shot)
         return np.ascontiguousarray(shot[:, :, 2::-1])
 
     def step(self) -> RGBFrame:

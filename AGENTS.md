@@ -4,10 +4,13 @@ Repository knowledge for agents working on AVCS and its Forge prototype.
 
 ## What this repo is
 
-A small agentic LLM framework and local-inference, single-policy Pure-RGB VLA
-desktop agent (`GUI-Actor-3B-Qwen2.5-VL` + AVCS action heads) with no cloud LLM
-dependency in the active VLA inference path. Offline deployment requires the
-model weights and a trained checkpoint to be installed locally.
+A small agentic LLM framework and single-policy Pure-RGB VLA desktop agent
+(`GUI-Actor-3B-Qwen2.5-VL` + AVCS action heads). The deployment target follows a
+live-stream cloud-agent pattern: a Windows client sends RGB frames to an
+AVCS-controlled cloud GPU service and executes authorized actions locally. It
+does not depend on a third-party hosted-model API. Local inference code also
+exists but is not the target deployment. The cloud service requires model
+weights and a trained checkpoint, which are not bundled here.
 
 This repository also contains legacy prototypes (`forge/`, `avcs/system1/`,
 voice/planner code, and older cortex/grounder paths). Their historical
@@ -20,16 +23,41 @@ and checkpoint status are summarized in `README.md` and `docs/VLA_MODEL_GUIDE.md
 
 - **Pure-RGB Pixel Only:** Zero DOM, zero `a11y_tree`, zero external OCR, zero
   Set-of-Marks hacks, and zero Win32 window-title scraping in inference/control.
-- **Single local action policy (`<350ms` target, currently unmet):** The normal
+- **Single action policy served on AVCS cloud GPU (`<350ms` target, currently
+  unmet):** The normal
   action/pointer path uses one Qwen forward call plus the GUI-Actor pointer and
   `ParallelActionHeads`; it does not produce chain-of-thought, general dialogue,
   or an open-ended task plan. Conditional drag integration and literal-only
   `type_text` decoding are separate paths. The active VLA does not fall back to
-  external cloud LLMs. See `docs/VLA_MODEL_GUIDE.md` and
+  third-party hosted model APIs. See `docs/VLA_MODEL_GUIDE.md` and
   `docs/VLA_LATENCY_GATE.md` for measured behavior and limitations.
 - **Fail-Closed Capability Kernel:** No mouse/keyboard action can execute
   without an explicit capability grant, a finite
   `peak_probability >= 0.75`, and local `WAIT`/`STOP` fallback on uncertainty.
+  Note: `"click"` and `"left_click"` are intentionally distinct grant names in
+  `CapabilityKernel` (do not weaken or silently alias them).
+
+### Current Active 3B VLA Status (Updated `2026-12-26`, branch `option-a-p0-fixes` at `f3550d1`)
+
+Remote moved to `https://github.com/nandkishorrathodk-art/AVC.git`. Authoritative
+run details live in `docs/VLA_FRONTIER_3B_RESEARCH.md` and `docs/PHASE1_EVAL_STATUS.md`.
+
+- **Measured checkpoint Pareto pair (`1920x1200` Win53, full `Showdown-557` @ `1,003,520 px`):**
+  - Untouched Base 3B (`8dad020c`): Win53 `19/53 (35.8%, P50=170.1 px)`, Showdown-557 `351/557 (63.02%)`, Win821 `action_acc=71.01%`, `macro=29.21%`, `interaction=33/105`.
+  - Job B + frozen-pointer calib (`4f7d8183`, `effective c8`, `focal=0.0`): Win53 **`52/53 (98.1%, P50=8.5 px)`**, Showdown-557 `59.25%` subpixel / `59.78%` `ms_region`, Win821 **`macro=32.64%`**, **`interaction=40/105 (38.10%)`**, `8/10` classes non-zero.
+  - WiSE-FT `alpha=0.50` (`49be4733`, no extra train): Win53 `47/53 (88.7%, P50=17.1 px, mem ON)` vs `26/53 (49.06%, mem OFF)` (`+39.6 pts` causal `RollingKVMemory` gain; `subpixel=False`), Showdown-557 **`354/557 (63.55% ms_region, +3 hits vs Base 3B, overlapping CIs)`**, Win821 **`action_acc=72.11%`**, `macro=28.34%`, `interaction=37/105`.
+  - Priority 4 (`2d8a8d06`, `v5`, `5,000` HF replay across `1,853` unique screens, `--normalize-masked-loss` OFF): Win53 **`52/53 (98.1%, P50=9.6 px)`**, Showdown-557 `332/557 (59.61% subpixel)` / `331/557 (59.43% ms_region)` (`dev-100` `73.00%` overstated tail `56.67%`), Win821 `action_acc=66.99%`, `macro=20.73%`, `interaction=17/105` (best payloads: `drag_wp=0.1528`, `drag_ep=0.2085`, `scroll_l1=0.2603`, `hid/mod=45.45%`). Scaling replay alone did not fix Showdown-557 drift under unfrozen LoRA+pointer, and unnormalized mixed-batch loss starved `Action CE`.
+  - Priority 5 (`avcs-v6-stp-norm-ab-train`, `avcs-v2-source` `v6`, queued/running on Kaggle `2x T4`): exact matched `5k`/3-ep A/B adding `--normalize-masked-loss`, `--temporal-residual-decay 0.6`, and `--enable-stp-aux --weight-stp-aux 0.25`.
+- **Active streaming & frontier modules on `option-a-p0-fixes` (`f3550d1`):**
+  - Default continuous stream is PyAV `libx264rgb` (`h264rgb`, `bf=0`) at `/ws/stream` (`avcs/runtime/video_stream.py`, `vla_server.py`, `vla_client.py`, `--stream-codec`); 5-ep `1920x1200` real benchmark (`175` frames) beat JPEG q68 (`1.49x` smaller, `12.0x` sharper UI edges). `/act` and `/ws/act` JPEG remain intact.
+  - Opt-in Phase C2 multi-frame clip pipeline (`extract_visual_token_ranges`, `prepare_qwen25vl_video_inputs`, `select_latest_frame_patches`, `compress_multiframe_context_kv`, `MSGUIActorSinglePassVLA.forward_clip()`), plus `FastVLAInferenceEngine.push_clip_frame(..., frame_seq=...)` and `AVCS_CLIP_*` / `--clip-*` flags (default `clip_frames=1`, single-frame path untouched).
+  - Opt-in prototypes: `avcs/models/gui_kv.py` (`GUIKVCompressor`), `event_memory.py` (`EventMemoryForest`), `stp_gui.py` (`STPTransitionModel`, 119-ep MP4 A/B `+6.52 pts` causal macro recall), and `incremental_patch_cache.py` (standalone, 4 bugs fixed; 17-ep/804-step MP4 `29.73%` static `0%`, `11.45-17.62%` dirty `4x4` ViT windows — theoretical only, not yet wired to ViT).
+  - Problem 4 live-agent fixes (`avcs_sdk/run_live_agent.py`, `hand_motor.py`): dual dry-run grant preview, click/drag verification recovery + halt, separate H/V scroll, `--check-vla`.
+- **Known open gaps & audit targets:**
+  - `<350 ms` latency target unmet (`~1.66-1.77 s` P50 single-pass inference on T4; `4.58-5.06 s` in earlier full-loop T4 sweep).
+  - Real T4 GPU verification still pending for `forward_clip()` + `GUIKVCompressor`, `h264rgb` vs PNG/JPEG grounding parity on `Showdown-557`, `AVCS_STATIC_PREFIX_CACHE=1`, and ViT patch-cache wall-clock feasibility.
+  - `kaggle/train_vla_gui_actor.py`: `ShowUI-desktop` yielded `+303` samples in `9.2 min` with silent exception catches and no `unique_screens` print after ShowUI; `find_unused_parameters=True` warning observed on DDP.
+  - Human Windows 11 rare-action recordings (`win11_144..158`) remain in progress (do not substitute automated Linux episodes into the golden corpus or validation splits).
 
 ## Setup and commands
 
@@ -53,9 +81,10 @@ python3 -m avcs_sdk.run_live_agent --goal "save the file" --dry-run             
 ```
 
 The environment/platform key resolution and `RuleBrain` fallback described by
-legacy voice/planner code apply only to those prototypes. The active Pure-RGB
-VLA does not read API keys, call a cloud model, or fall back to `RuleBrain`;
-without a trained local checkpoint it fails closed to `WAIT`.
+legacy voice/planner code apply only to those prototypes. The target Pure-RGB
+VLA uses an AVCS-controlled cloud GPU endpoint and does not call a third-party
+model API or fall back to `RuleBrain`. Existing local runtime behavior and its
+fail-closed `WAIT` path are implementation details, not the target deployment.
 
 `runs/weights/` contains some tracked model/checkpoint artifacts; most generated
 run outputs are ignored. Check `git status` before handling artifacts.
@@ -274,7 +303,7 @@ normalized error. The bridge reports `authorized_actions=1` for the click turn.
 confidence was `>= 0.5`. That head is miscalibrated off its training
 distribution and moves the point *away* from the target: frame `train_0001` raw
 error 0.050 -> refined error 0.256, at the head's reported confidence 0.706. The
-repo's own `benchmarks/test_foveal_refinement.py` independently agrees — coarse
+repo's own `benchmarks/bench_foveal_refinement.py` independently agrees — coarse
 median 1.89 px vs refined 3.90 px on 316 held-out samples, only 22.5% improved.
 
 The snap is now `foveal_snap=False` by default (was effectively always-on), with
@@ -376,9 +405,8 @@ oversight. Traps, both learned the hard way:
 ## AVCS System 1 (`avcs/`) — audit facts
 
 `avcs/` contains legacy perception and runtime prototypes separate from the
-active MSGUI VLA. For the legacy `StreamingVisualCortexV2` audit, read
-[`docs/AVC_MODEL_REALITY.md`](docs/AVC_MODEL_REALITY.md); for the active VLA,
-read [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
+active MSGUI VLA. The legacy facts below apply only to those prototypes; for
+the active VLA, read [`docs/VLA_MODEL_GUIDE.md`](docs/VLA_MODEL_GUIDE.md).
 
 - The packaged `runs/weights/candidates/avcs_streaming_cortex_v1.pt`
   (501,612 params) is **untrained clean random initialization**, reproducible
@@ -595,7 +623,7 @@ not more broken than the ungated 9.38% implies; the gate is simply calibrated on
 a distribution that does not transfer.
 
 Reproduce both with
-`python3 -m benchmarks.benchmark_cross_generator_grounding --out benchmarks/results/cross_generator_grounding_goal_grounder_best.json`.
+`python3 -m benchmarks.bench_cross_generator_grounding --out benchmarks/results/cross_generator_grounding_goal_grounder_best.json`.
 That command prints both clean-room numbers (gated and ungated) plus the home
 split, and writes the full report including the checkpoint sha256.
 
@@ -637,7 +665,7 @@ the table above; `balanced` equalises expected draws per generator so a small
 corpus is not drowned by a large one. The sampler is the knob the arm-D failure
 turned on: any policy that starves one generator reproduces that failure. Score
 any resulting checkpoint on both splits with
-`python3 -m benchmarks.benchmark_cross_generator_grounding`; a combined model
+`python3 -m benchmarks.bench_cross_generator_grounding`; a combined model
 should show a small gap, and the gated/ungated pair bounds how much of a
 cross-generator number is the model versus the confidence gate.
 
@@ -1297,7 +1325,7 @@ Commands:
 python3 -m avc.lexicon.train --steps 3000 --per-label 24   # ~60 s on 4 CPU cores
 python3 -m avc.lexicon.demo --synthetic "save cancel username" --find save
 python3 -m avc.lexicon.example_task                        # a multi-step task, gated
-python3 -m benchmarks.benchmark_avc_lexicon                # the honest numbers
+python3 -m benchmarks.bench_avc_lexicon                # the honest numbers
 python3 -m pytest legacy_tests/test_avc_lexicon.py -q
 ```
 
@@ -1328,7 +1356,7 @@ Measured (shipped `runs/weights/avc_lexicon.pt`, 61-label closed vocabulary,
   (correct p10 0.38 vs wrong p90 0.46), so `separable=False`; on an unseen font
   the medians themselves collide (correct 0.44 vs wrong 0.35). This is the same
   structure the goal grounder's presence gate shows across generators, now
-  measured on text. `benchmarks/benchmark_avc_lexicon.py` reports
+  measured on text. `benchmarks/bench_avc_lexicon.py` reports
   `gate_train_fonts` / `gate_held_out_fonts` for this reason — a top-1 alone
   hides it. The operating floor is therefore chosen on *accuracy*, not on a
   clean margin, and `accepted` is reported next to `top1` so the cost is visible.

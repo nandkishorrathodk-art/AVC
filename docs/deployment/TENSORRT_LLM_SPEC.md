@@ -31,7 +31,7 @@ Direct empirical measurements on Windows 11 host with local persistent WebSocket
 | **Total Local Perceived Latency** | **Full Local Closed-Loop Cycle (Measured)** | **12.34 ms** | **<15.0 ms** |
 | **Envelope Perceived Latency** | **Full Cycle with Maximum 10.8ms Capture Envelope** | **15.31 ms** | **<20.0 ms** |
 
-*Note: Step 1 local closed-loop speed is proven with native Win32 capture well within the 10.8ms envelope without requiring token pruning (`enable_token_pruning=False`). To verify and benchmark live on Windows 11 host, run: `python avcs/test_live_actuation.py --local`.*
+*Note: Step 1 local closed-loop speed is proven with native Win32 capture well within the 10.8ms envelope without requiring token pruning (`enable_token_pruning=False`). To verify and benchmark live on Windows 11 host, run: `python scripts/smoke_live_actuation.py --local`.*
 
 ### B. Realistic Kaggle Dual-T4 & Cloudflare Latency Projection (No Hype)
 

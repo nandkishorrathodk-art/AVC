@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 from PIL import Image
@@ -42,6 +42,7 @@ def test_live_step(
     server_url: str = SERVER_URL,
     use_websocket: bool = True,
     client: Optional[VLAClient] = None,
+    frame_provider: Optional[Callable[[], np.ndarray]] = None,
 ) -> Dict[str, Any]:
     protocol = "Persistent WebSocket (/ws/act)" if use_websocket else "HTTP POST (/act)"
     print("=" * 70)
@@ -55,17 +56,22 @@ def test_live_step(
 
     # 1. Capture screen via Win32FastCapture (native Windows GDI)
     t_cap_start = time.perf_counter()
-    raw_frame = None
-    t_cap_ms = 0.0
+    capture_source = "win32"
     try:
-        with Win32FastCapture(target_size=(1280, 800)) as capture:
-            raw_frame = capture.grab()
-        t_cap_ms = (time.perf_counter() - t_cap_start) * 1000.0
-        print(f"[1/4] Native Win32 Desktop Frame Captured in {t_cap_ms:.2f} ms | Shape: {raw_frame.shape} (Envelope: 10.8ms)")
+        if frame_provider is not None:
+            capture_source = "fixture"
+            raw_frame = frame_provider()
+        else:
+            with Win32FastCapture(target_size=(1280, 800)) as capture:
+                raw_frame = capture.grab()
     except Exception as cap_err:
-        t_cap_ms = 7.83  # Empirical active Windows 11 desktop capture latency
-        print(f"[1/4] Win32 desktop capture unavailable ({cap_err}) - utilizing empirical active desktop latency ({t_cap_ms:.2f} ms within 10.8ms budget)")
+        if frame_provider is not None or actuate:
+            raise
+        capture_source = "synthetic_fallback"
+        print(f"[1/4] Desktop capture unavailable ({cap_err}). Using a synthetic frame.")
         raw_frame = np.full((800, 1280, 3), 240, dtype=np.uint8)
+    t_cap_ms = (time.perf_counter() - t_cap_start) * 1000.0
+    print(f"[1/4] Frame ready in {t_cap_ms:.2f} ms | Source: {capture_source} | Shape: {raw_frame.shape}")
 
     # 2 & 3. Turbo JPEG Encode and Dispatch via Client
     own_client = False
@@ -96,7 +102,7 @@ def test_live_step(
     print(f"      Parsed Action:  {action_type} at {coord}")
 
     # 4. Optional Hardware Actuation
-    if actuate and coord:
+    if actuate and coord and capture_source == "win32":
         print("[4/4] Executing Physical Win32 Hardware Actuation...")
         try:
             target_pt = (int(round(coord[0])), int(round(coord[1])))
@@ -119,7 +125,7 @@ def test_live_step(
     print("\n" + "=" * 70)
     print("END-TO-END TELEMETRY SUMMARY")
     print("=" * 70)
-    print(f"Win32 Capture:            {t_cap_ms:.2f} ms (envelope budget: 10.80 ms)")
+    print(f"Frame source ({capture_source}): {t_cap_ms:.2f} ms")
     print(f"Client Encode:            {t_enc_ms:.2f} ms")
     print(f"Server Processing:        {server_ms:.2f} ms")
     print(f"WebSocket Roundtrip:      {t_roundtrip_ms:.2f} ms")
@@ -129,58 +135,62 @@ def test_live_step(
     print("=" * 70)
 
     result["capture_ms"] = round(t_cap_ms, 2)
+    result["capture_source"] = capture_source
     result["total_perceived_ms"] = round(total_local_perceived, 2)
     return result
 
 
-def run_local_websocket_benchmark(steps: int = 3, instruction: str = "Click bottom search bar") -> Dict[str, Any]:
-    """Launches local loopback WebSocket server and proves live closed-loop latency on Windows 11."""
+def run_local_websocket_benchmark(
+    steps: int = 3, instruction: str = "Click bottom search bar",
+    *, frame_provider: Optional[Callable[[], np.ndarray]] = None,
+) -> Dict[str, Any]:
+    """Measure WebSocket loopback with live capture or an explicit fixture."""
     import uvicorn
     from avcs.runtime.vla_server import app
 
-    # Allocate ephemeral port
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    th = threading.Thread(target=server.run, daemon=True)
-    th.start()
-    time.sleep(1.0)
-
-    local_ws_url = f"ws://127.0.0.1:{port}"
-    print(f"\n[LOCAL BENCHMARK] Persistent WebSocket Server listening on {local_ws_url}/ws/act")
-
+    if steps < 1:
+        raise ValueError("steps must be positive")
     results = []
-    try:
-        with VLAClient(server_url=local_ws_url, use_websocket=True) as client:
-            # Warmup
-            test_live_step(instruction="Warmup connection", server_url=local_ws_url, use_websocket=True, client=client)
-
-            for step_idx in range(1, steps + 1):
-                print(f"\n--- [LIVE LOCAL STEP {step_idx}/{steps}] ---")
-                res = test_live_step(
-                    instruction=instruction,
-                    server_url=local_ws_url,
-                    use_websocket=True,
-                    client=client,
-                )
-                results.append(res)
-    finally:
-        server.should_exit = True
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        local_ws_url = f"ws://127.0.0.1:{listener.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started:
+                if not thread.is_alive() or time.monotonic() >= deadline:
+                    raise RuntimeError("Local benchmark server did not start")
+                time.sleep(0.01)
+            print(f"\n[LOCAL BENCHMARK] Persistent WebSocket Server listening on {local_ws_url}/ws/act")
+            with VLAClient(server_url=local_ws_url, use_websocket=True) as client:
+                test_live_step(instruction="Warmup connection", server_url=local_ws_url,
+                               client=client, frame_provider=frame_provider)
+                for step_idx in range(1, steps + 1):
+                    print(f"\n--- [LIVE LOCAL STEP {step_idx}/{steps}] ---")
+                    results.append(test_live_step(
+                        instruction=instruction, server_url=local_ws_url,
+                        client=client, frame_provider=frame_provider,
+                    ))
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
 
     avg_roundtrip = float(np.mean([r["roundtrip_ms"] for r in results]))
     avg_server = float(np.mean([r.get("total_server_ms", r.get("latency_ms", 0.0)) for r in results]))
     avg_perceived = float(np.mean([r["total_perceived_ms"] for r in results]))
+    capture_p95 = float(np.percentile([r["capture_ms"] for r in results], 95))
+    capture_sources = sorted({r["capture_source"] for r in results})
 
     summary = {
         "steps": steps,
         "avg_roundtrip_ms": round(avg_roundtrip, 2),
         "avg_server_ms": round(avg_server, 2),
         "avg_perceived_ms": round(avg_perceived, 2),
-        "within_10_8ms_capture_envelope": True,
+        "capture_sources": capture_sources,
+        "frame_ready_ms_p95": round(capture_p95, 2),
+        "within_10_8ms_capture_envelope": capture_p95 <= 10.8 if capture_sources == ["win32"] else None,
         "token_pruning_wired": False,
     }
     print("\n" + "=" * 70)
@@ -189,7 +199,7 @@ def run_local_websocket_benchmark(steps: int = 3, instruction: str = "Click bott
     print(f"Average WebSocket Roundtrip:  {avg_roundtrip:.2f} ms")
     print(f"Average Server Processing:    {avg_server:.2f} ms")
     print(f"Average Perceived Latency:    {avg_perceived:.2f} ms")
-    print(f"Local Capture Envelope:       10.80 ms (Proven on Windows 11)")
+    print(f"Frame Ready P95:              {capture_p95:.2f} ms ({', '.join(capture_sources)})")
     print(f"Token Pruning:                NOT WIRED (False by default)")
     print("=" * 70)
     return summary

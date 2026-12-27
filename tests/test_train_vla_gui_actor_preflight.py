@@ -57,6 +57,57 @@ def test_windows_guard_evaluates_all_held_out_steps_in_temporal_order():
     assert len(selected) == 4  # no episode-order-dependent 64-step truncation
 
 
+def test_pinned_split_survives_corpus_growth_and_sampling_changes():
+    split = train_vla_module._split_sequential_episode_samples
+    rows = [
+        {"episode_id": eid, "step_index": i, "action_idx": action}
+        for eid in ("train", "held")
+        for i, action in enumerate((3, 0, 8, 9))
+    ]
+    extra = [{"episode_id": "new", "step_index": 0, "action_idx": 3}]
+    for samples in (rows, list(reversed(rows + extra)), rows + rows[:1]):
+        train, val = split(samples, val_ratio=0.1, seed=42, validation_episode_ids=["held"])
+        assert {s["episode_id"] for s in val} == {"held"}
+        assert all(s["episode_id"] != "held" for s in train)
+        assert [s["step_index"] for s in val] == [0, 1, 2, 3]
+    for invalid in ([], ["missing"], ["held", "held"], ["train", "held"]):
+        with pytest.raises(ValueError):
+            split(rows, val_ratio=0.1, seed=42, validation_episode_ids=invalid)
+
+
+def test_pinned_ids_reach_sequential_dataset_and_resist_replay_leakage():
+    dataset = GroundingDataset.__new__(GroundingDataset)
+    dataset.samples = [
+        dict(is_windows=True, episode_id=eid, step_index=i, action_idx=action)
+        for eid in ("training", "held", "added")
+        for i, action in enumerate((0, 1, 8, 9))
+    ]
+    train, val, _ = train_vla_module.build_mixed_train_val(
+        dataset, sequential_episodes=True, validation_episode_ids=["held"],
+    )
+    assert train_vla_module._windows_episode_ids(train.samples) == ["added", "training"]
+    assert train_vla_module._windows_episode_ids(val.samples) == ["held"]
+    assert len(val.samples) == 4
+    with pytest.raises(ValueError, match="sequential"):
+        train_vla_module.build_mixed_train_val(dataset, validation_episode_ids=["held"])
+
+
+def test_duplicate_waits_require_same_observation_and_consecutive_raw_steps():
+    wait = dict(is_windows=True, action_idx=8, episode_id="a", frame_present_ns=100,
+                cursor_pre_xy=[0.2, 0.4], prev_action_idx=0, instruction="open menu")
+    rows = [dict(wait, step_index=i) for i in range(15)]
+    rows[3]["action_idx"] = 0
+    rows[5]["instruction"] = "close menu"
+    rows[6]["frame_present_ns"] = 101
+    rows[8]["cursor_pre_xy"] = [0.1, 0.4]
+    rows[9]["prev_action_idx"] = 3
+    rows[10]["episode_id"] = "b"
+    rows[11]["step_index"] = 10
+    rows[13].pop("frame_present_ns")
+    kept = train_vla_module._deduplicate_training_waits(rows)
+    assert kept == [rows[0], *rows[3:]]
+
+
 def test_grounding_replay_coverage_gate_fails_closed_on_missing_or_narrow_data():
     rows = [
         {"is_windows": True, "image_id": f"win_{i}"}
@@ -153,26 +204,34 @@ def test_lerobot_ingestion_skips_manifest_excluded_episodes(tmp_path, monkeypatc
         json.dumps({"excluded_uipi_wait_only": ["excluded_ep"]}), encoding="utf-8"
     )
 
-    def step(episode_id: str):
+    def step(episode_id: str, index=0, action=8):
         return SimpleNamespace(
-            episode_id=episode_id, action_kind=8, task_instruction="wait", subgoal_instruction="",
+            episode_id=episode_id, action_kind=action, task_instruction="wait", subgoal_instruction="",
             typed_text="", target_xy=(0.5, 0.5), cursor_pre_xy=(0.5, 0.5), scroll_delta=(0, 0),
-            drag_trajectory_xy=(), hotkey_ids=(), image_bytes=b"", step_index=0,
+            drag_trajectory_xy=(), hotkey_ids=(), image_bytes=b"", step_index=index,
         )
 
-    monkeypatch.setattr(lerobot, "load_lerobot_v3_shards", lambda *_args, **_kwargs: [[step("included_ep")], [step("excluded_ep")]])
+    def load_shards(_root, *, decode_video_frames, require_decoded_frames):
+        assert decode_video_frames and require_decoded_frames
+        included = [step("included_ep", i, act) for i, act in enumerate((0, 8, 8, 9))]
+        return [included, [step("excluded_ep")]]
+
+    monkeypatch.setattr(lerobot, "load_lerobot_v3_shards", load_shards)
     monkeypatch.setattr(lerobot.QADoctor, "validate_episode", lambda *_args, **_kwargs: {"valid": True, "sync_within_5ms": True})
 
     dataset = GroundingDataset.__new__(GroundingDataset)
     dataset.samples = []
+    dataset.allow_synthetic_fallback = False
     dataset.manifest_excluded_episode_count = 0
     dataset.sync_filtered_episode_count = 0
     dataset.mouse_move_cap_per_ep = 3
     dataset.include_action_suffix = False
+    dataset.exclude_mouse_move_spatial_loss = False
     dataset.leakage_filtered_count = 0
     dataset._ingest_lerobot_v3_root(root, max_samples=10)
 
-    assert [row["episode_id"] for row in dataset.samples] == ["included_ep"]
+    assert [row["episode_id"] for row in dataset.samples] == ["included_ep"] * 4
+    assert [row["prev_action_idx"] for row in dataset.samples] == [10, 0, 0, 0]
     assert dataset.manifest_excluded_episode_count == 1
 
 
@@ -307,7 +366,8 @@ def test_production_step3_launcher_fails_closed_and_checkpoint_marks_image_check
     launcher = (Path(repo_root) / "kaggle" / "run_step3_account2.py").read_text(encoding="utf-8")
     trainer = (Path(repo_root) / "kaggle" / "train_vla_gui_actor.py").read_text(encoding="utf-8")
     assert '"--fail-closed"' in launcher
-    assert '"heldout_image_fingerprint_check": overlap_report' in trainer
+    assert '"internal_split_image_fingerprint_check": overlap_report' in trainer
+    assert '"heldout_image_fingerprint_check": showdown_overlap_report' in trainer
     assert '"ingested_source_counts": dict(full_dataset.source_counts)' in trainer
 
 

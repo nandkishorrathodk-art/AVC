@@ -478,21 +478,60 @@ class CapabilityKernel:
             raw_keys = arguments.get("keys")
             if not isinstance(raw_keys, (list, tuple)) or not raw_keys:
                 return self._arg_refused(op, "empty keys payload", arguments)
-            norm_keys = "+".join(str(k).strip().lower() for k in raw_keys if str(k).strip())
-            if not norm_keys:
+            key_aliases = {
+                "lctrl": "ctrl",
+                "rctrl": "ctrl",
+                "left_ctrl": "ctrl",
+                "right_ctrl": "ctrl",
+                "control": "ctrl",
+                "lalt": "alt",
+                "ralt": "alt",
+                "left_alt": "alt",
+                "right_alt": "alt",
+                "option": "alt",
+                "lshift": "shift",
+                "rshift": "shift",
+                "left_shift": "shift",
+                "right_shift": "shift",
+                "windows": "win",
+                "super": "win",
+                "cmd": "win",
+                "meta": "win",
+                "left_gui": "win",
+                "right_gui": "win",
+                "lwin": "win",
+                "rwin": "win",
+                "delete": "del",
+            }
+            tokens = [
+                part.strip().lower()
+                for item in raw_keys
+                for part in str(item).split("+")
+                if part.strip()
+            ]
+            if not tokens:
                 return self._arg_refused(op, "empty normalized keys payload", arguments)
-            if norm_keys in ("win+r", "windows+r", "ctrl+alt+delete", "ctrl+alt+del"):
+            canon_set = frozenset(key_aliases.get(t, t) for t in tokens)
+            blocked_combos = {
+                frozenset(("win", "r")),
+                frozenset(("ctrl", "alt", "del")),
+            }
+            if canon_set in blocked_combos:
+                norm_keys = "+".join(sorted(canon_set))
                 return self._arg_refused(op, f"blocked privileged OS shortcut '{norm_keys}'", arguments)
             return None
 
         if op == "scroll" and ("scroll_delta" in arguments or "delta" in arguments):
             sd = arguments.get("scroll_delta", arguments.get("delta"))
             if isinstance(sd, (list, tuple)):
-                if len(sd) < 2 or not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in sd[:2]):
+                if len(sd) < 2 or not all(
+                    not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+                    for v in sd[:2]
+                ):
                     return self._arg_refused(op, "non-finite scroll_delta", arguments)
                 if float(sd[0]) == 0.0 and float(sd[1]) == 0.0:
                     return self._arg_refused(op, "zero scroll_delta", arguments)
-            elif not (isinstance(sd, (int, float)) and math.isfinite(float(sd)) and float(sd) != 0.0):
+            elif isinstance(sd, bool) or not (isinstance(sd, (int, float)) and math.isfinite(float(sd)) and float(sd) != 0.0):
                 return self._arg_refused(op, "invalid scroll delta", arguments)
             return None
 

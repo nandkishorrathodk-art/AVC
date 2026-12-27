@@ -32,6 +32,7 @@ from PIL import Image
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
+from avcs.protocol.motor_context import MotorContext
 from avcs.runtime.turbo_jpeg import (
     decode_turbo_jpeg,
     decode_turbo_jpeg_to_numpy,
@@ -122,6 +123,7 @@ class ActResponse(BaseModel):
     authorized: Optional[bool] = Field(None, description="Whether prediction met confidence floor")
     coord_strategy: Optional[str] = Field(None, description="Pointer decoding strategy")
     checkpoint_loaded: Optional[bool] = Field(None, description="Whether custom checkpoint weights were restored")
+    checkpoint_sha256: Optional[str] = Field(None, description="Digest of the loaded checkpoint")
     error: Optional[str] = Field(None, description="Optional server execution error detail")
     raw_response: str = Field("", description="Raw model generation or assistant prefill output")
     latency_ms: float = Field(..., description="Server model execution latency in milliseconds")
@@ -217,6 +219,10 @@ def load_fast_vla_engine(
     min_peak_probability: float = 0.75,
     enable_rolling_kv: bool = True,
     compile_backbone: bool = False,
+    clip_frames: int = 1,
+    clip_history_max_pixels: int = 0,
+    enable_clip_kv_compression: bool = False,
+    clip_kv_keep_ratio: float = 0.45,
     dry_run: bool = False,
 ) -> Any:
     """Loads single-pass FastVLAInferenceEngine and registers it with the server."""
@@ -234,6 +240,10 @@ def load_fast_vla_engine(
             enable_rolling_kv=bool(enable_rolling_kv),
             model_backend=model_backend,
             compile_backbone=bool(compile_backbone),
+            clip_frames=int(clip_frames),
+            clip_history_max_pixels=int(clip_history_max_pixels),
+            enable_clip_kv_compression=bool(enable_clip_kv_compression),
+            clip_kv_keep_ratio=float(clip_kv_keep_ratio),
         )
     else:
         engine = FastVLAInferenceEngine(
@@ -246,6 +256,10 @@ def load_fast_vla_engine(
             enable_rolling_kv=bool(enable_rolling_kv),
             model_backend=model_backend,
             compile_backbone=bool(compile_backbone),
+            clip_frames=int(clip_frames),
+            clip_history_max_pixels=int(clip_history_max_pixels),
+            enable_clip_kv_compression=bool(enable_clip_kv_compression),
+            clip_kv_keep_ratio=float(clip_kv_keep_ratio),
         )
     set_fast_engine(engine)
     return engine
@@ -262,6 +276,10 @@ def _run_startup_initialization() -> None:
         device_env = os.environ.get("VLA_DEVICE") or None
         min_peak = float(os.environ.get("VLA_MIN_PEAK_PROB", "0.75"))
         compile_env = os.environ.get("VLA_COMPILE", "0") == "1"
+        clip_frames_env = int(os.environ.get("AVCS_CLIP_FRAMES", "1"))
+        clip_hist_px_env = int(os.environ.get("AVCS_CLIP_HISTORY_MAX_PIXELS", "0"))
+        clip_kv_env = os.environ.get("AVCS_CLIP_KV_COMPRESSION", "0") == "1"
+        clip_kv_ratio_env = float(os.environ.get("AVCS_CLIP_KV_KEEP_RATIO", "0.45"))
         logger.info(
             "[STARTUP] Loading single-pass FastVLAInferenceEngine (%s)...",
             ckpt_env or "base_model_only",
@@ -274,6 +292,10 @@ def _run_startup_initialization() -> None:
             max_pixels=max_px,
             min_peak_probability=min_peak,
             compile_backbone=compile_env,
+            clip_frames=clip_frames_env,
+            clip_history_max_pixels=clip_hist_px_env,
+            enable_clip_kv_compression=clip_kv_env,
+            clip_kv_keep_ratio=clip_kv_ratio_env,
             dry_run=False,
         )
         return
@@ -355,6 +377,8 @@ def run_inference_with_prefill(
     canvas_w: int = 1280,
     canvas_h: int = 800,
     session_id: Optional[str] = None,
+    motor_context: Optional[MotorContext] = None,
+    clip_frame_seq: Optional[Union[int, str]] = None,
 ) -> Dict[str, Any]:
     """Executes model inference using Assistant Prefill for zero syntax error and minimal latency."""
     global _custom_inference_handler, _model, _processor, _device, _cuda_graph_runner, _fast_engine
@@ -372,7 +396,12 @@ def run_inference_with_prefill(
     # 2. Fast VLA Production Inference Engine (Sub-350ms path)
     if _fast_engine is not None:
         try:
-            return _fast_engine.act(image, instruction, canvas_w, canvas_h, session_id=session_id)
+            act_kwargs: Dict[str, Any] = {"session_id": session_id}
+            if motor_context is not None:
+                act_kwargs["motor_context"] = motor_context
+            if clip_frame_seq is not None:
+                act_kwargs["frame_seq"] = clip_frame_seq
+            return _fast_engine.act(image, instruction, canvas_w, canvas_h, **act_kwargs)
         except Exception as exc:
             logger.warning(f"FastVLA engine execution error ({exc}); failing closed to WAIT.")
             latency_ms = max(0.01, (time.perf_counter() - t0) * 1000.0)
@@ -554,21 +583,39 @@ class AsyncInferencePipeline:
         seq: Optional[Union[int, str]] = None,
         t_decode_ms: float = 0.0,
         session_id: Optional[str] = None,
+        motor_context: Optional[MotorContext] = None,
+        clip_frame_seq: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Executes inference off the event loop, reporting granular latency telemetry."""
         loop = asyncio.get_running_loop()
         t_queue_start = time.perf_counter()
 
-        # Run inference in worker thread pool without blocking asyncio loop
-        result = await loop.run_in_executor(
-            self.executor,
-            run_inference_with_prefill,
-            image,
-            instruction,
-            canvas_w,
-            canvas_h,
-            session_id,
-        )
+        # Run inference in worker thread pool without blocking asyncio loop.
+        # Keep the 6-argument call unchanged when clip_frame_seq is unset so
+        # legacy /act and /ws/act handlers taking positional *args stay intact.
+        if clip_frame_seq is not None:
+            result = await loop.run_in_executor(
+                self.executor,
+                run_inference_with_prefill,
+                image,
+                instruction,
+                canvas_w,
+                canvas_h,
+                session_id,
+                motor_context,
+                clip_frame_seq,
+            )
+        else:
+            result = await loop.run_in_executor(
+                self.executor,
+                run_inference_with_prefill,
+                image,
+                instruction,
+                canvas_w,
+                canvas_h,
+                session_id,
+                motor_context,
+            )
 
         queue_ms = (time.perf_counter() - t_queue_start) * 1000.0 - result.get("latency_ms", 0.0)
         queue_ms = max(0.0, queue_ms)
@@ -592,12 +639,48 @@ async def health_check() -> Dict[str, Any]:
         "has_weights": (_model is not None) or bool(getattr(_fast_engine, "checkpoint_loaded", False)),
         "has_fast_engine": _fast_engine is not None,
         "checkpoint_loaded": bool(getattr(_fast_engine, "checkpoint_loaded", False)),
+        "checkpoint_sha256": getattr(_fast_engine, "checkpoint_sha256", None),
+        "dry_run": getattr(_fast_engine, "dry_run", None),
         "model_backend": getattr(_fast_engine, "model_backend", None),
         "max_pixels": getattr(_fast_engine, "max_pixels", None),
         "auth_enabled": get_api_key() is not None,
         "has_cuda_graph": _cuda_graph_runner is not None,
         "has_custom_handler": _custom_inference_handler is not None,
     }
+
+
+_MAX_BASE64_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+def _decode_base64_image(b64_str: str) -> bytes:
+    max_b64_chars = ((_MAX_BASE64_IMAGE_BYTES + 2) // 3) * 4 + 1024
+    if len(b64_str) > max_b64_chars:
+        raise ValueError(f"base64 payload exceeds maximum allowed size ({_MAX_BASE64_IMAGE_BYTES} bytes)")
+    raw = base64.b64decode(b64_str, validate=True)
+    if len(raw) > _MAX_BASE64_IMAGE_BYTES:
+        raise ValueError(f"decoded image exceeds maximum allowed size ({_MAX_BASE64_IMAGE_BYTES} bytes)")
+    return raw
+
+
+def _parse_positive_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be a positive integer")
+    if val <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return val
+
+
+def _parse_stream_config(
+    obj: Dict[str, Any],
+    cur_inst: str,
+    cur_w: int,
+    cur_h: int,
+) -> Tuple[str, int, int]:
+    """Atomically parse optional instruction/width/height updates from a WS message."""
+    new_inst = str(obj["instruction"]) if obj.get("instruction") is not None else cur_inst
+    new_w = _parse_positive_int(obj["width"], "width") if obj.get("width") is not None else cur_w
+    new_h = _parse_positive_int(obj["height"], "height") if obj.get("height") is not None else cur_h
+    return new_inst, new_w, new_h
 
 
 @app.post("/act", response_model=ActResponse)
@@ -611,7 +694,7 @@ async def http_act(req: ActRequest, request: Request) -> ActResponse:
     t0 = time.perf_counter()
     loop = asyncio.get_running_loop()
     try:
-        raw_bytes = base64.b64decode(req.image_base64)
+        raw_bytes = _decode_base64_image(req.image_base64)
         t_dec_0 = time.perf_counter()
         image = await loop.run_in_executor(_inference_executor, decode_turbo_jpeg, raw_bytes)
         decode_ms = (time.perf_counter() - t_dec_0) * 1000.0
@@ -648,6 +731,7 @@ async def http_act(req: ActRequest, request: Request) -> ActResponse:
         authorized=res.get("authorized"),
         coord_strategy=res.get("coord_strategy"),
         checkpoint_loaded=res.get("checkpoint_loaded"),
+        checkpoint_sha256=res.get("checkpoint_sha256"),
         error=res.get("error"),
         raw_response=res.get("raw_response", ""),
         latency_ms=inference_ms,
@@ -682,7 +766,10 @@ async def websocket_act(
     logger.info(f"WebSocket client connected for /ws/act: {session_instruction} ({session_width}x{session_height})")
 
     latest_event = asyncio.Event()
-    latest_item: Optional[Tuple[Any, str, int, int, Optional[Union[int, str]], float, str]] = None
+    latest_item: Optional[
+        Tuple[Union[memoryview, str], str, int, int, Optional[Union[int, str]], float, str, Optional[MotorContext]]
+    ] = None
+    frames_coalesced = 0
     closed = False
     send_lock = asyncio.Lock()
 
@@ -691,7 +778,14 @@ async def websocket_act(
             await websocket.send_json(payload)
 
     async def _inference_worker() -> None:
-        nonlocal latest_item
+        nonlocal latest_item, frames_coalesced
+        pending_action: Optional[Tuple[str, int]] = None
+        skipped_during_action = 0
+
+        def decode_payload(payload: Union[memoryview, str]) -> Any:
+            frame = _decode_base64_image(payload) if isinstance(payload, str) else payload.tobytes()
+            return decode_turbo_jpeg(frame)
+
         while True:
             await latest_event.wait()
             latest_event.clear()
@@ -701,7 +795,39 @@ async def websocket_act(
                 if closed:
                     break
                 continue
-            img, inst, cw, ch, seq, dec_ms, item_sess_id = item
+            encoded, inst, cw, ch, seq, received_at, item_sess_id, motor_context = item
+            resolved = motor_context.resolved_seq if motor_context is not None else None
+            if pending_action is not None:
+                expected_session, expected_seq = pending_action
+                if item_sess_id != expected_session or resolved is None or resolved > expected_seq:
+                    await _send_json_safe({"error": "Invalid action resolution for this stream",
+                                           "action": "wait", "authorized": False, "seq": seq})
+                    continue
+                if resolved < expected_seq:
+                    # Video continues to arrive during local actuation. These
+                    # frames would pollute temporal memory and occupy the GPU
+                    # just when the first post-action observation arrives.
+                    skipped_during_action += 1
+                    continue
+                pending_action = None
+            dropped_frames, frames_coalesced = frames_coalesced, 0
+            decode_start = time.perf_counter()
+            pending_ms = (decode_start - received_at) * 1000.0
+            try:
+                img = await loop.run_in_executor(_inference_executor, decode_payload, encoded)
+            except Exception as exc:
+                label = "base64 JPEG payload" if isinstance(encoded, str) else "binary JPEG frame"
+                await _send_json_safe({
+                    "error": f"Failed to decode {label}: {exc}",
+                    "action": "wait",
+                    "coordinate": None,
+                    "authorized": False,
+                    "latency_ms": 0.0,
+                    "total_server_ms": 0.0,
+                    "seq": seq,
+                })
+                continue
+            dec_ms = (time.perf_counter() - decode_start) * 1000.0
             try:
                 res = await pipeline.execute_async(
                     image=img,
@@ -711,7 +837,20 @@ async def websocket_act(
                     seq=seq,
                     t_decode_ms=dec_ms,
                     session_id=item_sess_id,
+                    motor_context=motor_context,
                 )
+                if motor_context is not None:
+                    res["motor_context_seq"] = motor_context.seq
+                if resolved is not None:
+                    res["resolved_seq"] = resolved
+                    if res.get("action") != "wait" and not res.get("error"):
+                        pending_action = (item_sess_id, seq)
+                        res["resolve_before_next"] = True
+                    res["stream_skipped_during_action"] = skipped_during_action
+                    skipped_during_action = 0
+                res["stream_pending_ms"] = round(pending_ms, 2)
+                res["stream_frames_coalesced"] = dropped_frames
+                res["total_server_ms"] = round(res["total_server_ms"] + pending_ms, 2)
                 await _send_json_safe(res)
             except WebSocketDisconnect:
                 break
@@ -737,6 +876,7 @@ async def websocket_act(
     try:
         while True:
             message = await websocket.receive()
+            received_at = time.perf_counter()
             if message.get("type") == "websocket.disconnect":
                 break
 
@@ -747,11 +887,11 @@ async def websocket_act(
                 raw_data: bytes = message["bytes"]
                 req_seq: Optional[Union[int, str]] = None
                 req_sess_id = ws_session_id
-                t_decode_start = time.perf_counter()
+                motor_context = None
 
                 # Zero-copy memoryview wrapper
                 mv = memoryview(raw_data)
-                frame_bytes: Union[memoryview, bytes] = mv
+                frame_bytes = mv
                 header_error: Optional[str] = None
 
                 # Check if binary message has a prefixed 4-byte JSON header
@@ -765,25 +905,17 @@ async def websocket_act(
                                 header_json = json.loads(mv[4 : 4 + header_len].tobytes().decode("utf-8"))
                                 if not isinstance(header_json, dict):
                                     raise ValueError("Header JSON must be an object")
-                                inst_val = header_json.get("instruction")
-                                if inst_val is not None:
-                                    session_instruction = str(inst_val)
-                                w_val = header_json.get("width")
-                                if w_val is not None:
-                                    w_int = int(w_val)
-                                    if w_int <= 0:
-                                        raise ValueError("width must be positive")
-                                    session_width = w_int
-                                h_val = header_json.get("height")
-                                if h_val is not None:
-                                    h_int = int(h_val)
-                                    if h_int <= 0:
-                                        raise ValueError("height must be positive")
-                                    session_height = h_int
-                                if header_json.get("session_id"):
-                                    req_sess_id = str(header_json["session_id"])
                                 req_seq = header_json.get("seq")
+                                motor_context = MotorContext.from_frame(header_json)
+                                new_inst, new_w, new_h = _parse_stream_config(
+                                    header_json, session_instruction, session_width, session_height
+                                )
+                                next_sess_id = str(header_json["session_id"]) if header_json.get("session_id") else ws_session_id
                                 frame_bytes = mv[4 + header_len :]
+                                session_instruction = new_inst
+                                session_width = new_w
+                                session_height = new_h
+                                req_sess_id = next_sess_id
                             except Exception as exc:
                                 header_error = f"Invalid binary frame header: {exc}"
                         else:
@@ -801,25 +933,12 @@ async def websocket_act(
                     })
                     continue
 
-                try:
-                    # Fast decoding off the event loop
-                    raw_slice = frame_bytes.tobytes() if isinstance(frame_bytes, memoryview) else frame_bytes
-                    image = await loop.run_in_executor(_inference_executor, decode_turbo_jpeg, raw_slice)
-                    decode_ms = (time.perf_counter() - t_decode_start) * 1000.0
-                except Exception as exc:
-                    await _send_json_safe({
-                        "error": f"Failed to decode binary JPEG frame: {exc}",
-                        "action": "wait",
-                        "coordinate": None,
-                        "authorized": False,
-                        "latency_ms": 0.0,
-                        "total_server_ms": 0.0,
-                        "seq": req_seq,
-                    })
-                    continue
-
-                # Stale-frame coalescing: overwrite unconsumed frame so worker always sees newest
-                latest_item = (image, session_instruction, session_width, session_height, req_seq, decode_ms, req_sess_id)
+                if latest_item is not None:
+                    frames_coalesced += 1
+                latest_item = (
+                    frame_bytes, session_instruction, session_width, session_height, req_seq, received_at, req_sess_id,
+                    motor_context,
+                )
                 latest_event.set()
 
             # --------------------------------------------------------------- #
@@ -836,21 +955,27 @@ async def websocket_act(
 
                 # Session configuration update message
                 if payload.get("type") == "config":
-                    if payload.get("instruction") is not None:
-                        session_instruction = str(payload["instruction"])
-                    if payload.get("width") is not None and int(payload["width"]) > 0:
-                        session_width = int(payload["width"])
-                    if payload.get("height") is not None and int(payload["height"]) > 0:
-                        session_height = int(payload["height"])
+                    try:
+                        session_instruction, session_width, session_height = _parse_stream_config(
+                            payload, session_instruction, session_width, session_height
+                        )
+                    except ValueError as exc:
+                        await _send_json_safe({
+                            "error": f"Invalid config message: {exc}",
+                            "action": "wait",
+                            "authorized": False,
+                        })
+                        continue
                     await _send_json_safe({"status": "configured", "instruction": session_instruction})
                     continue
 
-                req_instruction = str(payload.get("instruction") or session_instruction)
-                req_w = int(payload.get("width") or session_width)
-                req_h = int(payload.get("height") or session_height)
-                if req_w <= 0 or req_h <= 0:
+                try:
+                    req_instruction, req_w, req_h = _parse_stream_config(
+                        payload, session_instruction, session_width, session_height
+                    )
+                except ValueError as exc:
                     await _send_json_safe({
-                        "error": "width and height must be positive integers",
+                        "error": str(exc),
                         "action": "wait",
                         "coordinate": None,
                         "authorized": False,
@@ -860,17 +985,16 @@ async def websocket_act(
                     })
                     continue
                 req_seq = payload.get("seq")
+                try:
+                    motor_context = MotorContext.from_frame(payload)
+                except (KeyError, ValueError) as exc:
+                    await _send_json_safe({"error": str(exc), "action": "wait", "authorized": False, "seq": req_seq})
+                    continue
                 req_sess_id = str(payload.get("session_id") or ws_session_id)
                 b64_str = payload.get("image_base64", "")
-
-                t_decode_start = time.perf_counter()
-                try:
-                    raw_bytes = base64.b64decode(b64_str)
-                    image = await loop.run_in_executor(_inference_executor, decode_turbo_jpeg, raw_bytes)
-                    decode_ms = (time.perf_counter() - t_decode_start) * 1000.0
-                except Exception as exc:
+                if not isinstance(b64_str, str):
                     await _send_json_safe({
-                        "error": f"Invalid base64 JPEG payload: {exc}",
+                        "error": "Invalid base64 JPEG payload: expected a string",
                         "action": "wait",
                         "coordinate": None,
                         "authorized": False,
@@ -880,7 +1004,9 @@ async def websocket_act(
                     })
                     continue
 
-                latest_item = (image, req_instruction, req_w, req_h, req_seq, decode_ms, req_sess_id)
+                if latest_item is not None:
+                    frames_coalesced += 1
+                latest_item = (b64_str, req_instruction, req_w, req_h, req_seq, received_at, req_sess_id, motor_context)
                 latest_event.set()
 
     except (WebSocketDisconnect, RuntimeError) as exc:
@@ -892,11 +1018,319 @@ async def websocket_act(
         logger.error(f"WebSocket server error: {exc}")
     finally:
         closed = True
+        latest_item = None
         latest_event.set()
         try:
             await worker_task
         except Exception:
             pass
+
+
+@app.websocket("/ws/stream")
+async def websocket_h264_stream(
+    websocket: WebSocket,
+    instruction: str = Query("Perform a left click on the primary target"),
+    width: int = Query(1280, gt=0),
+    height: int = Query(800, gt=0),
+    api_key: Optional[str] = Query(None),
+    session_id: Optional[str] = Query(None),
+):
+    """Persistent continuous H.264 Annex-B video stream endpoint (decoupled decode vs inference).
+
+    Every P-frame is decoded strictly in arrival order on a dedicated 1-worker thread so
+    the H.264 reference buffer never corrupts; only the *decoded* RGB frames coalesce for
+    the GPU inference worker. On missing sequence numbers or missing IDR sync, the server
+    immediately emits ``{"type": "pli", ...}`` to trigger an on-demand IDR keyframe.
+    """
+    if not _verify_api_key(websocket.headers, query_token=api_key):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+    from avcs.runtime.video_stream import H264StreamDecoder, unpack_h264_packet
+
+    await websocket.accept()
+    session_instruction = instruction
+    session_width = width
+    session_height = height
+    ws_session_id = session_id or f"ws_h264_{id(websocket)}"
+
+    loop = asyncio.get_running_loop()
+    pipeline = AsyncInferencePipeline(_inference_executor)
+    decode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="avcs-h264-dec")
+    try:
+        decoder = H264StreamDecoder()
+    except ImportError as exc:
+        decode_executor.shutdown(wait=False)
+        await websocket.send_json({"error": str(exc), "action": "wait", "authorized": False})
+        await websocket.close(code=status.WS_1011_INTERNAL_ERROR, reason="PyAV unavailable")
+        return
+
+    latest_event = asyncio.Event()
+    latest_item: Optional[
+        Tuple[
+            Any,
+            str,
+            int,
+            int,
+            Optional[Union[int, str]],
+            float,
+            str,
+            Optional[MotorContext],
+            float,
+            bool,
+            int,
+            Optional[Union[int, str]],
+        ]
+    ] = None
+    frames_coalesced = 0
+    closed = False
+    cancel_through_seq = 0
+    send_lock = asyncio.Lock()
+
+    async def _send_json_safe(payload: Dict[str, Any]) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
+
+    async def _inference_worker() -> None:
+        nonlocal latest_item, frames_coalesced, cancel_through_seq
+        pending_action: Optional[Tuple[str, int]] = None
+        skipped_during_action = 0
+        while True:
+            await latest_event.wait()
+            latest_event.clear()
+            item = latest_item
+            latest_item = None
+            if item is None:
+                if closed:
+                    break
+                continue
+            rgb_arr, inst, cw, ch, seq, received_at, item_sess_id, motor_ctx, dec_ms, is_key, h264_len, wire_seq = item
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq <= cancel_through_seq:
+                await _send_json_safe({
+                    "action": "wait",
+                    "coordinate": None,
+                    "authorized": False,
+                    "cancelled": True,
+                    "cancel_through_seq": cancel_through_seq,
+                    "seq": seq,
+                    "stream_codec": "h264",
+                })
+                continue
+            resolved = motor_ctx.resolved_seq if motor_ctx is not None else None
+            if pending_action is not None:
+                expected_session, expected_seq = pending_action
+                if expected_seq <= cancel_through_seq:
+                    pending_action = None
+                elif item_sess_id != expected_session or resolved is None or resolved > expected_seq:
+                    await _send_json_safe({
+                        "error": "Invalid action resolution for this stream",
+                        "action": "wait",
+                        "authorized": False,
+                        "seq": seq,
+                        "stream_codec": "h264",
+                    })
+                    continue
+                elif resolved < expected_seq:
+                    skipped_during_action += 1
+                    continue
+                else:
+                    pending_action = None
+            dropped, frames_coalesced = frames_coalesced, 0
+            pending_ms = (time.perf_counter() - received_at) * 1000.0
+            try:
+                img = Image.fromarray(rgb_arr, mode="RGB")
+                res = await pipeline.execute_async(
+                    image=img,
+                    instruction=inst,
+                    canvas_w=cw,
+                    canvas_h=ch,
+                    seq=seq,
+                    t_decode_ms=dec_ms,
+                    session_id=item_sess_id,
+                    motor_context=motor_ctx,
+                    clip_frame_seq=wire_seq,
+                )
+                if isinstance(seq, int) and not isinstance(seq, bool) and seq <= cancel_through_seq:
+                    await _send_json_safe({
+                        "action": "wait",
+                        "coordinate": None,
+                        "authorized": False,
+                        "cancelled": True,
+                        "cancel_through_seq": cancel_through_seq,
+                        "seq": seq,
+                        "stream_codec": "h264",
+                    })
+                    continue
+                if motor_ctx is not None:
+                    res["motor_context_seq"] = motor_ctx.seq
+                if resolved is not None:
+                    res["resolved_seq"] = resolved
+                    if res.get("action") != "wait" and not res.get("error"):
+                        pending_action = (item_sess_id, seq)
+                        res["resolve_before_next"] = True
+                    res["stream_skipped_during_action"] = skipped_during_action
+                    skipped_during_action = 0
+                res["stream_codec"] = "h264"
+                res["is_keyframe"] = bool(is_key)
+                res["h264_bytes"] = int(h264_len)
+                res["h264_decode_ms"] = round(dec_ms, 2)
+                res["stream_pending_ms"] = round(pending_ms, 2)
+                res["stream_frames_coalesced"] = dropped
+                res["total_server_ms"] = round(res["total_server_ms"] + pending_ms, 2)
+                await _send_json_safe(res)
+            except WebSocketDisconnect:
+                break
+            except Exception as exc:
+                logger.error(f"H.264 stream worker error: {exc}")
+                try:
+                    await _send_json_safe({
+                        "error": f"Inference failed: {exc}",
+                        "action": "wait",
+                        "coordinate": None,
+                        "authorized": False,
+                        "seq": seq,
+                        "stream_codec": "h264",
+                    })
+                except Exception:
+                    break
+            if closed and latest_item is None:
+                break
+
+    worker_task = asyncio.create_task(_inference_worker())
+
+    try:
+        while True:
+            message = await websocket.receive()
+            received_at = time.perf_counter()
+            if message.get("type") == "websocket.disconnect":
+                break
+
+            if "bytes" in message and message["bytes"]:
+                try:
+                    header, nal_bytes = unpack_h264_packet(message["bytes"])
+                    req_seq = header.get("seq")
+                    wire_seq = header.get("h264_seq", req_seq)
+                    motor_ctx = MotorContext.from_frame(header)
+                    new_inst, new_w, new_h = _parse_stream_config(
+                        header, session_instruction, session_width, session_height
+                    )
+                    req_sess_id = str(header.get("session_id") or ws_session_id)
+                    orig_w = _parse_positive_int(header["orig_w"], "orig_w") if header.get("orig_w") is not None else new_w
+                    orig_h = _parse_positive_int(header["orig_h"], "orig_h") if header.get("orig_h") is not None else new_h
+                    orig_wh = (orig_w, orig_h)
+                    session_instruction = new_inst
+                    session_width = new_w
+                    session_height = new_h
+                    is_key = bool(header.get("is_keyframe", False))
+                except Exception as exc:
+                    await _send_json_safe({
+                        "error": f"Invalid H.264 packet header: {exc}",
+                        "action": "wait",
+                        "authorized": False,
+                        "stream_codec": "h264",
+                    })
+                    continue
+
+                t_dec0 = time.perf_counter()
+                rgb_arr, needs_keyframe = await loop.run_in_executor(
+                    decode_executor,
+                    lambda b=nal_bytes, s=wire_seq, wh=orig_wh: decoder.decode_access_unit(b, seq=s, orig_wh=wh),
+                )
+                dec_ms = (time.perf_counter() - t_dec0) * 1000.0
+                if needs_keyframe or rgb_arr is None:
+                    await _send_json_safe({
+                        "type": "pli",
+                        "reason": "keyframe_required_for_h264_sync",
+                        "action": "wait",
+                        "authorized": False,
+                        "seq": req_seq,
+                        "stream_codec": "h264",
+                        "pli_requests": decoder.pli_requests,
+                    })
+                    continue
+
+                engine = _fast_engine
+                if engine is not None and getattr(engine, "clip_frames", 1) > 1:
+                    try:
+                        await loop.run_in_executor(
+                            decode_executor,
+                            lambda eng=engine, sid=req_sess_id, arr=rgb_arr, ws=wire_seq: eng.push_clip_frame(
+                                sid, arr, frame_seq=ws
+                            ),
+                        )
+                    except Exception as exc:
+                        await _send_json_safe({
+                            "error": f"Failed to buffer clip frame: {exc}",
+                            "action": "wait",
+                            "authorized": False,
+                            "seq": req_seq,
+                            "stream_codec": "h264",
+                        })
+                        continue
+                if latest_item is not None:
+                    frames_coalesced += 1
+                latest_item = (
+                    rgb_arr,
+                    session_instruction,
+                    session_width,
+                    session_height,
+                    req_seq,
+                    received_at,
+                    req_sess_id,
+                    motor_ctx,
+                    dec_ms,
+                    is_key,
+                    len(nal_bytes),
+                    wire_seq,
+                )
+                latest_event.set()
+            elif "text" in message and message["text"]:
+                try:
+                    payload = json.loads(message["text"])
+                    if not isinstance(payload, dict):
+                        raise ValueError("JSON control message must be an object")
+                    if payload.get("type") == "config":
+                        session_instruction, session_width, session_height = _parse_stream_config(
+                            payload, session_instruction, session_width, session_height
+                        )
+                        await _send_json_safe({"status": "configured", "stream_codec": "h264"})
+                    elif payload.get("type") == "cancel":
+                        raw_through = payload.get("through_seq", payload.get("seq"))
+                        if isinstance(raw_through, bool) or not isinstance(raw_through, int) or raw_through < 0:
+                            raise ValueError("through_seq must be a non-negative integer")
+                        cancel_through_seq = max(cancel_through_seq, raw_through)
+                        if latest_item is not None:
+                            queued_seq = latest_item[4]
+                            if isinstance(queued_seq, int) and not isinstance(queued_seq, bool) and queued_seq <= cancel_through_seq:
+                                latest_item = None
+                        await _send_json_safe({
+                            "type": "cancelled",
+                            "through_seq": cancel_through_seq,
+                            "stream_codec": "h264",
+                        })
+                except Exception as exc:
+                    await _send_json_safe({
+                        "error": f"Invalid JSON control message: {exc}",
+                        "action": "wait",
+                        "authorized": False,
+                        "stream_codec": "h264",
+                    })
+                    continue
+    except (WebSocketDisconnect, RuntimeError):
+        logger.info("WebSocket client disconnected from /ws/stream.")
+    except Exception as exc:
+        logger.error(f"H.264 WebSocket server error: {exc}")
+    finally:
+        closed = True
+        latest_item = None
+        latest_event.set()
+        try:
+            await worker_task
+        except Exception:
+            pass
+        decode_executor.shutdown(wait=True)
+        decoder.close()
 
 
 def cli_main(argv: Optional[List[str]] = None) -> int:
@@ -915,12 +1349,36 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--compile", action="store_true", help="Attempt torch.compile on backbone")
     parser.add_argument(
+        "--clip-frames",
+        type=int,
+        default=int(os.environ.get("AVCS_CLIP_FRAMES", "1")),
+        help="Multi-frame clip window size for forward_clip() (1 keeps single-frame default)",
+    )
+    parser.add_argument(
+        "--clip-history-max-pixels",
+        type=int,
+        default=int(os.environ.get("AVCS_CLIP_HISTORY_MAX_PIXELS", "0")),
+        help="Optional pixel cap for historical frames only (0 preserves full max_pixels)",
+    )
+    parser.add_argument(
+        "--clip-kv-compression",
+        action="store_true",
+        default=os.environ.get("AVCS_CLIP_KV_COMPRESSION", "0") == "1",
+        help="Enable eval-only GUI-KV compression on multi-frame clips (latest frame protected)",
+    )
+    parser.add_argument(
+        "--clip-kv-keep-ratio",
+        type=float,
+        default=float(os.environ.get("AVCS_CLIP_KV_KEEP_RATIO", "0.45")),
+        help="Historical-frame KV retention ratio when --clip-kv-compression is enabled",
+    )
+    parser.add_argument(
         "--base-model-only",
         action="store_true",
         help="Load untouched microsoft/GUI-Actor-3B-Qwen2.5-VL without a custom .pt checkpoint",
     )
     parser.add_argument("--dry-run", action="store_true", help="Boot dry single-pass engine without 3B weights")
-    parser.add_argument("--api-key", type=str, default=None, help="Require API key on /act and /ws/act")
+    parser.add_argument("--api-key", type=str, default=None, help="Require API key on /act, /ws/act, and /ws/stream")
     parser.add_argument(
         "--allow-unauthenticated",
         action="store_true",
@@ -946,6 +1404,10 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
             max_pixels=args.max_pixels,
             min_peak_probability=args.min_peak_prob,
             compile_backbone=bool(args.compile),
+            clip_frames=int(args.clip_frames),
+            clip_history_max_pixels=int(args.clip_history_max_pixels),
+            enable_clip_kv_compression=bool(args.clip_kv_compression),
+            clip_kv_keep_ratio=float(args.clip_kv_keep_ratio),
             dry_run=args.dry_run,
         )
 

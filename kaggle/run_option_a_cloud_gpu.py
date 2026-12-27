@@ -5,7 +5,7 @@ Runs inside Kaggle GPU (`2x Tesla T4`):
 2. Extracts the updated AVCS source bundle from `/kaggle/input/avcs-eval-source-bundle`.
 3. Clones `microsoft/GUI-Actor` for `Qwen2_5_VLForConditionalGenerationWithPointer`.
 4. Pre-downloads `microsoft/GUI-Actor-3B-Qwen2.5-VL` weights and runs
-   `benchmarks/benchmark_cloud_gpu_option_a.py` against
+   `benchmarks/bench_cloud_gpu_option_a.py` against
    `/kaggle/input/avcs-step4-windows-stage2-checkpoint/gui_actor_step6_2_best.pt`.
 5. Saves eager and optional `torch.compile` sweep JSONs in `/kaggle/working/`.
 """
@@ -48,7 +48,7 @@ def _prepare_source_repo(dataset_root: Path, work_root: Path) -> Path:
             if bad_member is not None:
                 raise RuntimeError(f"Corrupt AVCS source bundle member: {bad_member}")
             zf.extractall(work_root)
-        if (work_root / "benchmarks" / "benchmark_cloud_gpu_option_a.py").is_file():
+        if (work_root / "benchmarks" / "bench_cloud_gpu_option_a.py").is_file():
             return work_root
 
     candidates = [
@@ -58,10 +58,10 @@ def _prepare_source_repo(dataset_root: Path, work_root: Path) -> Path:
         Path("/kaggle/input/datasets/nandkishorrathod/avcs-eval-source-bundle/avcs_eval_source"),
     ]
     for cand in candidates:
-        if (cand / "benchmarks" / "benchmark_cloud_gpu_option_a.py").is_file():
+        if (cand / "benchmarks" / "bench_cloud_gpu_option_a.py").is_file():
             return cand
 
-    for found in Path("/kaggle/input").rglob("benchmark_cloud_gpu_option_a.py"):
+    for found in Path("/kaggle/input").rglob("bench_cloud_gpu_option_a.py"):
         if found.parent.name == "benchmarks":
             return found.parent.parent
 
@@ -144,7 +144,7 @@ def main() -> int:
             sys.executable,
             "-u",
             "-m",
-            "benchmarks.benchmark_cloud_gpu_option_a",
+            "benchmarks.bench_cloud_gpu_option_a",
             "--download-hf-model",
             "--checkpoint",
             str(checkpoint_path),
@@ -185,7 +185,7 @@ def main() -> int:
             sys.executable,
             "-u",
             "-m",
-            "benchmarks.benchmark_cloud_gpu_option_a",
+            "benchmarks.bench_cloud_gpu_option_a",
             "--checkpoint",
             str(checkpoint_path),
             "--device",

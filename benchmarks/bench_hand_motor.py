@@ -222,9 +222,9 @@ def benchmark_latencies():
         print(f"  Min: {st_nc_c['min_us']:.2f} µs | p50: {st_nc_c['p50_us']:.2f} µs | Mean: {st_nc_c['mean_us']:.2f} µs | p95: {st_nc_c['p95_us']:.2f} µs | p99: {st_nc_c['p99_us']:.2f} µs")
         print(f"  Throughput: {results[label]['Neuromuscular (avcs.control, tremor=False)']['throughput_trajectories_per_sec']:,} trajs/s")
 
-    with open("benchmarks/results_hand_motor_audit.json", "w") as f:
+    with open("benchmarks/results/hand_motor_audit.json", "w") as f:
         json.dump(results, f, indent=2)
-    print("\nSaved benchmark results to benchmarks/results_hand_motor_audit.json")
+    print("\nSaved benchmark results to benchmarks/results/hand_motor_audit.json")
 
 
 if __name__ == "__main__":

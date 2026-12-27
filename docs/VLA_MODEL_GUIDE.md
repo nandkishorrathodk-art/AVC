@@ -14,11 +14,13 @@ pretrained as a generative vision-language model. AVCS adds or fine-tunes a
 GUI-Actor patch pointer, parallel action heads, and optional stateful/control
 modules. This is not a model trained from scratch.
 
-The intended deployment is local inference over RGB desktop frames plus the
-user's task instruction. Once the base weights and AVCS checkpoint are installed
-locally, the active VLA path needs no cloud LLM or remote planner. A fresh setup
-still needs the model artifacts and software dependencies; “local inference”
-does not mean the weights are bundled in this Git repository.
+The intended deployment follows a live-stream cloud-agent pattern: a Windows
+client sends RGB desktop frames and the task instruction to an AVCS-controlled
+cloud GPU service, then applies authorized actions locally. The model is
+self-hosted by AVCS rather than called through a third-party hosted-model API.
+The repository still contains local inference code; it is not the target
+deployment, and end-to-end cloud streaming still needs verification. Model
+artifacts and software dependencies are not bundled in this Git repository.
 
 ## One control step
 
@@ -33,7 +35,7 @@ Set-of-Marks overlays.
 | GUI-Actor pointer | A probability distribution over visual image patches | Selects a spatial region from RGB features and the instruction-conditioned pointer state. |
 | Patch-local offset head | Optional within-patch coordinate adjustment | Its use depends on training/checkpoint state; it is not evidence of accurate localization by itself. |
 | `ParallelActionHeads` | One of 10 action classes plus modifier, HID, and scroll predictions | Classes: `left_click`, `right_click`, `double_click`, `mouse_move`, `drag_start`, `scroll`, `hotkey`, `type_text`, `wait`, and `stop`. |
-| `FlowMatchingDragExpert` | A continuous drag trajectory | If enabled by the checkpoint, five Euler integration steps produce a 16-waypoint candidate on each forward call. The runtime uses the candidate only when the predicted action is `drag_start`. This is a small generative control head, not free-form language generation. |
+| `FlowMatchingDragExpert` | A continuous drag trajectory | When trained and enabled, the serving engine runs five Euler steps to generate 16 waypoints only for a batch containing a predicted `drag_start`. |
 | `RollingKVMemory` | Recent pooled visual summary vectors | Optional, bounded to 16 steps by default. Despite its legacy name, it is not a transformer KV cache. |
 
 The ordinary action/pointer policy is primarily discriminative: it classifies
@@ -44,16 +46,18 @@ not a claim that every optional feature is non-generative.
 
 AVCS's authenticated `/ws/act` endpoint accepts binary JPEG frame messages over
 a persistent WebSocket and keeps only the newest unconsumed frame while
-inference is busy. The normal packaged `run_live_agent` path and
-`VLAClient.act()` remain synchronous one-frame/one-action calls. The CLI now
+inference is busy. `VLAClient.act()` remains synchronous. The CLI
 uses continuous streaming by default when `--base-url` selects a private VLA
 server; `--screenshot-loop` opts back into synchronous turns. The
 `--continuous-video` path runs capture, frame sending, and result receiving on
 separate threads. It associates each result with its source frame sequence,
 uses bounded queues, coalesces unsent captures, and drops predictions older
-than the configured freshness limit (500 ms by default). This implementation
-has not yet been exercised in an end-to-end run or accepted by a streaming
-performance gate. Its shutdown telemetry includes captured/sent/coalesced
+than the configured freshness limit (500 ms by default). A localhost WebSocket
+test with a simulated policy and virtual motor accepted one click, discarded
+two responses from frames captured before motor completion, and stopped on
+the next valid response. These drops happen before client JPEG decode and
+do not consume a turn. Real WAN performance remains unverified.
+Shutdown telemetry includes captured/sent/coalesced
 frame counts, matched and unmatched predictions, stale-result counts, and
 capture-to-decision frame-age P50/P95.
 
@@ -75,15 +79,44 @@ flowchart LR
     D -->|fresh post-action frame| C
 ```
 
-The current capture timestamp is the local monotonic time immediately after
-the MSS capture returns; it is not a WGC presentation timestamp and does not
-meet the separate Gate 2 synchronization requirement. WGC-backed timestamps
-and recorder integration remain follow-up work.
+The live client starts its frame age clock immediately before MSS capture.
+Gate 2 synchronization uses separate WGC presentation timestamps. The
+WebSocket keeps the newest pending compressed frame and decodes it when the
+inference worker is free. Each response reports pending time and how many
+frames were superseded. The client checks freshness at decision and again
+before dispatch, and discards results captured before the last motor action
+completed.
+
+The packaged continuous client snapshots its last completed motor command at
+capture start. Each frame carries the source sequence of that command, its
+action class, and the last commanded normalized cursor position. Keyboard
+commands retain the previous position. The model starts with its unknown-action
+embedding and default cursor until the client reports a successful injection.
+The server echoes the context sequence. The client halts on a missing or
+mismatched echo, so this mode requires a matching server version. Previews,
+refused actions, expired observations and failed injections produce no motor
+acknowledgment. Application outcome is verified separately where available.
+
+The packaged client and server synchronize non-WAIT proposals. Capture and
+transport continue while the client checks a proposal and completes or skips
+it. The server drops frames carrying an older decision sequence before JPEG
+decode and model inference. Completing a motor command updates the last
+completed action and wakes capture and send immediately. Skipping a proposal
+advances its decision sequence while retaining the previous motor command.
+The next accepted frame was captured after that decision. The client reports
+both capture-to-decision and capture-to-motor-completion latency.
+
+Live streaming uses direct pointer positioning for clicks and pointer moves.
+The motor checks the target coordinates and corner failsafe, confirms the
+actual cursor position, and checks the kill switch and frame deadline before
+button dispatch. Dragging still follows a trajectory while the button is down.
+The click path reports completion only after Windows accepts both events from
+`SendInput`. A partial insertion attempts button release and reports failure.
 
 This is continuous **frame streaming**, not native video-token input or
 interleaved audio/video reasoning. The active model still runs one visual frame
 per forward pass; native audio understanding is not implemented. The current
-T4 Stage-2 Showdown model latency is about 1.55 seconds per inference, longer
+V14 T4 Showdown-100 Dev model-call P50 of 1,703.59 ms at 1,003,520 pixels is longer
 than the stream's default 500 ms action freshness limit. The new path therefore
 continues to capture and stream frames but will drop those stale actions until
 serving latency improves or a stricter matched safety/latency gate justifies a
@@ -96,6 +129,24 @@ To use the remote stream on Windows, run
 Use `--screenshot-loop` to force the previous synchronous capture/action loop.
 Live hardware control still requires `--live` and explicit `--grant` values;
 dry-run remains the default.
+
+The optional `turbojpeg` extra installs `simplejpeg` on Python 3.10+.
+The encoder now passes `colorsubsampling="420"`. The old keyword caused
+a silent Pillow fallback. On 24 recorded Windows frames the two encoders
+produced a mean absolute RGB channel difference of 0.101 on a 0–255 scale.
+Both decoders returned identical pixels for each of the 24 simplejpeg outputs.
+Evaluate checkpoint accuracy with the actual deployment codec.
+
+An authenticated localhost replay used 24 preloaded 1920×1200 Windows frames,
+30 requested captures/s, 8 requested sends/s, two warmups and 40 measured
+responses per codec. Time from provider invocation to client RGB decode was
+85.7 ms P50 and 100.3 ms P95 with Pillow, then 62.6 ms P50 and 91.1 ms P95
+with simplejpeg 1.10.1. Server P50 rose from 14.2 to 20.2 ms. These are
+separate local runs under variable host load with a simulated WAIT response.
+They exclude desktop capture, GPU inference, WAN and motor actuation.
+The local artifacts are `stream_local_replay.json`,
+`stream_local_replay_turbo.json` and `jpeg_probe.json` in
+`runs/kaggle_step4_v14_sequential_report/`.
 
 - **Long-term unified target (`Frontier Vision`, unimplemented in 3B baseline):**
   The roadmap target for Gate A4+ transitions from the current vision+text-only
@@ -112,11 +163,10 @@ There are three different things that should not be conflated:
 1. **Pretrained backbone:** Qwen is an autoregressive generative VLM by design.
    The AVCS click/action path calls its transformer to obtain hidden states but
    bypasses text-token generation.
-2. **Drag path:** If `enable_flow_drag=True`, `FlowMatchingDragExpert`
-   iteratively generates a bounded 16-waypoint candidate during each forward
-   call. The runtime exposes/uses it for actuation only when the action head
-   predicts `drag_start`; generating the candidate itself is not action-gated
-   in the current model code.
+2. **Drag path:** With `enable_flow_drag=True`, training and diagnostic
+   evaluation generate candidates even for missed drag labels so the evaluator
+   can score trajectory error. The PyTorch serving engine enables
+   `conditional_drag_inference` and skips that work on non-drag predictions.
 3. **Typing path:** The built-in PyTorch `type_text` burst may call local
    autoregressive generation after `type_text` is selected. It only accepts an
    explicitly quoted literal attached to a typing instruction and accepts the
@@ -158,7 +208,24 @@ weights.
 
 ## Training and measured checkpoint status
 
-**Latest retrieved artifact (2026-12-20):** The completed real-Windows Kaggle
+A local comparison used the saved V14 heads, 960 visual patches, synthetic
+features, one CPU thread, and 80 paired non-drag inputs. Skipping unused drag
+integration and the connected-region fallback when learned offsets were loaded
+preserved the tested outputs exactly. Head-only P50 was 17.70 ms before and
+12.74 ms after, with P95 of 30.24 and 17.52 ms respectively. This excludes
+the vision tower, Qwen backbone, network and client. Timing is provisional
+under concurrent local workloads. See
+`runs/kaggle_step4_v14_sequential_report/head_parity.json`.
+
+**V14 (Epoch 3)** scored 68/100 strict and 73/100 within 15 px on Showdown-100
+Dev at 1,003,520 pixels. Its Windows evaluation materialized external MP4
+links that the loader rejected. All 15 saved Windows overlays have a uniform
+gray background. Corrected local staging decoded all 1,042 steps from the 16
+held-out episodes. Checkpoint accuracy on these corrected frames and real WAN
+capture-to-action latency remain unmeasured. Gate A2 passed and Gate A3 remains
+open. See [Step 4 run audit](STEP4_RUN_AUDIT.md).
+
+**Earlier artifact (2026-12-20):** The completed real-Windows Kaggle
 output ZIP contains an Epoch 6 `best.pt` with SHA-256
 `0600a10a62517ed5dc9f2851a223f7a1f4034fa919ea6101a400c659a0172b4e`. Its
 Showdown-100 Dev report is `68/100` strict and `75/100 @15px` (not confirmatory;
@@ -167,7 +234,7 @@ accuracy and fails (`31.74%` macro recall; `57.76%` sharp bbox; `61.21%`
 subpixel bbox, 200 samples over 16 episodes). The earlier Epoch 5 values
 documented below refer to a different checkpoint and are historical.
 
-The latest **completed real-Windows** Stage 2 run used the pretrained 3.79B
+The earlier **95-episode real-Windows** Stage 2 run used the pretrained 3.79B
 GUI-Actor backbone and the private `avcs-win11-100-verified` corpus. It trained
 on 95 strict-sync real Windows 11 episodes (5,847 steps), with no synthetic
 fallback. Epoch 5 `best.pt` scored 68/100 strict (68.00%) and 77/100 within
@@ -190,17 +257,18 @@ accuracy; it scored 110/557 (19.75%) strict on Showdown-Clicks Dev and 4/250
 95-episode checkpoint. Full details are in
 [`STEP4_RUN_AUDIT.md`](STEP4_RUN_AUDIT.md).
 
-The current follow-up Kaggle kernel
+The follow-up Kaggle kernel
 `nandkishorrathod/avcs-step-4-windows-stage-2-real-corpus-v9` v11 failed before
 the first optimizer step: rank 1 timed out waiting for a dataset cache sentinel
-under the read-only `/kaggle/input` source mount. The runner fix directs cache
-files to `/kaggle/working/avcs_step4_cache`. The private source dataset was
-versioned with the fix. v12 was cancelled before output; v13 has been pushed
-and is currently `QUEUED`. v10 failed before training because its source bundle omitted
-`DATA_PROVENANCE.yaml`. The model's current status is therefore the completed
-95-episode checkpoint above, not a claimed v11 result. The strict Golden corpus
-is `95/500` episodes; Gate 1
-and full Gate 3 remain open. The 3B production path still misses `<350 ms` on
+under the read-only `/kaggle/input` source mount. That cache fix worked in v13:
+rank 1 loaded the 1,200-sample cache and both ranks completed image
+fingerprinting and model loading. v13 then failed before optimizer step 1
+because `save_dir` still pointed under the read-only source mount. The local
+runner redirects mutable artifacts to `/kaggle/working/avcs_step4_output`,
+and v14 completed training. v12 was cancelled before output.
+v10 failed before training because its source bundle omitted
+`DATA_PROVENANCE.yaml`. Gate 1 and full Gate 3 remain open. The 3B
+production path still misses `<350 ms` on
 local Intel GPU. A separate RTX 4090 result meets the latency bar only for
 untouched base weights, not this fine-tuned checkpoint. See the gate reports
 for exact hardware and measurement scopes.

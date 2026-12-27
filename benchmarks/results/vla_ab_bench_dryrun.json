@@ -1,0 +1,184 @@
+{
+  "dry_run": true,
+  "cuda": false,
+  "device_name": "cpu",
+  "backbone_dtype": "auto",
+  "results": [
+    {
+      "max_pixels": 752640,
+      "fp16_guards": true,
+      "static_prefix_cache": false,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 38.38,
+      "p90_ms": 42.5,
+      "p99_ms": 42.5,
+      "mean_ms": 40.44,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 752640,
+      "fp16_guards": true,
+      "static_prefix_cache": true,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 35.96,
+      "p90_ms": 37.04,
+      "p99_ms": 37.04,
+      "mean_ms": 36.5,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 752640,
+      "fp16_guards": false,
+      "static_prefix_cache": false,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 38.25,
+      "p90_ms": 38.42,
+      "p99_ms": 38.42,
+      "mean_ms": 38.33,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 752640,
+      "fp16_guards": false,
+      "static_prefix_cache": true,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 43.11,
+      "p90_ms": 45.51,
+      "p99_ms": 45.51,
+      "mean_ms": 44.31,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 501760,
+      "fp16_guards": true,
+      "static_prefix_cache": false,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 34.55,
+      "p90_ms": 40.14,
+      "p99_ms": 40.14,
+      "mean_ms": 37.35,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 501760,
+      "fp16_guards": true,
+      "static_prefix_cache": true,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 33.5,
+      "p90_ms": 36.46,
+      "p99_ms": 36.46,
+      "mean_ms": 34.98,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 501760,
+      "fp16_guards": false,
+      "static_prefix_cache": false,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 30.46,
+      "p90_ms": 33.43,
+      "p99_ms": 33.43,
+      "mean_ms": 31.95,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    },
+    {
+      "max_pixels": 501760,
+      "fp16_guards": false,
+      "static_prefix_cache": true,
+      "visual_tokens": 160,
+      "prefill_len": 0,
+      "p50_ms": 27.55,
+      "p90_ms": 30.59,
+      "p99_ms": 30.59,
+      "mean_ms": 29.07,
+      "peak_vram_mib": 0.0,
+      "overflow_count": 0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_misses": 0,
+      "canvas_wh": [
+        1920,
+        1200
+      ],
+      "coord_delta_mean_px": 0.0,
+      "coord_delta_max_px": 0.0,
+      "action_match_frac": 1.0
+    }
+  ]
+}

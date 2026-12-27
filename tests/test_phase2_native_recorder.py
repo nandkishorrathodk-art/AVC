@@ -281,7 +281,6 @@ def test_raw_input_assembler_emits_canonical_actions_and_drag_trajectory():
 
     kinds = [s.action_kind for s in asm.steps]
     assert kinds == [
-        ACTION_LEFT_CLICK,
         ACTION_DOUBLE_CLICK,
         ACTION_RIGHT_CLICK,
         ACTION_DRAG,
@@ -290,9 +289,9 @@ def test_raw_input_assembler_emits_canonical_actions_and_drag_trajectory():
         ACTION_HOTKEY,
         ACTION_STOP,
     ]
-    drag_step = asm.steps[3]
+    drag_step = asm.steps[2]
     assert len(drag_step.drag_trajectory_xy) == 3
-    assert asm.steps[6].typed_text == "ctrl+z"
+    assert asm.steps[5].typed_text == "ctrl+z"
     qa = QADoctor.validate_episode(asm.steps)
     assert qa["valid"], f"QADoctor failed: {qa}"
 

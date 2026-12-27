@@ -493,7 +493,7 @@ def main() -> None:
     # 1. Phase 2 1080p multi-worker DataLoader benchmark on Linux cloud host
     rc1 = run_live(
         [
-            sys.executable, "-u", "-m", "benchmarks.benchmark_lerobot_v3_loader",
+            sys.executable, "-u", "-m", "benchmarks.bench_lerobot_v3_loader",
             "--workers", "4", "--batch-size", "8", "--epochs", "2",
             "--output", str(out_dir / "phase2_lerobot_v3_loader_kaggle.json"),
         ],

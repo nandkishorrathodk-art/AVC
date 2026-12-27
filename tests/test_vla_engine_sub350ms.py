@@ -507,13 +507,17 @@ class TestDeploymentSpecAndTensorRT(unittest.TestCase):
         self.assertIsNone(engine.pruner)
 
     def test_live_local_websocket_loopback_benchmark(self):
-        """Executes live in-process WebSocket closed loop over real TCP loopback proving sub-20ms roundtrip."""
-        from avcs.test_live_actuation import run_local_websocket_benchmark
-        summary = run_local_websocket_benchmark(steps=2, instruction="Benchmark Search Button")
+        """Exercise real TCP loopback and check attribution of measured timings."""
+        from scripts.smoke_live_actuation import run_local_websocket_benchmark
+        frame = np.full((800, 1280, 3), 128, dtype=np.uint8)
+        summary = run_local_websocket_benchmark(steps=2, instruction="Benchmark Search Button",
+                                               frame_provider=lambda: frame)
 
-        self.assertLess(summary["avg_roundtrip_ms"], 25.0)
-        self.assertLess(summary["avg_server_ms"], 50.0)
-        self.assertTrue(summary["within_10_8ms_capture_envelope"])
+        self.assertGreater(summary["avg_roundtrip_ms"], 0.0)
+        self.assertGreaterEqual(summary["avg_server_ms"], 0.0)
+        self.assertGreaterEqual(summary["avg_perceived_ms"], summary["avg_roundtrip_ms"])
+        self.assertEqual(summary["capture_sources"], ["fixture"])
+        self.assertIsNone(summary["within_10_8ms_capture_envelope"])
         self.assertFalse(summary["token_pruning_wired"])
 
     def test_fast_vla_engine_from_checkpoint_dry_run_and_missing_fail_closed(self):

@@ -1,0 +1,41 @@
+{
+  "scope": "synthetic_kv_shape_compute_only_not_live_3b_accuracy",
+  "backbone_shape": {
+    "layers": 36,
+    "kv_heads": 2,
+    "head_dim": 128,
+    "vis_per_frame": 936
+  },
+  "results": [
+    {
+      "frames": 4,
+      "seq_len_before": 3844,
+      "seq_len_after": 1880,
+      "retention_ratio": 0.4754,
+      "kv_mib_before": 135.14,
+      "kv_mib_after": 66.09,
+      "bytes_saved_pct": 51.09,
+      "cpu_compress_min_ms": 439.02
+    },
+    {
+      "frames": 8,
+      "seq_len_before": 7588,
+      "seq_len_after": 3192,
+      "retention_ratio": 0.4129,
+      "kv_mib_before": 266.77,
+      "kv_mib_after": 112.22,
+      "bytes_saved_pct": 57.93,
+      "cpu_compress_min_ms": 861.45
+    },
+    {
+      "frames": 16,
+      "seq_len_before": 15076,
+      "seq_len_after": 5816,
+      "retention_ratio": 0.3817,
+      "kv_mib_before": 530.02,
+      "kv_mib_after": 204.47,
+      "bytes_saved_pct": 61.42,
+      "cpu_compress_min_ms": 1980.91
+    }
+  ]
+}
