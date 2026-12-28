@@ -281,3 +281,36 @@ been started and remains unverified until its final summary is available in
 before the cutoff-validation edit, so the targeted 54-test run supplies evidence
 for that later edit.
 
+## Checkpoint layout compatibility (audit before correction)
+
+P1: `kaggle/train_vla_gui_actor.py:2974-2979` strips only the DDP `module.`
+prefix. Gate 3 Kaggle version 8 failed before evaluating its first sample because
+the checkpoint contains `backbone.model.language_model.layers.*` LoRA keys while
+the pinned evaluator exposes `backbone.model.layers.*`. The failure log is
+`runs/kaggle_gate3_v8_error/avcs-step-4-windows-gate-3-sequential-evaluation.log`.
+This is a checkpoint loading failure, not an accuracy regression or a GPU timing
+measurement. Reproduce with a tiny module using one layout and a checkpoint
+using the other; no downloaded model is needed for that regression test.
+
+Proposed correction: map only those two exact layer prefixes, only when the
+destination key exists in the target state. Reject duplicate destinations,
+shape mismatches, unknown keys and missing required tensors before copying
+weights. Do not drop incompatible weights or relax capability checks. Real T4
+verification remains necessary after CPU regression checks pass.
+
+Correction evidence: `tests/test_checkpoint_layout_compatibility.py` failed all
+eight cases before the change. Both namespace directions (with and without DDP
+prefixes) now restore exact tensor values; collisions, unknown keys, wrong shapes
+and missing required weights reject without copying weights into the existing
+test model. The combined command below passed **122 tests in 236.29 seconds**:
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_checkpoint_layout_compatibility.py tests/test_train_vla_gui_actor_preflight.py tests/test_gui_actor_singlepass.py tests/test_kaggle_step4_runner.py -q
+```
+
+Before/after logs: `runs/staff_audit/checkpoint_layout_before.log` and
+`checkpoint_layout_after.log`. These are CPU correctness checks. The paired
+Kaggle diagnostic was submitted as kernel version **10** after the source
+dataset reported ready and its downloaded `SOURCE_REVISION` matched the staged
+digest. GPU inference and accuracy results remain pending.
+

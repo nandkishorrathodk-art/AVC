@@ -2969,27 +2969,52 @@ def load_checkpoint_into_model(
     if not isinstance(raw_state, dict) or len(raw_state) == 0:
         raise ValueError(f"Empty model_state_dict in checkpoint {ckpt_file}")
 
+    target_state = model.state_dict()
+    decoder_prefixes = ("backbone.model.layers.", "backbone.model.language_model.layers.")
     cleaned_state: Dict[str, Any] = {}
     for k, v in raw_state.items():
+        if not isinstance(k, str):
+            raise ValueError(f"Checkpoint {ckpt_file} has a non-string tensor name")
         clean_k = k[len("module."):] if k.startswith("module.") else k
+        if clean_k not in target_state:
+            for source_prefix, target_prefix in (decoder_prefixes, decoder_prefixes[::-1]):
+                if clean_k.startswith(source_prefix):
+                    candidate = target_prefix + clean_k[len(source_prefix):]
+                    if candidate in target_state:
+                        clean_k = candidate
+                        break
+        if clean_k in cleaned_state:
+            raise ValueError(f"Checkpoint {ckpt_file} has duplicate destination tensor: {clean_k}")
         cleaned_state[clean_k] = v
 
-    missing, unexpected = model.load_state_dict(cleaned_state, strict=False)
+    # Validate before load_state_dict: strict=False can copy valid tensors before
+    # reporting a bad shape or missing/unknown keys, leaving a partially loaded model.
+    missing = [key for key in target_state if key not in cleaned_state]
+    unexpected = [key for key in cleaned_state if key not in target_state]
+    invalid_shapes = [
+        key for key, value in cleaned_state.items()
+        if key in target_state and (
+            not isinstance(value, torch.Tensor) or value.shape != target_state[key].shape
+        )
+    ]
     trainable_names = {name for name, param in model.named_parameters() if param.requires_grad}
     optional_legacy_keys = ("subpixel_offset_head.",)
     head_missing = [
         k for k in missing
         if k in trainable_names and not k.startswith(optional_legacy_keys)
     ]
-    if head_missing or unexpected:
+    if head_missing or unexpected or invalid_shapes:
         problems = []
         if head_missing:
             problems.append(f"missing trainable/head tensors: {head_missing[:12]}")
         if unexpected:
             problems.append(f"unexpected tensors: {unexpected[:12]}")
+        if invalid_shapes:
+            problems.append(f"invalid tensor shapes/types: {invalid_shapes[:12]}")
         raise ValueError(
             f"Checkpoint {ckpt_file} is incompatible; " + "; ".join(problems)
         )
+    model.load_state_dict(cleaned_state, strict=False)
     if hasattr(model, "subpixel_offset_weights_loaded"):
         expected_offset_keys = {
             key for key in model.state_dict() if key.startswith("subpixel_offset_head.")
