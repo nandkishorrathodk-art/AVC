@@ -1,5 +1,14 @@
 # Phase 1 evaluation status
 
+## Completed Dec 27 `v7` (`4afc3953`) & Priority 5 v3 (`b00dce09`, 2026-12-28)
+
+- **Priority 5 v3 (`nandkishorrathod1/avcs-v6-stp-norm-ab-train`, `v8` `1dcd775b`, `b00dce09`, `6h 21m`):** Matched `5k`/3-ep A/B adding DDP-synced `STP-AUX w=0.25`, decoupled `MASKED-LOSS-NORM` (`action=2.611× / spatial=1.464×`), and `temporal_residual_decay=0.6`.
+  - **`Win53`:** `52/53 (98.1%, P50=9.6 px)`. **`Showdown-557` (T4 P50 `1,579.72 ms`):** `334/557 (59.96% subpixel)` / **`336/557 (60.32% ms_region)`** (`+5` vs P4, McNemar `p=0.2668`; **`-18` vs WiSE-FT `α=0.50`, McNemar `p=0.0198`**; `dev-100=76.00%` overstated tail `56.46%`).
+  - **`Win821`:** `action_acc=67.24%`, `macro=20.71%`, `interaction=19/105 (18.10%)` (`lc 7/36`, `move 505/576`, `type 12/15`, `wait 28/140`, `scroll_l1=0.2482` best). Artifacts: `runs/kaggle_nkr1_v6_stp_norm_ab_results/`.
+- **Dec 27 `v7` (`nandkishorrathod/avcs-step-4-windows-stage-2-v7`, `4afc3953`, `131` tensors, no `action_context_fusion`):** `122`-ep QA-clean corpus, `18` held-out eps (`947` steps, `12/18` overlap with P5 — **not apples-to-apples**), `POINTER-ANCHOR-KL` (`2,000` cached base dists, `w=0.25`), `STP-AUX`, `MASKED-LOSS-NORM`, `mouse_move_cap=3`, `guard=macro_recall`.
+  - **`Win59` clicks+drag:** `57/59 (96.6%, P50=10.2 px)` (`lc 33/34, rc 3/3, dc 12/12, ds 9/10`). **`Showdown-100` Dev:** `74.00%` subpixel / `70.00%` ms_region (**full `Showdown-557` PENDING!**).
+  - **`Win947`:** `interaction=36/102 (35.29%)`, `macro=27.67%` (`lc 14/34`, **`rc 2/3`**, **`dc 3/12`**, **`scroll 6/15 = 40.0%`**, `type 11/16`, `wait 31/142`, `hid/mod=85.71%` `n=7`), while `mouse_move` fell to **`93/703 (13.23%)`** (`action_acc=16.90%`). Artifacts: `runs/kaggle_v7_results/`.
+
 ## Completed Priority 4: `5,000`-row balanced OS-Atlas + ShowUI replay (`2d8a8d06`, 2026-12-26)
 
 Fresh Stage 2 run on `avcs-v2-source` `v5` (`5,000` HF replay across **`1,853` unique screens**, `windows_mix_ratio=0.35`, `3` epochs, `25,822 s`, `NaN_skips=0`, Peak VRAM `8.24 GiB`, `--normalize-masked-loss` OFF):
@@ -392,7 +401,11 @@ accepted version 7. That version subsequently failed before inference with
 updated before submission. A first upload retry failed on a relative-path issue
 in the Kaggle CLI. Uploading with an absolute path succeeded, and the dataset now
 reports `ready`. Version 8 was submitted before that successful upload completed
-and is queued at the latest check. Its mounted source version remains unverified.
+and subsequently ended in `ERROR`. It reached model/checkpoint loading, then
+rejected LoRA tensor keys using `backbone.model.language_model.layers.*` because
+the pinned model exposes `backbone.model.layers.*`. No evaluation samples or new
+accuracy metrics were produced. The log is retained under
+`runs/kaggle_gate3_v8_error/`.
 
 The historical report used evaluator digest
 `075b45a5927d45ab81fb069f6cde778111fd1d10bb4e08df557101711aad414a`, which differs
@@ -408,5 +421,12 @@ JSON also passes the recorded-context protocol check. The downloaded source
 dataset revision matches the staged archive's recomputed digest. Prepared files
 are in `runs/kaggle_step4_v14_paired_context_ready/`, with preflight evidence in
 `runs/staff_audit/paired_context_preflight.json`. This paired job has not been
-submitted while version 8 remains queued. Its prepared source is fixed to
+submitted. Its prepared source is fixed to
 `dac27bc9982d007ab7dc2a6528d1517d0c50692316a615faa610199452995ec7`.
+
+The v8 failure requires a checkpoint layout compatibility correction before
+resubmission. The new source staged under `runs/kaggle_step4_v14_layout_fix_ready/`
+has digest `9203f27e1f56d9636eacb5b7902a6ce96e062664d6b2700d5c739efba3b616d1`.
+This includes changes since the earlier source bundle; only the two arms within
+the new job can isolate the prior-context difference. This remains a development
+diagnostic using the checkpoint validation episodes, not a fresh acceptance test.
